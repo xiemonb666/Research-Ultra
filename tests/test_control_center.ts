@@ -3,7 +3,8 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { indexedHistory, labProgress, parseGpuOutput, recordedBilling, usageSummary } from "../assets/agent/research-ultra/control_center_data";
+import { indexedHistory, labProgress, recordedBilling, usageSummary } from "../assets/agent/research-ultra/control_center_data";
+import { gpuSection, type GpuView } from "../assets/agent/research-ultra/control_center_gpu";
 
 const now = Date.UTC(2026, 0, 8, 0, 0, 30);
 const dirs: string[] = [];
@@ -73,8 +74,15 @@ test("billing only projects known quota on the recorded source", async () => {
 	expect((await recordedBilling(path)).state).toBe("unavailable");
 });
 
-test("unsupported or malformed GPU rows cannot become device readings", () => {
-	expect(parseGpuOutput("0, 7, 2024, 8192\r\n1, [N/A], 12, 24\n2, 110, 1, 2\n3, 1, 4, 2\n")).toEqual([
-		{ index: 0, busy: 7, used: 2024, total: 8192 },
-	]);
+test("GPU cards keep measured zero and visible PIDs while marking stale or unknown fields", () => {
+	const sample: GpuView = { gpu_sample: { schema: 1, source: "nvidia-smi", id: "fixture", started_at: now / 1000 - 5, max_age_s: 4,
+		queries: { device: { state: "ok" }, compute: { state: "partial", exit_code: 0 } } },
+		gpus: { "gpu-example": { index: 0, name: "NVIDIA GPU", driver_model: "WDDM", driver_version: "621.24", pstate: "P0",
+			busy_pct: 0, used_mib: null, total_mib: 49140, free_mib: 39158, temperature_c: 46, watts: 344, power_limit_w: 450,
+			processes: [{ pid: 3040, used_mib: null, memory_state: "unavailable" }] } } };
+	const output = gpuSection({ state: "ready", value: sample }, now).rows.map(r => r.text).join("\n");
+	expect(output).toContain("STALE");
+	expect(output).toContain("0% busy · —/49140 MiB used");
+	expect(output).toContain("PID 3040 · VRAM N/A");
+	expect(output).toContain("not verified empty");
 });

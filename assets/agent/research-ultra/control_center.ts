@@ -3,19 +3,24 @@ import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { sessionFileBelongsToRoot } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import { isLocalAgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import { getSessionCompactionBoundaries } from "@oh-my-pi/pi-coding-agent/session/context-usage-runtime";
-import { UiNode } from "@oh-my-pi/pi-tui";
+import { signal, UiNode } from "@oh-my-pi/pi-tui";
+import { decodeKey } from "@oh-my-pi/pi-tui/driver/input/keys";
 import { getAgentDir, getStatsDbPath, VERSION } from "@oh-my-pi/pi-utils";
 import { resolve } from "node:path";
 import {
-	cacheShare, gpuSnapshot, HostSampler, indexedHistory, labProgress, modelName, nonnegative,
-	projectReceipts, recordedBilling, UsageLog,
+	cacheShare, HostSampler, modelName, nonnegative, projectReceipts, recordedBilling, UsageLog,
+	type BillingModel, type DailyRow, type ProjectReceipts, type Source,
 } from "./control_center_data";
-import { createPanel, textNode, type Frame, type Page, type Row, type Section } from "./control_center_view";
+import { CONTROL_KEYS, createPanel, PAGES, textNode, type Frame, type Page, type Panel, type Row, type Section } from "./control_center_view";
+import { taskBadge, taskSections, type TaskSnapshot } from "./control_center_tasks";
+import { launchWave } from "./control_center_wave";
+import { gpuSection, readGpu, type GpuRead } from "./control_center_gpu";
 
 const NS = "research-ultra.center";
 const SHORTCUT = "alt+x";
 const TICK_MS = 1000;
 const DISK_MS = 15_000;
+const GPU_MS = 3000;
 const NUMBER = new Intl.NumberFormat("en-US");
 const SPARK = "▁▂▃▄▅▆▇█";
 const GIB = 1024 ** 3;
@@ -42,6 +47,45 @@ const known = (label: string | undefined, choices: Readonly<Record<string, boole
 const section = (title: string, lines: (string | Row)[]): Section =>
 	({ title, rows: lines.map(line => typeof line === "string" ? { text: line } : line) });
 
+type DiskKind = "history" | "lab" | "tasks";
+type History = { rows: DailyRow[]; endDay: number; capped: boolean };
+type Lab = { complete: number; incomplete: number; running: number; lessons: number; stable: { model: string; revision: number }[] };
+type DiskValue = Source<History | Lab | TaskSnapshot> | { state: "same" };
+
+function diskReader() {
+	let worker: Worker | undefined;
+	let failed = false;
+	let id = 0;
+	const pending = new Map<number, (value: DiskValue) => void>();
+	function stop() {
+		worker?.terminate();
+		worker = undefined;
+		for (const finish of pending.values()) finish({ state: "unavailable" });
+		pending.clear();
+	}
+	function read(kind: DiskKind, path: string, now: number, finish: (value: DiskValue) => void) {
+		try {
+			if (failed) { finish({ state: "unavailable" }); return; }
+			if (!worker) {
+				worker = new Worker(new URL("./control_center_worker.ts", import.meta.url), { smol: true });
+				worker.onmessage = ({ data }: MessageEvent<{ id: number; value: DiskValue }>) => {
+					const done = pending.get(data.id);
+					pending.delete(data.id);
+					done?.(data.value);
+				};
+				worker.onerror = () => { failed = true; stop(); };
+			}
+			pending.set(++id, finish);
+			worker.postMessage({ id, kind, path, now });
+		} catch {
+			failed = true;
+			stop();
+			finish({ state: "unavailable" });
+		}
+	}
+	return { read, stop };
+}
+
 function runContext(ctx: ExtensionContext) {
 	return ctx.hasUI && ctx.mode === "tui" && ctx.agent.kind === "main";
 }
@@ -66,7 +110,8 @@ function notesInBranch(ctx: ExtensionContext) {
 	return { notes, latest, recallEntries, compactions };
 }
 
-function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, release: string, signal: AbortSignal, shortcutConflict: boolean) {
+function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, release: string, lifetime: AbortSignal,
+	shortcutConflict: boolean, tasks: () => TaskSnapshot | undefined, disk: (kind: DiskKind, path: string, now: number, done: (v: DiskValue) => void) => void) {
 	const registry = AgentRegistry.global();
 	const host = new HostSampler();
 	const rootFile = ctx.sessionManager.getSessionFile();
@@ -75,15 +120,15 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 	const owner = candidate?.sessionManager.getSessionId() === id ? candidate : undefined;
 	const scopedDb = process.env.OMP_RESEARCH_STATS_DB;
 	const useDb = scopedDb && resolve(scopedDb) === resolve(getStatsDbPath()) ? scopedDb : undefined;
-	const branch = { at: 0, value: notesInBranch(ctx) };
-	const history = { at: 0, value: indexedHistory(undefined, Date.now()) };
-	const lab = { at: 0, value: labProgress(undefined) };
-	const project = { at: 0, value: undefined as Awaited<Promise<{ stateModified?: number; sampled: number; succeeded: number; failed: number; skipped: number; unavailable?: boolean }>> | undefined };
-	const billing = { at: 0, value: undefined as { state: "ready"; value: { rows: { model: string; receipts: number; usd: number }[]; modified: number } } | { state: "unset" | "unavailable" } | undefined };
-	const gpu = { at: 0, value: undefined as { state: "ready"; value: { index: number; busy: number; used: number; total: number }[] } | { state: "unset" | "unavailable" } | undefined };
+	const branch = { at: 0, value: { notes: { nit: 0, concern: 0, blocker: 0 }, latest: undefined as { method?: string; tokensBefore: number; tokensAfter?: number } | undefined, recallEntries: 0, compactions: 0 } };
+	const history = { at: 0, pending: false, value: { state: "unset" } as Source<History> };
+	const lab = { at: 0, pending: false, value: { state: "unset" } as Source<Lab> };
+	const project = { at: 0, value: undefined as ProjectReceipts | undefined };
+	const billing = { at: 0, value: undefined as Source<{ rows: BillingModel[]; modified: number }> | undefined };
+	const gpu = { at: 0, value: undefined as GpuRead | undefined };
 	const jobIds = new Map<string, number>();
 	const agentIds = new Map<string, number>();
-	let device = host.sample();
+	let device: { cores: number; busy?: number; totalMemory: number; freeMemory: number; rss: number } | undefined;
 	let sampledAt = Date.now();
 	let refreshing = 0;
 	let refreshCost = 0;
@@ -99,40 +144,49 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 	}
 
 	function refresh(page: Page, force: boolean) {
-		if (signal.aborted) return;
+		if (lifetime.aborted) return;
 		measure(() => {
 			const now = Date.now();
 			sampledAt = now;
-			if (force || now - branch.at >= DISK_MS) {
+			if ((page === "Overview" || page === "Team" || page === "Project") && now - branch.at >= DISK_MS) {
 				branch.at = now;
 				branch.value = notesInBranch(ctx);
 			}
 			if (page === "Work" || page === "Overview") device = host.sample();
-			if (page === "Usage" && (force || now - history.at >= DISK_MS)) {
+			if (page === "Usage" && useDb && !history.pending && (force || now - history.at >= DISK_MS)) {
 				history.at = now;
-				history.value = indexedHistory(useDb, now);
+				history.pending = true;
+				disk("history", useDb, now, value => {
+					history.pending = false;
+					if (!lifetime.aborted && value.state !== "same") history.value = value as Source<History>;
+				});
 			}
-			if (page === "Project" && (force || now - lab.at >= DISK_MS)) {
+			const labPath = process.env.OMP_RU_LAB_STATE;
+			if (page === "Project" && labPath && !lab.pending && (force || now - lab.at >= DISK_MS)) {
 				lab.at = now;
-				lab.value = labProgress(process.env.OMP_RU_LAB_STATE);
+				lab.pending = true;
+				disk("lab", labPath, now, value => {
+					lab.pending = false;
+					if (!lifetime.aborted && value.state !== "same") lab.value = value as Source<Lab>;
+				});
 			}
 			if (page === "Usage" && (force || now - billing.at >= DISK_MS) && (refreshing & 1) === 0) {
 				refreshing |= 1;
 				billing.at = now;
 				void recordedBilling(process.env.OMP_RU_BILLING_FILE).then(value => {
-					if (!signal.aborted) billing.value = value;
+					if (!lifetime.aborted) billing.value = value;
 				}).finally(() => { refreshing &= ~1; });
 			}
 			if (page === "Project" && (force || now - project.at >= DISK_MS) && (refreshing & 2) === 0) {
 				refreshing |= 2;
 				project.at = now;
-				void projectReceipts(ctx.cwd).then(value => { if (!signal.aborted) project.value = value; })
+				void projectReceipts(ctx.cwd).then(value => { if (!lifetime.aborted) project.value = value; })
 					.finally(() => { refreshing &= ~2; });
 			}
-			if (page === "Work" && (force || now - gpu.at >= DISK_MS) && (refreshing & 4) === 0) {
+			if (page === "Work" && (force || now - gpu.at >= GPU_MS) && (refreshing & 4) === 0) {
 				refreshing |= 4;
 				gpu.at = now;
-				void gpuSnapshot(signal).then(value => { if (!signal.aborted) gpu.value = value; })
+				void readGpu().then(value => { if (!lifetime.aborted) gpu.value = value; })
 					.finally(() => { refreshing &= ~4; });
 			}
 		});
@@ -205,15 +259,14 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 			if (!jobIds.has(job.id)) jobIds.set(job.id, jobIds.size + 1);
 			return `Job ${jobIds.get(job.id)}  ${known(job.type, jobTypes)}  ·  ${known(job.status, jobStates)}  ·  ${age(job.startTime, job.endTime ?? now)}`;
 		}) : [];
+		const native = ctx.getAsyncJobSnapshot();
 		return [section("Host resources", [
-			`CPU  ${percent(device.busy)} busy  ·  ${device.cores} logical cores`,
-			`RAM  ${((device.totalMemory - device.freeMemory) / GIB).toFixed(1)} / ${(device.totalMemory / GIB).toFixed(1)} GiB`,
-			`OMP process RSS  ${(device.rss / GIB).toFixed(2)} GiB`,
-			...(gpu.value?.state === "ready" ? gpu.value.value.map(row => `GPU ${row.index}  ${row.busy}% busy  ·  ${row.used}/${row.total} MiB VRAM`)
-				: [gpu.value?.state === "unset" ? "GPU telemetry unavailable (NVIDIA query absent)." : "GPU telemetry pending or unavailable."]),
+			device ? `CPU  ${percent(device.busy)} busy  ·  ${device.cores} logical cores` : "CPU: sampling",
+			device ? `RAM  ${((device.totalMemory - device.freeMemory) / GIB).toFixed(1)} / ${(device.totalMemory / GIB).toFixed(1)} GiB` : "RAM: sampling",
 		]), section("Background jobs  /  native", [
 			jobs ? `${jobs.running.length} running  ·  ${jobs.recent.length} recent` : "Job manager unavailable.",
-			...rows, "Use /jobs for output and controls.",
+			...rows.slice(0, 20), native ? "Completion follows the owning OMP session; this view never requests a wake." : "Native wake state unavailable.",
+			"Use /jobs for output and controls.",
 		])];
 	}
 
@@ -269,7 +322,7 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 			`Append-only context ${healthSetting("provider.appendOnlyContext")}  ·  cache warming ${healthSetting("providers.cacheWarming")}`,
 			`Auto recall ${healthSetting("mnemopi.autoRecall")}  ·  auto retain ${healthSetting("mnemopi.autoRetain")}`,
 		]), section("Panel diagnostics", [
-			`Sampling interval ${TICK_MS} ms  ·  background source TTL ${DISK_MS / 1000}s`,
+			`Panel samples ${TICK_MS} ms  ·  disk I/O off the TUI thread`,
 			`Synchronous sample  ${refreshCost.toFixed(2)} ms latest  ·  ${refreshPeak.toFixed(2)} ms peak`,
 			"Read-only aggregates. Source file paths and provider payloads stay private.",
 		])];
@@ -289,6 +342,7 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 		const jobs = ctx.getAsyncJobSnapshot();
 		const live = usage.snapshot(now);
 		return [section("Session", [
+			`Project tasks: ${taskBadge(tasks())}`,
 			{ text: `${name} / ${effort}   ·   ${ctx.isIdle() ? "Idle" : "Working"}${ctx.hasPendingMessages() ? "  ·  follow-up queued" : ""}`, tone: "success" },
 			`Sol ${live[0].recorded} · Astra ${live[1].recorded} settled model observations`,
 			`Live generation  ${owner?.tokenRate.rate(now)?.toFixed(1) ?? UNKNOWN} tok/s (OMP meter)`,
@@ -309,11 +363,13 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 		])];
 	}
 
-	function read(page: Page): Frame {
+	function read(page: Page, selected?: string): Frame {
 		const now = Date.now();
+		const work = page === "Work" ? taskSections(tasks(), selected, now) : [];
 		return {
 			note: `LOCAL  ·  ${new Date(sampledAt).toLocaleTimeString("en-GB", { hour12: false })}`,
-			sections: page === "Team" ? teamSections(now) : page === "Usage" ? usageSections(now) : page === "Work" ? workSections(now)
+			sections: page === "Team" ? teamSections(now) : page === "Usage" ? usageSections(now)
+				: page === "Work" ? [...work.slice(0, 2), gpuSection(gpu.value, now), ...work.slice(2), ...workSections(now)]
 				: page === "Project" ? projectSections(now) : page === "Health" ? healthSections() : overview(now),
 		};
 	}
@@ -324,57 +380,126 @@ export default function controlCenter(pi: ExtensionAPI) {
 	const release = process.env.OMP_RU_RELEASE;
 	if (!release || !/^\d+\.\d+\.\d+$/.test(release)) return;
 	let usage = new UsageLog();
-	let removeKey: (() => void) | undefined;
-	let closed: AbortController | undefined;
-	let shortcutConflict = false;
+	let session: { command: (name: string) => void; dispose: () => void } | undefined;
 
-	async function open(ctx: ExtensionContext) {
-		if (!runContext(ctx) || closed) return;
+	function start(ctx: ExtensionContext) {
+		if (!runContext(ctx)) return;
+		session?.dispose();
 		const lifetime = new AbortController();
-		closed = lifetime;
-		let timer: ReturnType<typeof setInterval> | undefined;
-		try {
-			const reader = createReader(ctx, pi, usage, release!, lifetime.signal, shortcutConflict);
-			await ctx.ui.custom<void>((host, _theme, _keybindings, done) => {
-				const panel = createPanel(host, {
-					...reader, version: release!, heading: "CONTROL CENTER", shortcut: shortcutConflict ? undefined : SHORTCUT,
-					close: () => done(undefined),
-				});
-				panel.sample(true);
-				timer = setInterval(() => {
-					if (lifetime.signal.aborted) return;
-					try { panel.sample(false); }
-					catch { lifetime.abort(); }
-				}, TICK_MS);
-				timer.unref?.();
-				return panel.node;
-			}, { overlay: true, fullscreen: true, signal: lifetime.signal });
-		} catch {
-			if (!lifetime.signal.aborted) ctx.ui.notify("Research Ultra control center is unavailable.", "warning");
-		} finally {
-			clearInterval(timer);
-			lifetime.abort();
-			if (closed === lifetime) closed = undefined;
+		const worker = diskReader();
+		const shortcutConflict = pi.getShortcutConflict(SHORTCUT) !== undefined;
+		const shortcut = shortcutConflict ? "/research close" : "Alt+X";
+		const allowed = new Set(Object.keys(CONTROL_KEYS).filter(key => pi.getShortcutConflict(key) === undefined));
+		// Plain Left is OMP's empty-composer Agent Hub gesture.
+		for (const [arrow, cursor] of [["ctrl+left", "tui.editor.cursorWordLeft"], ["ctrl+right", "tui.editor.cursorWordRight"]] as const) {
+			const conflict = pi.getShortcutConflict(arrow);
+			if (!conflict || (conflict.kind === "keybinding" && conflict.keybindings.length === 1 && conflict.keybindings[0] === cursor)) {
+				allowed.add(arrow);
+			}
 		}
+		const tasks = signal<TaskSnapshot | undefined>(undefined);
+		const open = signal(false);
+		const badge = signal("No project tasks yet");
+		const activeLine = signal<string | undefined>(undefined);
+		const path = resolve(ctx.cwd, ".ru-tasks", "view.json");
+		let pending = false;
+		let panel: Panel | undefined;
+		let nextPage: Page = "Overview";
+		let expanded: AbortController | undefined;
+		let lastDisk = 0;
+
+		const collapsed = new UiNode("col", { children: () => [
+			textNode(`${shortcutConflict ? "/research" : "Alt+X"} details · /jobs native · RU ${release} · ${badge()}`, "accent"),
+			...(activeLine() ? [textNode(activeLine()!, "dim")] : []),
+		] });
+		const flip = (page?: Page) => {
+			if (open() && page) { nextPage = page; panel?.selectPage(page); return; }
+			if (open()) {
+				expanded?.abort();
+				expanded = undefined;
+				panel = undefined;
+				open.set(false);
+				return;
+			}
+			nextPage = page ?? "Overview";
+			open.set(true);
+			lastDisk = 0;
+		};
+		ctx.ui.setWidget(NS, host => new UiNode("col", { children: () => {
+			if (!open()) return [collapsed];
+			if (!panel) {
+				expanded = new AbortController();
+				const reader = createReader(ctx, pi, usage, release, expanded.signal, shortcutConflict, tasks, worker.read);
+				panel = createPanel(host, { ...reader, shortcut, initial: nextPage, taskIds: () => tasks()?.tasks.map(task => task.id) ?? [] });
+				queueMicrotask(() => { if (open()) tick(); });
+			}
+			return [panel.node];
+		} }));
+		ctx.ui.setStatus(NS, shortcutConflict ? `RU ${release} /research` : `RU ${release} Alt+X`);
+
+		const removeKey = ctx.ui.composer.addKeyHandler(key => {
+			if (key.kind === "release") return false;
+			if (key.kind === "press" && key.id === SHORTCUT && !shortcutConflict) { flip(); return true; }
+			if (!open() || !allowed.has(key.id)) return false;
+			if ((key.id === "ctrl+left" || key.id === "ctrl+right") && ctx.ui.getEditorText() !== "") return false;
+			return panel?.key(key.id) ?? false;
+		});
+		// Emergency close only for the key the launcher reserved. Never consume Esc or typeable keys from native dialogs.
+		const removeEmergency = shortcutConflict ? undefined : ctx.ui.onTerminalInput(raw => {
+			if (!open() || raw.length > 32 || !raw.startsWith("\x1b")) return undefined;
+			const key = decodeKey(raw, { kitty: true, backspaceIsCtrl: false });
+			if (key?.id !== SHORTCUT || key.kind !== "press") return undefined;
+			flip();
+			return { consume: true };
+		});
+
+		const tick = () => {
+			if (lifetime.signal.aborted) return;
+			const now = Date.now();
+			try { panel?.sample(); }
+			catch { if (open()) flip(); ctx.ui.notify("Research Ultra panel data unavailable; the composer is still active.", "warning"); }
+			if (pending || now - lastDisk < (open() ? TICK_MS : 3000)) return;
+			lastDisk = now;
+			pending = true;
+			void Bun.file(path).exists().then(exists => {
+				if (!exists || lifetime.signal.aborted) { pending = false; if (!exists) tasks.set(undefined); return; }
+				worker.read("tasks", path, now, value => {
+					pending = false;
+					if (!lifetime.signal.aborted && value.state === "ready") tasks.set(value.value as TaskSnapshot);
+				});
+			}).catch(() => { pending = false; });
+			const view = tasks();
+			const selected = view?.tasks.find(row => row.state === "running" || row.state === "external");
+			const stale = view?.scheduler?.state === "running" && now / 1000 - view.at > 4;
+			badge.set(`${stale ? "Last recorded: " : ""}${taskBadge(view)}`);
+			const progress = selected?.telemetry?.progress;
+			activeLine.set(selected ? `${selected.id}${selected.telemetry?.phase ? `  ·  ${selected.telemetry.phase}` : ""}` +
+				(progress ? `  ·  ${progress.total === null ? `${progress.done} ${progress.unit}` : `${progress.done}/${progress.total} ${progress.unit}`}` : "") : undefined);
+		};
+		const timer = setInterval(tick, TICK_MS);
+		timer.unref?.();
+		const command = (name: string) => {
+			if (!name) { flip(); return; }
+			if (name === "close") { if (open()) flip(); return; }
+			if (name === "help") { if (!open()) flip(); queueMicrotask(() => panel?.key("alt+0")); return; }
+			if (name === "run" || name.startsWith("run ")) { launchWave(ctx, name.split(/\s+/).slice(1)); return; }
+			const page = PAGES.find(value => value.toLowerCase() === name);
+			if (page) flip(page);
+			else ctx.ui.notify("/research [overview|team|usage|work|project|health|help|close|run]", "info");
+		};
+		session = { command, dispose: () => {
+			lifetime.abort(); expanded?.abort(); worker.stop(); clearInterval(timer);
+			removeKey(); removeEmergency?.(); ctx.ui.setWidget(NS, undefined); ctx.ui.setStatus(NS, undefined);
+		} };
+		queueMicrotask(tick);
 	}
 
-	pi.registerCommand("research", { description: "Open the local Research Ultra control center", handler: async (_args, ctx) => open(ctx) });
-	pi.on("session_start", (_event, ctx) => {
+	pi.registerCommand("research", { description: "Toggle the read-only Research Ultra dashboard", handler: async (args, ctx) => {
 		if (!runContext(ctx)) return;
-		removeKey?.();
-		shortcutConflict = pi.getShortcutConflict(SHORTCUT) !== undefined;
-		if (!shortcutConflict) removeKey = ctx.ui.composer.addKeyHandler(key => {
-			if (key.id !== SHORTCUT || key.kind !== "press") return false;
-			void open(ctx);
-			return true;
-		});
-		ctx.ui.setStatus(NS, shortcutConflict ? `RU ${release} /research` : `RU ${release} Alt+X`);
-		ctx.ui.setWidget(NS, () => new UiNode("col", { children: [
-			textNode(`[RU]  RESEARCH ULTRA   /   ${release}`, "accent strong"),
-			textNode(shortcutConflict ? "      /research  ·  local research control center" : "      Alt+X  ·  local research control center", "dim"),
-		] }));
-	});
-	pi.on("agent_start", (_event, ctx) => { if (runContext(ctx)) ctx.ui.setWidget(NS, undefined); });
+		if (!session) start(ctx);
+		session?.command(args.trim().toLowerCase());
+	} });
+	pi.on("session_start", (_event, ctx) => start(ctx));
 	pi.on("message_end", ({ message }, ctx) => {
 		if (!runContext(ctx) || message.role !== "assistant") return;
 		const model = modelName(message.provider, message.model);
@@ -384,7 +509,7 @@ export default function controlCenter(pi: ExtensionAPI) {
 			estimate: nonnegative(message.usage.cost.total), ttft: nonnegative(message.ttft), duration: nonnegative(message.duration),
 			failed: message.stopReason === "error" || message.stopReason === "aborted" });
 	});
-	pi.on("session_switch", () => { closed?.abort(); usage = new UsageLog(); });
-	pi.on("session_clear", () => { closed?.abort(); usage = new UsageLog(); });
-	pi.on("session_shutdown", () => { closed?.abort(); removeKey?.(); });
+	pi.on("session_switch", (_event, ctx) => { usage = new UsageLog(); start(ctx); });
+	pi.on("session_clear", (_event, ctx) => { usage = new UsageLog(); start(ctx); });
+	pi.on("session_shutdown", () => { session?.dispose(); session = undefined; });
 }

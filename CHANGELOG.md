@@ -1,11 +1,32 @@
 # Research Ultra releases
 
+## 0.1.20 — Control Center navigation and jobs
+
+- Add Ctrl+Left and Ctrl+Right tab navigation when the Control Center is open and the composer is empty. Show `/jobs` on the collapsed panel.
+
+## 0.1.19 — Python 3.12 task compatibility
+
+- Use the logical CPU count on Python 3.12 and retain the process-visible CPU count on 3.13+. This restores `tasks resources` and scheduler startup on the documented minimum Python series without changing GPU admission rules.
+
+## 0.1.18 — Explainable GPU telemetry
+
+- Restore NVIDIA driver initialization under the Windows probe-only environment. Use one bounded, UUID-keyed NVIDIA collector for CLI, scheduler and Control Center, without changing task or model environments.
+- Preserve device, roster and per-process memory independently; expose provenance and age, and fail closed on partial, unknown or expired GPU admission data. Recheck hardware under the cooperative reservation before spawning.
+
+## 0.1.17 — GPU admission safety
+
+- Require a known-empty compute roster before assigning an unused GPU; zero utilization cannot substitute for process visibility. Unknown rosters keep GPU jobs queued without holding unrelated CPU work. Supersedes 0.1.16.
+
+## 0.1.16 — Workstation workflows and nonmodal Control Center
+
+- Add an explicit project task ledger, typed evidence DAG, resource reservations, bounded task metrics, and locally auditable execution and recovery.
+- Replace the fullscreen Control Center with a collapsible dock; disk queries no longer run on its input thread. Preserve native focus and the composer draft.
+- Launch only explicit approved workflow waves as owner-scoped OMP jobs; keep normal completion delivery, without monitoring prompts.
+- Reject incomplete development contrasts from Harness² experience admission. No managed model roles or stable protocols changed.
+
 ## 0.1.15 — Research Ultra Control Center
 
-- Add the interactive startup widget, session status and collision-aware `Alt+X` / `/research` overlay for native OMP 19.2.0.
-- Honor `--no-tools` when selecting the default dashboard extension, as required by native OMP's launch argument rules.
-- Show local session, team, context and host metrics. Read selected aggregate history, billing exports and Lab development evidence on demand.
-- Reject experience writes from incomplete Lab contrasts, including contrasts interrupted after a graded pair.
+- Add the interactive dashboard, scoped usage and team metrics, and collision-aware Alt+X and `/research` entries.
 
 ## 0.1.14 — Team maintenance, OMP 19.2.0
 

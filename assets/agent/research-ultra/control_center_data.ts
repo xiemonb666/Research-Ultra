@@ -134,7 +134,7 @@ const unavailable = { state: "unavailable" } as const;
 const DAY = 86_400_000;
 const HISTORY_LIMIT = 10_000;
 
-interface DailyRow {
+export interface DailyRow {
 	day: number;
 	model: "gpt-6.2-sol" | "gpt-6.2-astra";
 	records: number;
@@ -232,7 +232,9 @@ export async function recordedBilling(path: string | undefined): Promise<Source<
 	}
 }
 
-export async function projectReceipts(cwd: string) {
+export interface ProjectReceipts { stateModified?: number; sampled: number; succeeded: number; failed: number; skipped: number; unavailable?: boolean }
+
+export async function projectReceipts(cwd: string): Promise<ProjectReceipts> {
 	const root = join(cwd, "research");
 	let stateModified: number | undefined;
 	try {
@@ -280,29 +282,3 @@ export class HostSampler {
 	}
 }
 
-export interface GpuReading { index: number; busy: number; used: number; total: number }
-
-export function parseGpuOutput(text: string): GpuReading[] {
-	return text.trim().split(/\r?\n/u).filter(Boolean).flatMap(line => {
-		const parts = line.split(",").map(s => s.trim());
-		if (parts.length !== 4 || !parts.every(part => /^\d+$/.test(part))) return [];
-		const [index, busy, used, total] = parts.map(Number);
-		return busy <= 100 && used <= total && total > 0 ? [{ index, busy, used, total }] : [];
-	});
-}
-
-export async function gpuSnapshot(signal: AbortSignal): Promise<Source<GpuReading[]>> {
-	const command = Bun.which("nvidia-smi");
-	if (!command || (process.platform === "win32" && !command.toLowerCase().endsWith(".exe"))) return unset;
-	try {
-		const child = Bun.spawn([command, "--query-gpu=index,utilization.gpu,memory.used,memory.total", "--format=csv,noheader,nounits"], {
-			stdin: "ignore", stdout: "pipe", stderr: "ignore", signal: AbortSignal.any([signal, AbortSignal.timeout(2500)]),
-			env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot },
-		});
-		const [code, lines] = await Promise.all([child.exited, new Response(child.stdout).text()]);
-		const rows = parseGpuOutput(lines);
-		return code === 0 && rows.length ? ready(rows) : unavailable;
-	} catch {
-		return unavailable;
-	}
-}

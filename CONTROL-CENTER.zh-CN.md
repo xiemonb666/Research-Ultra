@@ -1,39 +1,33 @@
 # Research Ultra 控制中心
 
-Research Ultra 0.1.15 基于 OMP 19.2.0。启动时显示版本和入口，日常状态行保留 `RU` 标识。按 **Alt+X** 或输入 **`/research`** 打开全屏面板。Alt+X 已被占用时使用命令。关闭面板会恢复原编辑器和草稿。
+**Alt+X** 在编辑器上方展开／收起面板。不进入全屏模态，不接管编辑器，不切换终端缓冲区；草稿仍可编辑，原生批准、询问和 Agent Hub 继续拥有各自焦点。已有 Alt+X 绑定时保留原绑定，使用 `/research` 或 `/research close`。`launch --no-control-center` 跳过本次界面加载。
 
-## 安装和交互
-
-在团队压缩包的解压目录运行以下命令。在科研项目目录使用安装时的 launcher 路径启动。
-
-```powershell
-python -B research_ultra.py install
-python -B research_ultra.py doctor
-python -B research_ultra.py launch
-```
-
-`1`–`6`、左右方向键和 Tab 切换页面。方向键或 `j`/`k` 滚动，`r` 刷新当前页，空格暂停显示，`?` 查看快捷键，Esc 关闭。`launch --no-control-center` 可跳过本次面板加载。回滚使用当前发行管理器的 `rollback`。原有 Windows 默认入口读取激活版本，安装无需重新写入 PATH。
-
-`--no-tools`、`--no-extensions`、受信任扩展模式和显式非交互模式沿用原生 CLI 的扩展选择。
-
-| 页面 | 数据与操作 |
+| 操作 | 用法 |
 | --- | --- |
-| Overview | 当前模型和推理级别、上下文估计占用与余量、最近已提交的压缩、Advisor 和后台作业概况 |
-| Team | 当前会话的 Agent 父子关系、状态、已知模型和推理级别、Advisor 待处理工作与分级意见数；`Alt+A` 进入 Agent Hub |
-| Usage | Sol/Astra 已结算消息、Token 和提示缓存读取份额、60 秒观测速率、TTFT 样本与生成速率、7 个 UTC 日的历史索引、可选 Pixel 账单 |
-| Work | 主机 CPU、RAM、OMP RSS、可用的 NVIDIA 利用率和显存、会话后台作业；`/jobs` 查看详情 |
-| Project | `research/STATE.md` 更新时间、研究运行收据状态、已打开记忆库的聚合计数、可选 Harness² 开发证据及候选机制请求状态 |
-| Health | 运行时与发行版本、启动作用域、有效设置、数据采样延迟、键位诊断 |
+| 开关 | `Alt+X`、`/research`、`/research close`；`Esc` 留给 OMP 原生中止及确认 |
+| 跳页 | 面板展开且输入框为空时按 `Ctrl+←` / `Ctrl+→` 循环切页。也可用 `Alt+1…6`，或 `/research overview`、`team`、`usage`、`work`、`project`、`health` |
+| 查看详情 | `Alt+,` / `Alt+.` 滚动，Work 页 `Alt+7/8` 选任务；`Alt+9` 刷新、`Alt+Space` 暂停、`Alt+0` 或 `/research help` 帮助 |
+| 原生作业 | 收起栏显示 `/jobs`，输入后查看本会话作业的输出和控制项。`Alt+A` 看 Agent 树，`/advisor status` 查审查 |
+| 执行已审批任务 | **显式** `/research run [任务ID …]`。注册到当前 OMP 的原生后台完成路径；仅打开面板不会运行任务 |
 
-## 数据来源和口径
+快捷键与现有绑定冲突时不抢占；用斜杠命令进页。窄窗口保留退出提示，可直接继续输入。主界面折叠时显示项目作业计数、一个活动任务及其已报告进度；陈旧运行状态标记为上次记录，不视为进程仍活着。
 
-- 实时用量来自当前主会话已结束的助理消息。RPM 和 TPM 是过去 60 秒的观测值，传输重试、辅助调用和服务端配额需要各自的数据。TTFT 采用 OMP 的首输出事件，包含可能先出现的推理项。缓存份额为 `cacheRead / (input + cacheRead + cacheWrite)`。价格来自 OMP 费率配置，覆盖率随记录显示。
-- 历史页只查询发行配置对应的现有 `stats.db`，保留最多 10,000 条最近的 Pixel 记录。索引同步运行在原生 OMP 路径。选择已有 `cache_audit.py billing` 导出的绝对路径 `OMP_RU_BILLING_FILE`，可查看有凭证记录的毛额美元等值和覆盖条数。数据以导出时间为界。
-- `OMP_RU_LAB_STATE` 接受明确选定的项目 Lab SQLite 绝对路径。面板显示开发组聚合状态、已完成对照的经验计数和当前稳定协议修订编号。研究收据页显示 `result.json` 中的退出状态。制品完整性用 `run.py verify` 核验。
-- `—` 表示当前来源未提供该值。GPU 检测使用本机 PATH 上的 `nvidia-smi`，需要所请求字段都可读取。Tern 使用 OMP 保留节点。Windows ConPTY 是本发行实际验证的主终端。
+| 页 | 读法 |
+| --- | --- |
+| Overview | 项目任务摘要、模型／推理强度、上下文占用估计、最近压缩、Advisor 与后台活动 |
+| Team | 本会话 Agent 父子关系、Advisor 运行态与意见计数 |
+| Usage | 当前会话 Sol/Astra 结算消息、TTFT、Token 读份额；所选 profile 的 7 日索引和可选账单导出 |
+| Work | 按活动／排队／终态浏览；选中任务的进度和趋势、依赖边、设备映射、资源预算、候选关键路径和真实阻塞；产物、检查点、收据与验收分别列出 |
+| Project | 续跑索引／可信 runner 收据、记忆聚合、**显式**选择的 Lab 开发对照统计 |
+| Health | OMP/Bun 版本、隔离作用域、有效策略、本地刷新耗时 |
 
-## 实现与复验
+原生 Job 行来自只读快照，**不**调用可能派发模型的 `view()` / caption。显示休眠不是取消／确认作业。高开销查询由本机 Worker 读取；关闭面板不等待 I/O、不向模型发送消息。原生任务完成的后续科研仍受 OMP 的会话路由、停用唤醒及中止规则约束。
 
-发行管理器显式加载扩展。面板只订阅主会话的结束消息，从 OMP 的会话、Job、Agent 和 Advisor 接口取值。打开时每秒采样一次，磁盘来源按页刷新并缓存 15 秒，关闭时清理定时器和 GPU 查询。渲染内容限于固定标签、数值与面板内匿名编号。历史及 Lab 查询使用短生命周期只读 SQLite 连接。
+GPU 利用率、显存、温度、功率和计算 PID 来自调度器、CLI 与面板共同使用的 [NVIDIA 采样器](GPU-TELEMETRY.zh-CN.md)。Work 页显示样本 ID、年龄、查询状态和逐进程显存；WDDM 下的 `N/A` 不会隐藏 PID，旧样本明确标为 `STALE`。训练百分比只用声明的有效 `done/total`；无总量不显示百分比或 ETA。界面不渲染可能含凭据的命令、环境或原始日志。
 
-`bun test ./tests/test_control_center.ts` 检查遥测投影。安装测试依赖 `pywinpty`、`pyte==0.8.2` 和 `Pillow` 后，以 `python -B tests/verify_control_center.py --screens <dir>` 通过实际 Windows ConPTY 检查操作与截图。测试使用临时安装、回环模型端点和本地指纹对照。测试命令关闭 OMP 启动时的技能描述优化以隔离模型流量。界面与键位参考 [OMP Agent Hub](https://github.com/can1357/oh-my-pi/blob/v19.2.0/docs/agent-hub.md)、[K9s](https://k9scli.io/topics/commands/) 和 [btop](https://github.com/aristocratos/btop)。
+现金费用只读取显式 `OMP_RU_BILLING_FILE` 指向的脱敏 Pixel 账单汇总，不用 OMP 估价冒充账单。`OMP_RU_LAB_STATE` 仅查询操作员选定库的开发聚合，不读留出题内容。具体作业协议、实验、迁移见 [通用作业编排](TASKS.zh-CN.md)。
+
+验证：`bun test ./tests/test_control_center.ts`；Windows 安装 `pywinpty`、`pyte==0.8.2` 和 `Pillow` 到隔离环境后执行 `python -B tests/verify_control_center.py --screens <dir>`。测试在一次性 profile 和回环路由上运行，不访问生产或发送真实模型请求。
+升级验收可加 `--upgrade-from <已安装的发行快照目录>`，在临时 profile 检查升级、原生 `doctor`、界面及回滚。
+
+Windows ConPTY 独立验证：从 `Alt+X` 到 Overview 内容 110.2 ms；读取大 Lab 来源时从 `Alt+X` 到收起 108.8 ms。六页、28 列窄窗帮助、草稿、原生确认不受遮挡且 Esc 按原生逻辑，全部通过。面板启停前后准备提示、工具、journal 指纹一致，零请求／零 turn。显式原生波次的独立数值结果为 `2.8125`，并有一个同归属完成、一个 turn、一次成功回环 POST。早期故意返回 HTTP 503 的回环两次收到同一波次 POST，不能用 POST 次数代替逻辑唤醒计数；不据此改动 OMP 重试或用户策略。原用户偶发故障未在生产重现，不把其中一个源码风险冒称唯一原因。

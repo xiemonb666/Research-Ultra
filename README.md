@@ -1,6 +1,6 @@
 # Research Ultra
 
-0.1.15 基于原生 OMP 19.2.0。`Alt+X` 和 `/research` 打开 Research Ultra 控制中心。使用[控制中心手册](CONTROL-CENTER.zh-CN.md)查看界面、数据口径和验证方式，使用[中文手册](MANUAL.zh-CN.md)管理安装、选择性迁移和回滚。[使用范围](READINESS.md#0114-团队维护版)记录沿用的科研能力与候选机制。
+0.1.20 基于原生 OMP 19.2.0。展开控制中心后，输入框为空时可用 `Ctrl+←` / `Ctrl+→` 切页，收起栏显示 `/jobs`。安装、迁移和回滚见[中文手册](MANUAL.zh-CN.md)，使用说明见[控制中心](CONTROL-CENTER.zh-CN.md)、[本机作业编排](TASKS.zh-CN.md)和 [GPU 遥测](GPU-TELEMETRY.zh-CN.md)。
 
 ## 安装和使用
 
@@ -35,7 +35,7 @@ python -B $ru launch -- --resume '<session-id>'
 - **更新**：先退出运行中的 Research Ultra，从新的可信发布目录运行同一条 `install`，再运行 `doctor`。不会联网安装或替换 OMP。保留上一发行副本以便回滚；切换有原子状态记录，可从已经写入的旧／新文件恢复。不要并发运行安装器。
 - **回滚**：`python -B research_ultra.py rollback` 切回前一快照。若手动修改了管理文件，会拒绝写入并提示文件；另存个人差异，恢复发行原件，再重做。`config.yml`、`models.yml`、`overrides.yml` 不是受管理资源。
 - **卸载**：`python -B research_ultra.py uninstall` 仅移除校验一致的发布资源，停止激活；保留个人数据和快照，不删除 Python、OMP、原有 profile 或项目。该操作可回滚。
-- 用 `python -B research_ultra.py pack Research-Ultra-0.1.14.zip` 打包发行清单中的源码、文档和测试。现有 ZIP 会触发拒绝覆盖。通过可信渠道分发并核对散列。Windows 的 `--root` 需位于 home 所在卷。升级后的 `rollback` 和 `audit` 由新版本管理器执行。
+- 用 `python -B research_ultra.py pack Research-Ultra-0.1.20.zip` 打包发行清单。不会覆盖已有 ZIP；通过可信渠道分发并核对散列。Windows 的 `--root` 需位于 home 所在卷。升级后的 `rollback` 和 `audit` 由新版本管理器执行。
 
 ## 科研与改进流程
 

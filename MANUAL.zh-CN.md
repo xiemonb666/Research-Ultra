@@ -2,7 +2,7 @@
 
 ## 1. 选择发行包、验证、启动
 
-0.1.14 维护版用于受控真实科研，面向 Windows 原生 OMP 19.2.0。需要 Python **3.12+**、`omp.exe` 和 Git 在 PATH。解压已核查散列的 ZIP 到长期保留的工具目录，不覆盖旧包。按[使用范围](READINESS.md#0114-团队维护版)选择功能；首次安装从解压目录运行：
+0.1.20 面向 Windows 原生 OMP 19.2.0。需要 Python **3.12+**、`omp.exe` 和 Git 在 PATH。Python 3.12 用户请用 0.1.19 或更新版运行任务编排：旧版可能在探测 CPU 容量时退出。解压已核查散列的 ZIP 到长期保留的工具目录，不覆盖旧包。GPU 遥测诊断见[指南](GPU-TELEMETRY.zh-CN.md)。避免使用已撤回的 0.1.16。首次安装从解压目录运行：
 
 ```powershell
 python -B research_ultra.py install
@@ -21,6 +21,8 @@ python -B $ru launch -- --max-time 20m --warn-cost 2 --max-cost 3
 ```
 
 最后一行只是 CLI 示例，不是推荐额度。`--max-cost` 是本地费用门，在途请求可超限；实际额度从网关确认，保留核心 MAX、必要反证和 Advisor 预留，不用并发限制充当硬钱包上限。现有普通 `omp`、全局配置及其数据库不迁入。所有团队新装要单独走上述检查；符号链接、项目 `.omp`/扩展与发布完整性并不能替代权限隔离。
+
+**Alt+X** 展开/收起[控制中心](CONTROL-CENTER.zh-CN.md)，不接管草稿。批量、训练、数据与分析任务通过[通用编排](TASKS.zh-CN.md)显式登记和审批；`/research run <ID>` 复用原生后台完成唤醒。仅浏览不会启动作业或请求模型。
 
 ## 2. 沿科学问题工作，而非增加推理次数
 

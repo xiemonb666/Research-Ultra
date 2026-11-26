@@ -1,0 +1,307 @@
+"""Local command, authorization, recovery, telemetry and matched-policy acceptance."""
+
+import gzip
+from contextlib import nullcontext
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+SOURCE = Path(__file__).resolve().parents[1]
+TOOLS = SOURCE / "assets/agent/research-ultra"
+PAYLOAD = SOURCE / "tests/task_payload.py"
+sys.path.insert(0, str(TOOLS))
+from gpu_telemetry import admission_devices, collect_gpu, new_frame
+from task_events import Events
+from task_schedule import Supply
+from task_protocol import Store, sha256
+from tasks import Scheduler
+
+
+class Workflow(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="ru work 测试 ")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.project = self.root / "work"
+        self.project.mkdir()
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.env = {**os.environ, "HOME": str(self.home), "USERPROFILE": str(self.home), "PIXEL_API_KEY": "offline-fixture-key"}
+        self.caps = {"cpu": 2, "ram_mib": 256, "io": 1, "agent": 1}
+        self.plan = self.root / "plan.json"
+        self.project.joinpath("input.dat").write_text("1 3 7 12", encoding="ascii")
+        self.gpus = {}
+
+    def program(self, *args, project=None):
+        return [sys.executable, "-B", str(TOOLS / "tasks.py"), "--project", str(project or self.project), *args]
+
+    def call(self, *args, code=0):
+        value = subprocess.run(self.program(*args), env=self.env, capture_output=True, text=True, timeout=12)
+        self.assertEqual(value.returncode, code, value.stdout + value.stderr)
+        return json.loads(value.stdout) if value.stdout else value.stderr
+
+    def record(self, *tasks, code=0):
+        self.plan.write_text(json.dumps({"schema": 1, "limits": self.caps, "gpus": self.gpus, "tasks": tasks}), encoding="utf-8")
+        return self.call("submit", str(self.plan), code=code)
+
+    def task(self, name, op, *params, **extra):
+        return {"id": name, "kind": op, "argv": [sys.executable, "-B", str(PAYLOAD), op, name + ".out", *params], "timeout": 7,
+                "resources": {"cpu": 1, "ram_mib": 48}, "artifacts": [name + ".out"], **extra}
+
+    def frozen(self):
+        return {"input.dat": sha256(self.project / "input.dat")}
+
+    def rows(self):
+        return {r["id"]: r for r in self.call("status")["tasks"]}
+
+    def oracle(self):
+        return 1 + 9 + 49 + 144
+
+    def test_dag_parallel_science_gate_revocation_and_reuse(self):
+        stage = self.task("sum", "total", "input.dat", ".38", inputs=self.frozen(), expected=2)
+        independent = self.task("zip", "zip", "input.dat", ".55", inputs=self.frozen(), expected=1)
+        look = self.task("branch", "scale", "sum.out", deps=[{"task": "sum", "require": "acceptance"}])
+        self.record(stage, independent, look)
+        self.assertEqual(self.call("run")["admitted"], 0)
+        self.call("approve", "sum", "zip", "branch")
+        result = self.call("run")
+        self.assertEqual(result["states"], {"sum": "succeeded", "zip": "succeeded"})
+        rows = self.rows()
+        self.assertLess(max(rows[n]["started"] for n in ("sum", "zip")), min(rows[n]["stopped"] for n in ("sum", "zip")))
+        self.assertEqual(int((self.project / "sum.out").read_text()), self.oracle())
+        self.assertEqual(gzip.decompress((self.project / "zip.out").read_bytes()), (self.project / "input.dat").read_bytes())
+        self.assertIn("not signed", rows["branch"]["reason"])
+        self.assertEqual(rows["sum"]["telemetry"]["phases"][-1]["phase"], "reduce")
+        (self.project / "review.txt").write_text("independent integer oracle: 203", encoding="ascii")
+        self.call("attest", "sum", "acceptance", "review.txt")
+        self.assertEqual(self.call("run", "--until", "branch")["targets"], {"branch": "succeeded"})
+        self.assertEqual(int((self.project / "branch.out").read_text()), 2 * self.oracle())
+        self.assertEqual(self.record(stage, independent, look), {"registered": []})
+        self.assertEqual(self.call("run")["admitted"], 0)
+        self.call("revoke", "sum", "acceptance")
+        new = self.task("child", "scale", "branch.out", deps=[{"task": "branch", "require": "artifact", "path": "branch.out"}])
+        self.record(new)
+        self.call("approve", "child")
+        self.assertEqual(self.call("run")["admitted"], 0)
+        self.assertIn("revoked", self.rows()["child"]["reason"])
+        self.call("attest", "sum", "acceptance", "review.txt")
+        self.assertEqual(self.call("run")["admitted"], 0)
+        self.assertIn("lineage changed", self.rows()["child"]["reason"])
+        self.assertFalse((self.project / "child.out").exists())
+
+    def test_input_drift_cycle_and_DAG_extension(self):
+        immutable = self.task("stale", "total", "input.dat", "0", inputs=self.frozen())
+        self.record(immutable)
+        self.call("approve", "stale")
+        (self.project / "input.dat").write_text("8 3 7 12", encoding="ascii")
+        self.assertEqual(self.call("run", code=1)["states"], {"stale": "invalid_evidence"})
+        self.assertFalse((self.project / "stale.out").exists())
+        a = self.task("a", "env", deps=[{"task": "b", "require": "execution"}])
+        b = self.task("b", "env", deps=[{"task": "a", "require": "execution"}])
+        self.assertIn("cycle", self.record(a, b, code=2))
+        a.pop("deps")
+        self.record(a, b)
+        self.call("approve", "b", "a")
+        self.assertEqual(self.call("run", "--until", "b")["states"], {"a": "succeeded", "b": "succeeded"})
+        self.assertEqual((self.project / "b.out").read_text(), "[]")
+        self.assertIn("different work", self.record({**b, "priority": 7}, code=2))
+
+    def test_external_evidence_and_checkpoint_failure_are_distinct(self):
+        peer = {"id": "peer", "kind": "literature-review", "resources": {"agent": 1}, "artifacts": ["citations.txt"]}
+        failure = self.task("fail", "crash", checkpoint="fail.out")
+        analysis = self.task("after-peer", "env", deps=[{"task": "peer", "require": "decision"}])
+        self.record(peer, failure, analysis)
+        self.call("approve", "peer", "fail", "after-peer")
+        self.call("adopt", "peer", "agent://review")
+        self.assertEqual(self.call("run", code=1)["states"], {"fail": "failed"})
+        self.assertEqual(self.rows()["fail"]["checkpoint"], "fail.out")
+        (self.project / "citations.txt").write_text("Independent bibliography", encoding="ascii")
+        self.assertEqual(self.call("finish-external", "peer")["state"], "succeeded")
+        self.assertEqual(self.call("run")["admitted"], 0)
+        self.call("attest", "peer", "decision", "citations.txt")
+        self.assertEqual(self.call("run")["states"], {"after-peer": "succeeded"})
+
+    @unittest.skipUnless(os.name == "nt", "Windows Job Object containment oracle")
+    def test_timeout_and_crash_recovery_never_replay_or_leave_descendant(self):
+        timeout = self.task("timeout", "child", timeout=1)
+        self.record(timeout)
+        self.call("approve", "timeout")
+        self.assertEqual(self.call("run", code=1)["states"], {"timeout": "timeout"})
+        self.assertFalse((self.project / "timeout.out").exists())
+        crash = self.task("crash", "child", "9")
+        safe = self.task("safe", "env")
+        self.record(crash, safe)
+        self.call("approve", "crash")
+        proc = subprocess.Popen(self.program("run"), env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: (proc.kill(), proc.wait()) if proc.poll() is None else None)
+        end = time.monotonic() + 4
+        with Store(self.project) as db:
+            while not db.db.execute("SELECT 1 FROM events WHERE task='crash' AND name='spawned'").fetchone():
+                self.assertIsNone(proc.poll(), "fixture supervisor stopped before dispatch")
+                self.assertLess(time.monotonic(), end)
+                time.sleep(.02)
+        self.assertIn("another Research Ultra scheduler", self.call("run", code=2))
+        proc.kill()
+        proc.wait(timeout=4)
+        self.assertIn("unconfirmed", self.call("run", code=2))
+        self.assertEqual(self.call("recover", "--confirm-stopped")["interrupted_without_replay"], ["crash"])
+        self.call("approve", "safe")
+        self.assertEqual(self.call("run")["states"], {"safe": "succeeded"})
+        self.assertFalse((self.project / "crash.out").exists())
+        self.assertFalse((self.project / "timeout.out").exists())
+        self.assertEqual(self.rows()["crash"]["state"], "interrupted")
+
+    def test_equals_oracle_for_serial_fifo_and_critical(self):
+        comparison = {}
+        for policy in ("serial", "fifo", "critical"):
+            self.project = self.root / policy
+            self.project.mkdir()
+            (self.project / "input.dat").write_text("1 3 7 12", encoding="ascii")
+            tasks = (self.task("training", "train", ".12", expected=2, profile="linear-oracle"),
+                     self.task("zip", "zip", "input.dat", ".42", expected=1, inputs=self.frozen()),
+                     self.task("reduce", "total", "input.dat", ".17", expected=1, inputs=self.frozen(),
+                               deps=[{"task": "training", "require": "artifact", "path": "training.out"}]))
+            self.record(*tasks)
+            self.call("approve", *(job["id"] for job in tasks))
+            stats = self.call("run", "--policy", policy)
+            rows = self.rows()
+            self.assertEqual(stats["counts"], {"succeeded": 3})
+            self.assertEqual(float((self.project / "training.out").read_text()), 2.8125)
+            self.assertEqual(int((self.project / "reduce.out").read_text()), self.oracle())
+            self.assertEqual(gzip.decompress((self.project / "zip.out").read_bytes()), b"1 3 7 12")
+            self.assertEqual(rows["training"]["telemetry"]["metrics"]["loss"]["trend"], [9, 2.25, .5625, .140625])
+            first, zipped = rows["training"], rows["zip"]
+            self.assertEqual(zipped["started"] < first["stopped"], policy != "serial")
+            self.assertGreaterEqual(rows["reduce"]["started"], first["stopped"])
+            comparison[policy] = {"makespan_s": round(stats["wall_s"], 4), "admission_ms": round(stats["admission_s"] * 1000, 2),
+                                  "projection_ms": round(stats["view_s"] * 1000, 2), "accepted": 3,
+                                  "wait_s": round(sum(row["started"] - row["ready"] for row in rows.values()), 4),
+                                  "cpu_s": round(sum((row["usage"] or {}).get("cpu_s", 0) for row in rows.values()), 4) if os.name == "nt" else None}
+        print("RU_POLICY_COMPARISON", json.dumps(comparison))
+
+    @staticmethod
+    def observed_gpu(uuid, roster):
+        frame = new_frame()
+        frame["queries"].update(device={"state": "ok"}, compute={"state": roster})
+        frame["gpus"][uuid] = {"index": 255, "busy_pct": 0, "free_mib": 4096, "total_mib": 4096, "processes": []}
+        return frame
+
+    def test_unknown_gpu_roster_leaves_job_queued_and_cpu_runs(self):
+        uuid = "gpu-00000000-0000-0000-0000-000000000001"
+        self.caps["cpu"] = 1
+        self.gpus = {uuid: {"vram_mib": 512, "slots": 1}}
+        self.record(self.task("gpu", "env", gpu={"vram_mib": 128}, priority=10), self.task("cpu", "env"))
+        self.call("approve", "gpu", "cpu")
+        reading = self.observed_gpu(uuid, "partial")
+        reading["gpus"][uuid]["idle_samples"] = 2
+        with patch("tasks.collect_gpu", return_value=reading), Store(self.project) as store:
+            result = Scheduler(store, self.root / "owner.json", "critical", 0, []).run()
+        self.assertEqual(result["counts"], {"queued": 1, "succeeded": 1})
+        self.assertIn("verified compute-process roster", self.rows()["gpu"]["reason"])
+        self.assertFalse((self.project / "gpu.out").exists())
+        self.assertEqual((self.project / "cpu.out").read_text(), "[]")
+
+    def test_lost_roster_during_preflight_requeues_without_a_spawn(self):
+        uuid = "gpu-00000000-0000-0000-0000-000000000001"
+        self.gpus = {uuid: {"vram_mib": 512, "slots": 1}}
+        self.record(self.task("gpu", "env", gpu={"vram_mib": 128}))
+        self.call("approve", "gpu")
+        frames = [self.observed_gpu(uuid, status) for status in ("ok", "timeout")]
+        with (patch("tasks.collect_gpu", side_effect=frames), patch("tasks.gpu_lease", side_effect=lambda _: nullcontext()),
+              Store(self.project) as store):
+            result = Scheduler(store, self.root / "owner.json", "critical", 0, []).run()
+        self.assertEqual(result["counts"], {"queued": 1})
+        names = [event["name"] for event in self.call("audit")["events"] if event["task"] == "gpu"]
+        self.assertIn("gpu_deferred", names)
+        self.assertNotIn("spawned", names)
+        self.assertFalse((self.project / "gpu.out").exists())
+
+    def test_cuda_operation_only_when_existing_work_is_idle(self):
+        if os.environ.get("RU_CHECK_CUDA") != "1":
+            self.skipTest("explicit GPU workload validation is disabled")
+        sample = admission_devices(collect_gpu())
+        uuid = next((u for u, g in sample.items() if g["compute_pids"] == [] and g["busy_pct"] is not None
+                     and g["busy_pct"] <= 5 and g["free_mib"] >= 1024), None)
+        if uuid is None:
+            self.skipTest("no NVIDIA device with known idle compute roster and sufficient free memory; existing work left untouched")
+        self.gpus = {uuid: {"vram_mib": 512, "slots": 1}}
+        self.record(self.task("gpu", "gpu", gpu={"vram_mib": 256}), self.task("cpu", "zip", "input.dat", ".44"))
+        self.call("approve", "gpu", "cpu")
+        result = self.call("run", "--wait", "1.5")
+        rows = self.rows()
+        self.assertEqual(rows["cpu"]["state"], "succeeded")
+        if rows["gpu"]["state"] == "queued":
+            self.skipTest("GPU availability changed before admission")
+        self.assertEqual(rows["gpu"]["state"], "succeeded", result)
+        self.assertEqual(int((self.project / "gpu.out").read_text()), 137 * 1024)
+        self.assertEqual(list(rows["gpu"]["allocation"]["gpus"]), [uuid])
+        print("RU_CUDA_ORACLE", json.dumps({"accepted": True, "device_index": sample[uuid]["index"],
+                                           "overlapped": rows["gpu"]["started"] < rows["cpu"]["stopped"]}))
+
+
+class Invariants(unittest.TestCase):
+    def test_strict_backfill_prefers_unrelated_capacity_without_delaying_drain(self):
+        caps = {"limits": {"cpu": 4, "ram_mib": 256, "io": 1, "agent": 1}, "gpus": {}}
+        host = {"cpu": 4, "ram_total_mib": 4096, "ram_available_mib": 1024}
+        supply = Supply(caps, host, {}, [{"resources": {"cpu": 2, "io": 1}, "gpus": {}}])
+        head = {"resources": {"cpu": 3, "io": 1}, "gpu": None}
+        self.assertTrue(supply.choose(head)[2])
+        keep = (*supply.protected(head), "head")
+        runner = {"resources": {"cpu": 1}, "gpu": None}
+        peer = {"resources": {"agent": 1}, "gpu": None}
+        self.assertIsNotNone(supply.choose(runner)[0])  # FIFO would admit this, delaying the protected job.
+        self.assertIn("reserved for head", supply.choose(runner, protect=keep)[1])
+        self.assertIsNotNone(supply.choose(peer, protect=keep)[0])
+
+    def test_gang_reservation_and_owner_checked_compute_sharing(self):
+        a, b = "gpu-a", "gpu-b"
+        cap = {"limits": {"cpu": 4, "ram_mib": 2048}, "gpus": {u: {"vram_mib": 8192, "slots": 2} for u in [a, b]}}
+        host = {"cpu": 4, "ram_total_mib": 4096, "ram_available_mib": 2048}
+        device = lambda pid, idx: {"index": idx, "compute_pids": pid, "busy_pct": 0, "free_mib": 8000}
+        job = {"resources": {"cpu": 1}, "gpu": {"count": 2, "vram_mib": 512, "slots": 1, "devices": [a, b], "shared": True}}
+        self.assertIsNone(Supply(cap, host, {a: device([], 0), b: device([99], 1)}, []).choose(job)[0])
+        ledger = Supply(cap, host, {a: device([], 0), b: device([], 1)}, [])
+        allocation = ledger.choose(job)[0]
+        self.assertEqual(set(allocation["gpus"]), {a, b})
+        ledger.add(allocation)
+        self.assertIsNone(ledger.choose(job)[0], "no same-sample GPU overcommit")
+        observed = {a: device([12], 0), b: device([12], 1)}
+        self.assertIsNone(Supply(cap, host, observed, [allocation], lambda _u, _pid: False, [a, b]).choose(job)[0])
+        self.assertIsNotNone(Supply(cap, host, observed, [allocation], lambda _u, pid: pid == 12, [a, b]).choose(job)[0])
+
+    def test_zero_utilization_never_substitutes_for_known_empty_roster(self):
+        uuid = "gpu-test"
+        caps = {"limits": {"cpu": 2, "ram_mib": 512}, "gpus": {uuid: {"vram_mib": 4096, "slots": 1}}}
+        host = {"cpu": 2, "ram_total_mib": 4096, "ram_available_mib": 4096}
+        ask = {"resources": {"cpu": 1, "ram_mib": 128},
+               "gpu": {"count": 1, "slots": 1, "vram_mib": 128, "devices": [uuid], "shared": False}}
+        sample = {"index": 0, "busy_pct": 0, "free_mib": 4096, "compute_pids": None, "idle_samples": 2}
+        for roster in (None, [317]):
+            sample["compute_pids"] = roster
+            with self.subTest(roster=roster):
+                self.assertIsNone(Supply(caps, host, {uuid: sample}, []).choose(ask)[0])
+        sample["compute_pids"] = []
+        self.assertEqual(list(Supply(caps, host, {uuid: sample}, []).choose(ask)[0]["gpus"]), [uuid])
+
+    def test_events_unknown_progress_and_eta_only_with_measured_advance(self):
+        source = Events(None, True)
+        def feed(value, elapsed):
+            source.feed(b"RU_EVENT " + json.dumps({"v": 1, **value}).encode(), at=time.time(), stamp=elapsed)
+        feed({"phase": "warmup", "progress": {"done": 3, "unit": "batches"}}, 1)
+        self.assertEqual(source.snapshot()["progress"], {"done": 3, "total": None, "unit": "batches", "eta_s": None})
+        feed({"phase": "train", "progress": {"done": 2, "total": 10, "unit": "steps"}}, 2)
+        self.assertIsNone(source.snapshot()["progress"]["eta_s"])
+        feed({"progress": {"done": 4, "total": 10, "unit": "steps"}}, 3)
+        self.assertEqual(source.snapshot()["progress"]["eta_s"], 3)
+        self.assertIsNone(source.snapshot(final=True)["progress"]["eta_s"])
+
+
+if __name__ == "__main__":
+    unittest.main()

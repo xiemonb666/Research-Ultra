@@ -1,0 +1,84 @@
+# 科研作业编排 · Windows 使用与验收协议
+
+## 安装与跑第一个工作流
+
+用 [发行管理器](MANUAL.zh-CN.md) 安装。**安装、启动和打开面板不会自动注册或执行作业。** 从可信项目目录运行：
+
+```powershell
+$ru = '<解压包>\research_ultra.py'
+python -B $ru tasks resources
+python -B $ru tasks submit plan.json
+python -B $ru tasks approve prepare report
+python -B $ru tasks run --until report
+python -B $ru tasks inspect report
+python -B $ru tasks log report stdout
+```
+
+在 OMP 中可用 `/research work` 先检查队列，随后显式 `/research run report` 以原生后台 Job 执行。或者在已获准的原生后台 Bash 中运行上述 `tasks run --until report`，给 Bash 划足波次超时。不用 `notify` 匹配训练日志，不需要模型等待或提供心跳。一个波次运行目标及其祖先；不带目标运行所有已审批且满足条件的本机任务。遇到未满足的人为门禁、无可派发作业时报告实际队列状态，并交还给原生 OMP。`--wait 15` 允许资源回落和新的明确授权在 15 秒静默窗内继续推进；没有创建模型请求。
+
+```json
+{
+  "schema": 1,
+  "limits": {"cpu": 2, "ram_mib": 512, "io": 1},
+  "tasks": [
+    {"id":"prepare", "kind":"math", "argv":["python", "-c", "from pathlib import Path; Path('sum.txt').write_text(str(sum(range(100))))"],
+     "timeout":20, "resources":{"cpu":1,"ram_mib":64}, "artifacts":["sum.txt"]},
+    {"id":"report", "kind":"report", "argv":["python", "-c", "print(int(open('sum.txt').read())*2)"],
+     "timeout":20, "resources":{"cpu":1,"ram_mib":64}, "deps":[{"task":"prepare","require":"artifact","path":"sum.txt"}]}
+  ]
+}
+```
+
+`schema: 1`，CLI `tasks -- --project <目录> status` 可显式选择项目，不隐式越目录找账本。`submit` 是声明、绑定执行文件散列、验证依赖和原子加入，不是授权。`approve` 只批准列出的不可变定义；同 ID 同规格无重复执行，不同规格须新 ID。每个项目固定资源池，支持继续提交节点和引用已有版本（最多 512 个任务版本）。`parent` 是导航关系，不自动形成执行依赖；`kind`、标题、指标不参与路由，可自由增加。`cwd`、`inputs`、`artifacts`、`receipt`、`checkpoint` 都采用项目相对路径；不能重用别的任务声明的输出路径或以符号链接跳出。用 `tasks hash <relpath>` 为 `inputs` 填写脚本、数据、模型配置、检查点等授权字节的 SHA-256；未声明文件不会自动纳入研究身份。
+
+只执行受信任的 argv。Windows 明确调用 `.exe` 或解释器，如 `python`、`pwsh -File`。CPU 任务看不见 CUDA 设备；GPU 任务获得分配的 CUDA UUID，逻辑编号可能变动。除此之外不改动种子、精度、线程数、超参或数据。子进程不继承 Pixel/API 等敏感环境变量。必须使用文件凭据或网络的任务由操作者用原生工具授权、单独执行，再登记外部交接。不是权限沙箱，也不会阻止受信任命令主动读它有权访问的文件。切勿在计划或事件标签中放入凭据。
+
+## 依赖、产物、科研判断
+
+| `deps[].require` | 通过条件 |
+| --- | --- |
+| `execution` | 前置进程或已登记的外部交接成功；不等于科学证明 |
+| `artifact` | 前置成功且指定清单 `path` 的 SHA-256 仍匹配；用于数据、模型或检查点 |
+| `receipt` | 前置声明的 `receipt` 目录通过 `run.py verify` 的新式 seal 校验，且仍是同一归档 |
+| `acceptance` / `evidence` / `decision` / `authorization` | 操作者独立审核后显式记录证明文件；不同类型互不代替 |
+
+`tasks attest <id> <门禁类型> <证明文件>` 绑定当前执行结果及证明字节。`tasks revoke <id> <类型>` 撤回门禁：未开始的后继不得推进；不抢占运行中任务，若版本变化，结束结果不放行后继。重新签署是新版本，先前依赖旧结论的后继不复活。任务开始和发布均校对祖先门禁，封存产物可直接复用；不自动用可疑文件顶替历史结果。不能写作普通字节的科学判断，先由人或独立 Agent 留下可验证记录再签署，不让调度器自行作结论。从可信 `run.py` 接入时沿用干净 Git checkout、明确 seed、独立收据根等协议；GPU `run.py --gpu` 使用独占 lease，应通过原生任务运行并以收据交接，不在已经持同一设备 lease 的编排子命令里套用。收据完整不等于验收。
+
+已有 Bash、Agent、科研脚本与远程结果：不填 `argv` 声明外部节点，`approve` 后用 `tasks adopt <id> <唯一原生或外部ID>` 登记**已知身份**，不会发起、抢占或终止它；有 GPU 时加每个 `--gpu <UUID>`。等原生完成后人工核对进程、产物和日志，`tasks finish-external <id>` / `--failed` 登记事实。需要先验保证资源时，在启动外部程序前由操作者单独核对；`adopt` 是保守会计，不是托管许可。用普通 OMP `/jobs`、`proc://`、`Alt+A`、`wait` 查在途任务；已经结束的旧任务尝试不以新的 ID 偷发。
+
+失败/超时保留退出状态、日志及落盘检查点（若已声明）。显式新 ID、新输出，使用已核对检查点作冻结输入，才续跑。不重新提交未知执行。Windows 由非继承的 Job Object 绑定启动及进程树，直到其清空才释放已知资源；不会用 GPU 采样 PID 杀进程。监督进程硬中断后留下工作站仲裁栅栏。先在原项目查原生 Job、操作系统及输出归属，确认旧进程树已停，才 `tasks recover --confirm-stopped`；未知任务变为中断、不重放。之后 `tasks run` 只推进未执行且仍有权的节点。Linux/macOS 可用普通新进程会话；没有声称 POSIX 脱离进程组的脚本得到 Windows 等价的保护。
+
+## 资源与调度决策
+
+- `cpu`（逻辑线程预约）、`ram_mib`、`io`、`transfer`、自定义资源、Agent/API 令牌等按整数合取预约。不同资源不足不造成无关任务的全局 FIFO 队头阻塞。可用内存按当前观测做保守门控。资源预约不是 CPU 亲和性／内存硬隔离，不会自行更改科学配置。
+- GPU 池按 `tasks resources` 返回的物理 UUID：`"gpus":{"GPU-…":{"vram_mib":12000,"slots":1}}`；任务声明 `"gpu":{"count":1,"vram_mib":4000}`，可限定 `devices`。支持多卡原子预约。首次分配必须有确认**为空**的计算进程名单，以及可用的利用率和显存读数。名单未知时即使连续观察到 0% 利用率也不派发；Work 页显示等待原因，独立 CPU 作业继续。设置设备多个 `slots` **且**任务明确 `shared:true` 才可共享；还需新鲜采样证实运行中的计算进程全部属于本监督者，且利用率与显存满足门槛。驱动不能报告进程时，不能使用自动 GPU 派发；由操作者另行核实并用原生任务启动，再登记外部交接。GPU 遥测和 runner lease 不是机器级许可，不能防止不协作程序在采样后启动。
+- 默认 `critical`：率先处理科学优先级及下游估计路径长的就绪工作，有龄期提升。可行大任务暂缺自身管理的资源时，保留所需的可用部分，其他任务用剩余或不相交资源回填。不预测硬件何时释放、不抢占；可能在过保守的场景落后于首个可行。`--policy fifo` 是首个可行基线，`serial` 是一次只派发一个本机任务的基线。
+- 可提供 `expected` 秒用于排序；不当作 ETA。设置明确可复用的 `profile` 标识后，CPU 独占已验证运行的中位时间可用于同画像、无人工估计的下游排序。`tasks audit` 输出计划等待、准入原因、运行分组、窗口调度/投影成本、Windows 进程树 CPU 时间与峰值提交内存，区分并发与非并发观测。用实测校订下一个计划，绝不自动降低授权资源或改训练配置。主机 GPU 利用率不是某一作业的功耗/吞吐。
+- 每用户单一监督者横跨项目，避免各项目独立透支。项目账本／日志 `.ru-tasks/` 为私有本地状态。团队版 ZIP 不包含账本、锁、结果、凭据或用户会话。迁移只复制经授权的计划、冻结输入、证据及收据；新项目以外部交接方式登记已有结果，不复制活动进程身份。版本回滚不删除项目账本。
+
+## 动态指标与数据通道
+
+无需改核心：默认从 `stdout` 增量读取 `RU_EVENT ` 开头的单行 JSON；正常输出原样留在本地日志。`telemetry:"events"` 时由受信任程序／第三方适配器向环境变量 `RU_TASK_EVENTS` 指定的私有文件追加纯 JSONL；`none` 禁用自报事件。未修改的命令仍有进程状态、运行时间、资源信息和日志；从外部训练格式提取损失等值时，把转换器作为任务适配程序，不令调度器猜测普通文本。
+
+```text
+RU_EVENT {"v":1,"phase":"train","progress":{"done":120,"total":800,"unit":"step"},"metrics":{"epoch":2,"loss":0.31,"accuracy":0.84,"learning_rate":0.0003,"throughput":{"value":950,"unit":"examples/s"}}}
+RU_EVENT {"v":1,"phase":"checkpoint","level":"warning","code":"slow_storage"}
+```
+
+没有总量时省略 `total`（或 `null`）；从正向实测进度推 ETA，阶段、总量、单位或进度回退会重置估计。当前阶段与最后 16 个采样值足以比较不同 seed/模型/数据集/组；这些标识写入 ID 或标题，保留科学语义。每任务最多 20 条动态指标，每次读取最后/增量 64 KiB、每行最多 4 KiB；过快日志的跳窗及非法事件记数。用本机 `tasks log` 显式查看末尾 16 KiB，分享前脱敏；默认面板不把日志喂给模型。检查点所在路径必须纳入 `artifacts`。
+
+## 本地实验与 Harness²
+
+按 `python -B tests/test_tasks.py -v` 比较同命令、资源池与三个独立制品 oracle 的 `serial`、`fifo`、`critical`。小 workload 只评估本机关键路径、开销及安全边界，不外推长时间 CUDA 训练吞吐。对异构设计参考 [Slurm 非推迟回填](https://slurm.schedmd.com/sched_config.html)、[Ray 原子资源包](https://docs.ray.io/en/latest/ray-core/scheduling/placement-group.html) 和 [Nextflow 复用需验证产物](https://docs.seqera.io/nextflow/cache-and-resume)，不引入集群服务。原生集成依据 [OMP 19.2.0 所有者路由和唤醒](https://github.com/can1357/oh-my-pi/blob/v19.2.0/packages/coding-agent/src/session/async-job-delivery.ts)；UI 不读取会派模型的 [Job Widget](https://github.com/can1357/oh-my-pi/blob/v19.2.0/packages/coding-agent/src/job-widgets/types.ts)。
+
+Windows 小型对照同一资源池 (`cpu=2`, `ram_mib=256`)，每臂同一次线性拟合、gzip 和平方和，独立检查权重 `2.8125`、原数据字节和平方和 `203`。每臂一轮，包含等长 I/O 等待以区分排队，**不是**长训练吞吐对照：
+
+| 本地策略 | 完成时间（s） | 合计就绪等待（s） | 准入／快照累计（ms） | 合格制品 |
+| --- | ---: | ---: | ---: | ---: |
+| 串行 `serial` | 1.6052 | 1.2920 | 20.56 / 5.81 | 3/3 |
+| 首个可行 `fifo` | 1.0102 | 0.0706 | 16.98 / 4.14 | 3/3 |
+| 优先级＋保留 `critical` | 1.0000 | 0.0776 | 16.93 / 4.06 | 3/3 |
+
+并行解释了相对串行的主要缩短；没有证据表明当前场景的 `critical` 优于 FIFO（差 10.2 ms，单轮且就绪等待反向）。独立资源反例用占用 CPU/I/O 的前置工作：首个可行会接收占用保留 CPU 的下位任务；保留策略拒绝它，仍可回填独立 Agent 额度。现场 32 逻辑 CPU、约 44.4 GiB RAM、单 RTX 4090（NVIDIA 报 49,140 MiB）。CUDA 真实负载因未满足空闲/可核验进程条件跳过；多卡和共享判据由确定性的资源和归属负对照覆盖，不将其当作硬件跑分。首轮工程检查保留一例 Windows 子任务 `launch_failed`；下一轮将公用 attempts 目录建在监督器启动阶段并记录错误定位，配对全部完成；未得到原失败的 Windows 错误码，不锁定偶发根因。
+
+对真实瓶颈，以脱敏的 `tasks audit` 事件、等待原因、相同科学终点和已验收的产物为证据。冻结相同命令、版本和硬件负载，先与 `fifo` 做小型可推翻对照，再决定是否改资源画像、批次边界或优先级。无真实可辨别结果，不写经验或自动晋升策略；没有授权不派新模型。`lab.py learn` 仍限**已完成、分级、可比较的开发对照**；本机评测不是 Lab 自动学习或留出晋升依据。

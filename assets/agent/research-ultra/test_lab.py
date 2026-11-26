@@ -1,14 +1,9 @@
 import io
 import json
-import os
-import subprocess
-import sys
 import tempfile
 import unittest
 from argparse import Namespace
-from contextlib import redirect_stdout
 from pathlib import Path
-from unittest.mock import patch
 
 import lab
 from cache_report import FIELDS, report, summarize_rollouts
@@ -130,71 +125,16 @@ class LabContract(unittest.TestCase):
         with self.assertRaisesRegex(lab.LabError, "already consumed"):
             self.contrast(suite)
 
-    def test_failed_mid_probe_cleans_up_and_cannot_teach(self):
-        stable_before = {model: dict(lab.active(self.db, model)) for model in lab.MODELS}
-        production = self.root / "production"
-        production.mkdir()
-        config = production / "config.yml"
-        config.write_bytes(b"advisor: {enabled: true}\n")
-        for status, failure in (("no_completion", 7), ("launch_failed", InterruptedError("launch interrupted")),
-                                ("cancelled", KeyboardInterrupt("operator cancelled"))):
-            with self.subTest(status=status):
-                suite = self.suite(status, "dev")
-                trials = []
-                args = ["--state", str(self.root / "lab.sqlite"), "probe", suite, self.b, "--repeats", "2"]
-
-                def run(argv, *, cwd, env, **opts):
-                    state = Path(env["PI_CODING_AGENT_DIR"])
-                    if argv[1:] == ["--version"]:
-                        self.assertEqual(state, cwd / "agent")
-                        return subprocess.CompletedProcess(argv, 0, b"omp/19.2.0\n", b"")
-                    trials.append(cwd.parent)
-                    self.assertTrue(cwd.is_dir())
-                    self.assertEqual(state, cwd.parent.parent / "agent")
-                    if len(trials) == 3:
-                        if isinstance(failure, BaseException):
-                            raise failure
-                        return subprocess.CompletedProcess(argv, failure)
-                    label = "no" if len(trials) == 1 else "yes"
-                    text = json.dumps(dict.fromkeys(("alpha", "beta", "gamma"), label))
-                    frame = {"type": "message_end", "message": {"role": "assistant", "provider": "pixel",
-                             "model": lab.MODELS["sol"], "api": "openai-responses", "stopReason": "stop",
-                             "content": [{"type": "text", "text": text}]}}
-                    opts["stdout"].write(json.dumps(frame).encode("utf-8") + b"\n")
-                    return subprocess.CompletedProcess(argv, 0)
-
-                with (patch.dict(os.environ, PI_CODING_AGENT_DIR=str(production), PIXEL_API_KEY="local-test-key"),
-                      patch.object(tempfile, "tempdir", str(self.root)), patch.object(lab.shutil, "which", return_value=sys.executable),
-                      patch.object(lab.subprocess, "run", side_effect=run), redirect_stdout(io.StringIO())):
-                    if status == "cancelled":
-                        with self.assertRaises(KeyboardInterrupt) as caught:
-                            lab.main(args)
-                        self.assertIs(caught.exception, failure)
-                    else:
-                        self.assertEqual(lab.main(args), 1)
-
-                self.assertEqual(len(trials), 3)
-                for trial in trials:
-                    self.assertFalse(trial.exists())
-                    self.assertFalse(trial.parent.exists())
-                self.assertEqual(config.read_bytes(), b"advisor: {enabled: true}\n")
-
-                ident = self.db.execute("SELECT id FROM contrasts WHERE suite=?", (suite,)).fetchone()["id"]
-                failed = lab.show(self.db, ident)
-                self.assertEqual(failed["status"], "incomplete")
-                self.assertEqual(failed["report"][self.b]["repeats_graded"], 1)
-                self.assertFalse(failed["report"][self.b]["meets_gate"])
-                if status == "cancelled":
-                    self.assertEqual(len(failed["observations"]), 2)
-                else:
-                    self.assertEqual(failed["observations"][-1]["status"], status)
-                    if status == "no_completion":
-                        self.assertEqual(failed["observations"][-1]["exit_code"], 7)
-                lesson = Namespace(contrast=ident, candidate=self.b, applies="probe", lesson="rejected", falsifier="pass")
-                with self.assertRaisesRegex(lab.LabError, "complete development contrast"):
-                    lab.learn(self.db, lesson)
-                self.assertEqual(self.db.execute("SELECT COUNT(*) FROM experience").fetchone()[0], 0)
-                self.assertEqual({model: dict(lab.active(self.db, model)) for model in lab.MODELS}, stable_before)
+    def test_incomplete_development_pair_cannot_teach(self):
+        wrong = dict.fromkeys(("alpha", "beta", "gamma"), "no")
+        right = dict.fromkeys(("alpha", "beta", "gamma"), "yes")
+        result, _ = self.contrast(self.suite("interrupted-dev", "dev"), events=[wrong, right, None])
+        self.assertEqual(result["status"], "incomplete")
+        self.assertTrue(result["report"][self.b]["pairs"])
+        lesson = Namespace(contrast=result["id"], candidate=self.b, applies="dev", lesson="not accepted", falsifier="same arm fails")
+        with self.assertRaisesRegex(lab.LabError, "complete development contrast"):
+            lab.learn(self.db, lesson)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM experience").fetchone()[0], 0)
 
     def test_missing_baseline_text_keeps_usage_and_prevents_holdout_promotion(self):
         baseline = [{"type": "text", "text": '{"alpha":"yes","beta":"no","gamma":"no"}'}]

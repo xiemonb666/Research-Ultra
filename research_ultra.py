@@ -18,7 +18,9 @@ VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[a-z0-9.-]+)?\Z")
 FIXED_EXPORT = (".gitignore", "release.json", "research_ultra.py", "README.md", "CLM-STUDY.md", "CHANGELOG.md",
                 "tests/test_release.py", "tests/verify_clm.ts", "assets/harness.yml", "assets/models.example.yml")
 PUBLIC_EXTRAS = ("CONTEXT-BUDGET.md", "READINESS.md", "MANUAL.zh-CN.md", "tests/verify_rollover.ts",
-                 "CONTROL-CENTER.zh-CN.md", "tests/verify_control_center.py", "tests/control_center_probe.ts", "tests/test_control_center.ts",
+                 "CONTROL-CENTER.zh-CN.md", "TASKS.zh-CN.md", "tests/verify_control_center.py", "tests/control_center_probe.ts",
+                 "tests/test_control_center.ts", "tests/test_tasks.py", "tests/task_payload.py",
+                 "GPU-TELEMETRY.zh-CN.md", "tests/test_gpu_telemetry.py",
                  "tests/verify_context_view.ts", "tests/verify_context_view.py", "tests/verify_revision_refetch.ts",
                  "tests/verify_revision_refetch.py", "studies/revision-refetch/PLAN.md", "studies/revision-refetch/RESULTS.json",
                  "studies/online-context/README.md", "studies/online-context/PLAN.md", "studies/online-context/HANDOFF.md",
@@ -252,12 +254,17 @@ def invocation(root, state, args, clm_manifest=None, *, carry_plan=None, control
         call += ["--config", str(overrides)]
     env = environment(root)
     env.pop("OMP_RU_RELEASE", None)
+    for key in ("OMP_RU_TASK_DRIVER", "OMP_RU_TASK_PYTHON", "OMP_RU_NATIVE_JOB"):
+        env.pop(key, None)
     center = "research-ultra/control_center.ts"
     native_extensions_only = any(a in {"--no-tools", "--no-extensions", "--trusted-extension", "-p", "--print", "--mode"}
                                  or a.startswith(("--trusted-extension=", "--mode=")) for a in args)
     if control_center and not native_extensions_only and center in release(base)["assets"]:
         env["OMP_RU_RELEASE"] = ident
         call += ["-e", str(profile(root) / center)]
+        driver = "research-ultra/tasks.py"
+        if driver in release(base)["assets"]:
+            env.update(OMP_RU_TASK_PYTHON=sys.executable, OMP_RU_TASK_DRIVER=str(profile(root) / driver))
     if clm_manifest is not None:
         env["OMP_CLM_MANIFEST"] = str(clm_manifest.resolve(strict=True))
         call += ["-e", str(profile(root) / "research-ultra" / "clm_workset.ts")]
@@ -305,6 +312,7 @@ def main(argv=None):
     audit = sub.add_parser("audit", help="run cache_audit.py against the selected profile (read-only)")
     audit.add_argument("audit_args", nargs=argparse.REMAINDER)
     sub.add_parser("budget", help="run the selected release's offline context cost estimate").add_argument("plan", type=Path)
+    sub.add_parser("tasks", help="operate the selected release's local task ledger").add_argument("task_args", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
     root = args.root.expanduser().resolve()
     try:
@@ -316,11 +324,18 @@ def main(argv=None):
             result = {"files": len(files)}
         elif args.action == "install":
             result = install(root, SOURCE)
-        elif args.action in ("audit", "budget"):
+        elif args.action in ("audit", "budget", "tasks"):
             selected = state_at(root, recover=False)["active"]
             if selected is None:
-                raise ReleaseError("No active release; install a verified release before auditing or estimating")
+                raise ReleaseError("No active release; install a verified release first")
             snapshot, manifest = verified_release(root, selected)
+            if args.action == "tasks":
+                script = "research-ultra/tasks.py"
+                if "assets/agent/" + script not in manifest:
+                    raise ReleaseError("The active release does not provide workstation orchestration")
+                apply_transition(root, selected, selected, write=False)
+                forwarded = args.task_args[1:] if args.task_args[:1] == ["--"] else args.task_args
+                return subprocess.call([sys.executable, "-B", str(profile(root) / script), *forwarded])
             if args.action == "budget":
                 entry = "assets/agent/research-ultra/context_budget.py"
                 if entry not in manifest:

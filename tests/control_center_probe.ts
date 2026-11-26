@@ -30,6 +30,10 @@ export default function controlCenterProbe(pi: ExtensionAPI) {
 	let requests = 0;
 	pi.on("agent_start", () => { turns++; });
 	pi.on("before_provider_request", () => { requests++; });
+	pi.registerCommand("ru-test-confirm", { async handler(_args, ctx) {
+		const answer = await ctx.ui.confirm("Release safety confirmation", "Esc must dismiss this native prompt, not intercept the composer.");
+		writeFileSync(`${target}.answer`, JSON.stringify(answer));
+	} });
 	pi.registerCommand("ru-test-snapshot", {
 		async handler(_args, ctx) {
 			const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");

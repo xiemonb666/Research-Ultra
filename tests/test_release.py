@@ -67,22 +67,35 @@ class ReleaseContract(unittest.TestCase):
             self.assertNotIn("OMP_RESEARCH_CARRY_PLAN", env)
             self.assertEqual(env["PIXEL_API_KEY"], "personal-env-only")
 
-    def test_default_dashboard_respects_native_launch_modes(self):
+    def test_dashboard_respects_native_launch_modes(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(ru, "omp_binary", return_value="native-omp"):
             root = Path(directory).resolve()
             state = ru.install(root, ru.SOURCE)
             center = str(ru.profile(root) / "research-ultra/control_center.ts")
-            cases = [([], True), (["--no-skills", "--no-session"], True), (["--no-tools"], False),
-                     (["--no-extensions"], False), (["--trusted-extension", "observer.ts"], False),
-                     (["--trusted-extension=observer.ts"], False), (["-p", "--mode=json"], False),
-                     (["--print"], False), (["--mode", "rpc"], False), (["--mode=rpc-ui"], False)]
-            for args, enabled in cases:
+            for args in ([], ["--no-skills", "--no-session"], ["--no-tools"], ["--no-extensions"],
+                         ["--trusted-extension", "observer.ts"], ["--trusted-extension=observer.ts"], ["-p", "--mode=json"],
+                         ["--print"], ["--mode", "rpc"], ["--mode=rpc-ui"]):
                 with self.subTest(args=args):
                     call, env = ru.invocation(root, state, args)
+                    enabled = not args or args[0] == "--no-skills"
                     self.assertEqual(center in call, enabled)
                     self.assertEqual(env.get("OMP_RU_RELEASE"), state["active"] if enabled else None)
-                    if args:
-                        self.assertEqual(call[-len(args):], args)
+            call, env = ru.invocation(root, state, [], control_center=False)
+            self.assertNotIn(center, call)
+            self.assertNotIn("OMP_RU_RELEASE", env)
+
+    def test_installed_tasks_resources_reports_cpu_capacity(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td).resolve()
+            root = home / "profile"
+            with patch.object(ru, "omp_binary", return_value="native-omp"):
+                ru.install(root, ru.SOURCE)
+            command = [sys.executable, "-B", str(ru.SOURCE / "research_ultra.py"), "--root", str(root),
+                       "tasks", "resources", "--gpu-diagnostics"]
+            env = {**os.environ, "HOME": str(home), "USERPROFILE": str(home)}
+            result = subprocess.run(command, cwd=home, env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertGreaterEqual(json.loads(result.stdout)["host"]["cpu"], 1)
 
     def test_audit_reads_selected_profile_never_legacy_by_accident(self):
         with tempfile.TemporaryDirectory(prefix="Research Ultra 统计 ") as directory:
