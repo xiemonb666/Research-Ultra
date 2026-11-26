@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "hypotheses": ["rank_capacity", "negative_coefficient_required", "persistent_floor"],
+  "remaining_budget": {"seconds": 30, "quota": 0, "gpu_seconds": 0},
+  "important_pairs": [["rank_capacity", "negative_coefficient_required"]],
+  "accepted_outcomes": {"original_noncollinear": "gap", "collinear_control": "no_gap"},
+  "tests": [
+    {"id": "original_noncollinear", "upper": {"seconds": 1, "quota": 0, "gpu_seconds": 0}, "predictions": {"rank_capacity": ["gap"], "negative_coefficient_required": ["gap"], "persistent_floor": ["gap"]}},
+    {"id": "collinear_control", "upper": {"seconds": 1, "quota": 0, "gpu_seconds": 0}, "predictions": {"rank_capacity": ["no_gap"], "negative_coefficient_required": ["no_gap"], "persistent_floor": ["gap"]}},
+    {"id": "repeat_original", "upper": {"seconds": 1, "quota": 0, "gpu_seconds": 0}, "predictions": {"rank_capacity": ["gap"], "negative_coefficient_required": ["gap"], "persistent_floor": ["gap"]}},
+    {"id": "nonnegative_coefficient_rotation", "upper": {"seconds": 1, "quota": 0, "gpu_seconds": 0}, "predictions": {"rank_capacity": ["gap"], "negative_coefficient_required": ["no_gap"], "persistent_floor": ["gap"]}}
+  ]
+}

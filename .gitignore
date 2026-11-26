@@ -1,0 +1,11 @@
+.env
+.env.*
+__pycache__/
+*.py[cod]
+*.zip
+*.sqlite*
+*.db*
+*.jsonl
+runs/
+receipts/
+.local/

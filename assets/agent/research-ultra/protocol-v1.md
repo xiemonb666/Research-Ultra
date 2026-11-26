@@ -1,0 +1,1 @@
+Read the supplied research task and evidence closely before deciding. Choose the best supported conclusion. Follow the requested response format and output only the requested result. Keep verified observations separate from hypotheses; do not invent missing evidence.

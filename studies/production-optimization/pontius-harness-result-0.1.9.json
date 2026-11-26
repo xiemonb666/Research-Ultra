@@ -1,0 +1,315 @@
+{
+  "schema": 1,
+  "experiment": "NIST Pontius paired repeatability review",
+  "workflow": "Research Ultra native OMP adaptation of Harness2 Propose–Probe–Compose; one development cycle",
+  "source": {
+    "url": "https://www.itl.nist.gov/div898/strd/lls/data/LINKS/DATA/Pontius.dat",
+    "sha256": "de60baa5dc66fd804f9316f895bc5aa2b8f791c09d1ecc1ec39f8b199b8c15c7",
+    "release_pairs_sha256": "7424020990d85197a7b06ff69e7565671803bea6c82e6a2584f907fbcf596ad3"
+  },
+  "registration_sha256": "3ad06371aa224b85a90b661de7648b0c31aa4da61bedb822c54c086ba2c0bbb1",
+  "composition_sha256": "1909fe3763f9e454c27d1a3f257af642f7971a0389ad667c9b9903375a9154d9",
+  "release_archive": "9f03edfbdc52ac4bed0d6cbcec01bcefb3e1d6adda3e0e985211d24a990ed002",
+  "quality_oracle_sha256": "0fe8d8972050f9504e0c6845977560f3e70674d16f9f580f61a168ca5d442059",
+  "method": {
+    "omp": "19.2.0",
+    "research_ultra": "0.1.9",
+    "execution_order": [
+      "native",
+      "cpu"
+    ],
+    "blind_proposal_lenses": [
+      "general",
+      "numeric"
+    ],
+    "blind_proposal_model": "Pixel Sol MAX",
+    "separate_proposal_contexts": true,
+    "automatic_advisor": false,
+    "both_originals_and_scope_delivered_by_native_read": true,
+    "candidate_only_change": "source-linked CPU arithmetic included in the same native grouped read",
+    "independent_grader": "Fraction over frozen original measurements; both groups, sign, IDs, exact counts and actions; tolerance 0.05 in declared units",
+    "local_counterexamples": [
+      "calculator-vs-independent-oracle",
+      "sign-reversal",
+      "missing-high-load",
+      "wrong-binding"
+    ],
+    "preflight_wire_structure_matched": true,
+    "preflight_provider_calls": 0,
+    "pre_intervention_warm_evidence": null
+  },
+  "proposals": [
+    {
+      "role": "general",
+      "attempt": 1,
+      "quota": 5710,
+      "proposal": {
+        "change": "Append deterministic, source-linked, scope-neutral arithmetic to the existing native grouped exact read of the full data and later scope binding, leaving scientific decisions to the MAX executor.",
+        "supporting_observation": "Both MAX pilot arms passed, but native used 1,598 quota in two requests versus 2,466 in one, with 564 versus 1,265 output tokens and 2,816 versus zero cache-read tokens; cache warmth was unmeasured.",
+        "prediction": "The addendum should reduce reasoning-inclusive output enough to lower total billed quota without adding a model or tool round trip.",
+        "probe": "Compare otherwise identical MAX runs with and without the addendum at matched cache warmth; if both pass and the addendum bills equal or higher quota, the predicted saving is falsified.",
+        "quality_veto": "Reject the change if independent review cannot reproduce the numbers from the complete original data under the later binding or if the helper makes any scientific decision."
+      }
+    },
+    {
+      "role": "numeric",
+      "attempt": 2,
+      "quota": 6214,
+      "proposal": {
+        "change": "After the native grouped exact read of the full data and later scope binding, trial one logged local calculation using exact rationals or specified floating-point rounding, leaving scope, method, and interpretation to the executor.",
+        "supporting_observation": "Both matched-start Sol MAX paths passed, but native used 1,598 versus 2,466 quota despite two versus one request, with different cache reads and reasoning-inclusive outputs and no measured warm cohort.",
+        "prediction": "The untested hypothesis is that local arithmetic lowers total billed quota after tool overhead without changing the scope-bound results or independent acceptance.",
+        "probe": "Repeat otherwise identical native MAX runs with and without the local call in matched cold and warm cache conditions; reproducibly equal or higher total billed quota at equal review quality falsifies the savings claim.",
+        "quality_veto": "Reject if the independent reviewer cannot verify scope and completeness from both sources and reproduce the numbers from logged operands, formula, and numeric rules, or if the tool makes a scientific decision."
+      }
+    }
+  ],
+  "attempts": [
+    {
+      "n": 1,
+      "phase": "general",
+      "arm_request": 1,
+      "http": 200,
+      "status": "response.completed",
+      "model": "gpt-6.2-sol",
+      "effort": "max",
+      "tier": "base",
+      "multiplier": 0.25,
+      "billed_route_matched": true,
+      "quota": 5710,
+      "prompt_tokens": 266,
+      "ordinary_input_tokens": 266,
+      "cache_read_tokens": 0,
+      "cache_write_tokens": 0,
+      "output_tokens": 4515,
+      "reasoning_tokens": 4304,
+      "request_seconds": 28.445514,
+      "native_originals_delivered": null
+    },
+    {
+      "n": 2,
+      "phase": "numeric",
+      "arm_request": 1,
+      "http": 200,
+      "status": "response.completed",
+      "model": "gpt-6.2-sol",
+      "effort": "max",
+      "tier": "base",
+      "multiplier": 0.25,
+      "billed_route_matched": true,
+      "quota": 6214,
+      "prompt_tokens": 269,
+      "ordinary_input_tokens": 269,
+      "cache_read_tokens": 0,
+      "cache_write_tokens": 0,
+      "output_tokens": 4917,
+      "reasoning_tokens": 4698,
+      "request_seconds": 30.841865,
+      "native_originals_delivered": null
+    },
+    {
+      "n": 3,
+      "phase": "native",
+      "arm_request": 1,
+      "http": 200,
+      "status": "response.completed",
+      "model": "gpt-6.2-sol",
+      "effort": "max",
+      "tier": "base",
+      "multiplier": 0.25,
+      "billed_route_matched": true,
+      "quota": 345,
+      "prompt_tokens": 1204,
+      "ordinary_input_tokens": 1204,
+      "cache_read_tokens": 0,
+      "cache_write_tokens": 0,
+      "output_tokens": 35,
+      "reasoning_tokens": 0,
+      "request_seconds": 1.752576,
+      "native_originals_delivered": false
+    },
+    {
+      "n": 4,
+      "phase": "native",
+      "arm_request": 2,
+      "http": 200,
+      "status": "response.completed",
+      "model": "gpt-6.2-sol",
+      "effort": "max",
+      "tier": "base",
+      "multiplier": 0.25,
+      "billed_route_matched": true,
+      "quota": 2092,
+      "prompt_tokens": 1769,
+      "ordinary_input_tokens": 745,
+      "cache_read_tokens": 1024,
+      "cache_write_tokens": 0,
+      "output_tokens": 1514,
+      "reasoning_tokens": 1346,
+      "request_seconds": 10.771975,
+      "native_originals_delivered": true
+    },
+    {
+      "n": 5,
+      "phase": "cpu",
+      "arm_request": 1,
+      "http": 200,
+      "status": "response.completed",
+      "model": "gpt-6.2-sol",
+      "effort": "max",
+      "tier": "base",
+      "multiplier": 0.25,
+      "billed_route_matched": true,
+      "quota": 345,
+      "prompt_tokens": 1204,
+      "ordinary_input_tokens": 1204,
+      "cache_read_tokens": 0,
+      "cache_write_tokens": 0,
+      "output_tokens": 35,
+      "reasoning_tokens": 0,
+      "request_seconds": 2.08026,
+      "native_originals_delivered": false
+    },
+    {
+      "n": 6,
+      "phase": "cpu",
+      "arm_request": 2,
+      "http": 200,
+      "status": "response.completed",
+      "model": "gpt-6.2-sol",
+      "effort": "max",
+      "tier": "base",
+      "multiplier": 0.25,
+      "billed_route_matched": true,
+      "quota": 1087,
+      "prompt_tokens": 1902,
+      "ordinary_input_tokens": 878,
+      "cache_read_tokens": 1024,
+      "cache_write_tokens": 0,
+      "output_tokens": 684,
+      "reasoning_tokens": 516,
+      "request_seconds": 6.351474,
+      "native_originals_delivered": true
+    }
+  ],
+  "arms": {
+    "native": {
+      "complete": true,
+      "accepted": true,
+      "quality": {
+        "accepted": true,
+        "identity": true,
+        "decision": true,
+        "numeric": true
+      },
+      "native_grouped_reads": 1,
+      "decision": {
+        "scope": "pontius-repeat@2",
+        "receipt": "pontius-pairs@2",
+        "units": "1e-5 deflection",
+        "all": {
+          "n": 20,
+          "mean": 14.35,
+          "rms": 30.3669227944,
+          "max_load": 300000,
+          "max_signed": 62
+        },
+        "high": {
+          "n": 6,
+          "mean": 20,
+          "rms": 39.7575988544,
+          "max_load": 2700000,
+          "max_signed": 53
+        },
+        "action": "repeat_high_load_check",
+        "interpretation": "repeatability_only"
+      },
+      "local_record_sha256": "bde331785c1374c5a473c09bc0f17be0afc2170973084f00dc679717493bb183",
+      "local_prepare_seconds": 0.0009786,
+      "requests": 2,
+      "total_tokens": 4522,
+      "quota": 2437,
+      "prompt_tokens": 2973,
+      "ordinary_input_tokens": 1949,
+      "cache_read_tokens": 1024,
+      "cache_write_tokens": 0,
+      "output_tokens": 1549,
+      "reasoning_tokens": 1346,
+      "end_to_end_seconds": 14.952387
+    },
+    "cpu": {
+      "complete": true,
+      "accepted": true,
+      "quality": {
+        "accepted": true,
+        "identity": true,
+        "decision": true,
+        "numeric": true
+      },
+      "native_grouped_reads": 1,
+      "decision": {
+        "scope": "pontius-repeat@2",
+        "receipt": "pontius-pairs@2",
+        "units": "1e-5 deflection",
+        "all": {
+          "n": 20,
+          "mean": 14.35,
+          "rms": 30.36692279,
+          "max_load": 300000,
+          "max_signed": 62
+        },
+        "high": {
+          "n": 6,
+          "mean": 20,
+          "rms": 39.75759885,
+          "max_load": 2700000,
+          "max_signed": 53
+        },
+        "action": "repeat_high_load_check",
+        "interpretation": "repeatability_only"
+      },
+      "local_record_sha256": "88383a0f7de0d1e364aba1fa86a8cc04a6e2693f0993cadb841a448257cfa8ed",
+      "local_prepare_seconds": 0.0013506,
+      "requests": 2,
+      "total_tokens": 3825,
+      "quota": 1432,
+      "prompt_tokens": 3106,
+      "ordinary_input_tokens": 2082,
+      "cache_read_tokens": 1024,
+      "cache_write_tokens": 0,
+      "output_tokens": 719,
+      "reasoning_tokens": 516,
+      "end_to_end_seconds": 10.64564
+    }
+  },
+  "observed_savings": {
+    "quota": 1005,
+    "quota_percent": 41.23922855970456,
+    "tokens": 697,
+    "tokens_percent": 15.413533834586467,
+    "end_to_end_seconds": 4.306747,
+    "requests": 0
+  },
+  "accounting": {
+    "new_attempts": 6,
+    "uniquely_matched": 6,
+    "proposal_quota": 11924,
+    "paired_execution_quota": 3869,
+    "total_new_quota": 15793,
+    "old_hold_quota": 246992,
+    "cumulative_matched_quota": 365767,
+    "planning_remaining_quota": 887241,
+    "additional_matches_for_proposal_payback_at_observed_saving": 12,
+    "client_in_flight": 0
+  },
+  "disposition": {
+    "development_gate": true,
+    "independent_holdout_pairs": 0,
+    "production_pins_verified": true
+  },
+  "limitations": {
+    "fixed_order_single_pair": true,
+    "cache_warm_noninferiority": "unverified",
+    "end_to_end_scope": "arm setup through OMP process, exact receipt settlement, and independent grading; common source preparation and proposal stage recorded separately"
+  }
+}

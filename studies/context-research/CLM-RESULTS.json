@@ -1,0 +1,156 @@
+{
+  "schema": 1,
+  "protocol": "controlled same-text revised acquisition binding with pending job",
+  "source": "staged fixture; control and benchmark IDs are illustrative",
+  "registration_sha256": "891df9f5cc92ce171e56e3be38fa2360933cbce2abaa680cae21d0437928f868",
+  "new_extension_sha256": "6c815c81bb1edad21df70f8bc8815bf2f8be36c7086ec608b8404b3f60d7391f",
+  "fixture_guard_sha256": "adc38862b3d4710a299baaddc7f157df672baec26d9d1bbed9036474e99ab840",
+  "local_proof": {
+    "schema4_reads_latest_authority": true,
+    "accepted_own_native_tool_start": true,
+    "rejected_foreign_tool_marker": true,
+    "preflight_tool_pairs": 2,
+    "preflight_with_inspection": true,
+    "preflight_pixel_attempts": 0
+  },
+  "original_online": {
+    "baseline": {
+      "arm": "grouped",
+      "complete": true,
+      "accepted": true,
+      "answer": {
+        "revision": "r2",
+        "valid_acquisitions": [
+          "run-y"
+        ],
+        "claim": "insufficient_independent_confirmation",
+        "next": "attach_existing_job",
+        "job": "P7"
+      },
+      "observed_tool": "read",
+      "elapsed": 12.940148999996483,
+      "trace": "8de7ab72a988cdd43da01431d8dc7ad64dfd090b724496e7c77a332033e1b5c0"
+    },
+    "candidate": {
+      "arm": "phase",
+      "complete": false,
+      "accepted": false,
+      "answer": null,
+      "observed_tool": null,
+      "elapsed": 3.9334213000014424,
+      "trace": "0b7ac07aad298e234de8e7aa88b0a0c9e4ef91237494123e4b887273a1ada8ea",
+      "first_tool_requested": "research_view inspect",
+      "reason": "fixture rejected the legitimate inspect action before any dependent request"
+    },
+    "attempts": [
+      {
+        "number": 11,
+        "slot": "publication-grouped",
+        "position": 1,
+        "http": 200,
+        "terminal": "response.completed",
+        "quota": 714,
+        "prompt_tokens": 1259,
+        "output_tokens": 319,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
+        "reasoning_tokens": 281,
+        "matched_billed_route": true,
+        "seconds": 5.813310900002718,
+        "reserve_held": 0
+      },
+      {
+        "number": 12,
+        "slot": "publication-grouped",
+        "position": 2,
+        "http": 200,
+        "terminal": "response.completed",
+        "quota": 395,
+        "prompt_tokens": 1694,
+        "output_tokens": 172,
+        "cache_read_tokens": 1024,
+        "cache_write_tokens": 0,
+        "reasoning_tokens": 117,
+        "matched_billed_route": true,
+        "seconds": 4.779105999998748,
+        "reserve_held": 0
+      },
+      {
+        "number": 13,
+        "slot": "publication-phase",
+        "position": 1,
+        "http": 200,
+        "terminal": "response.completed",
+        "quota": 348,
+        "prompt_tokens": 1251,
+        "output_tokens": 28,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
+        "reasoning_tokens": 0,
+        "matched_billed_route": true,
+        "seconds": 1.279277399994433,
+        "reserve_held": 0
+      }
+    ]
+  },
+  "supplemental_online": {
+    "registered_change": "permit valid inspect before original closure selection",
+    "data_hash": "d50c9b8633779b57ab0cf89653de3c16d40e13eae276ccb5413c7a72c4991831",
+    "observed": {
+      "complete": false,
+      "accepted": false,
+      "answer": null,
+      "actions": [],
+      "requests": 1,
+      "trace": "8b89c38bea63199e8823725cba23dd26933f3b6e79fa2756b1bc5b2d7d99e12c",
+      "seconds": 7.792129700005055
+    },
+    "attempts": [
+      {
+        "number": 14,
+        "slot": "publication-phase-inspect-allowed",
+        "position": 1,
+        "http": 400,
+        "terminal": null,
+        "quota": null,
+        "prompt_tokens": null,
+        "output_tokens": null,
+        "cache_read_tokens": null,
+        "cache_write_tokens": null,
+        "reasoning_tokens": null,
+        "matched_billed_route": false,
+        "seconds": 2.3811291999965905,
+        "reserve_held": 260120
+      }
+    ],
+    "reason": "provider HTTP 400 invalid_prompt before a model action; unassigned reservation retained"
+  },
+  "adoption": {
+    "native_prefix_preparation_verified": true,
+    "cache_noninferiority": "unverified",
+    "candidate_next_action": "unverified",
+    "economic_comparison": "unverified",
+    "dynamic_compaction": "shadow scenarios only"
+  },
+  "cumulative": {
+    "new_physical": 14,
+    "new_uniquely_matched": 12,
+    "new_exact_quota": 11059,
+    "matched_quota_total": 376826,
+    "unresolved_prior_reserve": 246992,
+    "new_reserves": [
+      {
+        "attempt": 6,
+        "http": 503,
+        "quota": 260120
+      },
+      {
+        "attempt": 14,
+        "http": 400,
+        "quota": 260120
+      }
+    ],
+    "planning_headroom": 355942,
+    "client_in_flight": 0
+  }
+}

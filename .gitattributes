@@ -1,0 +1,2 @@
+# Preserve the immutable release member bytes on every platform.
+* -text

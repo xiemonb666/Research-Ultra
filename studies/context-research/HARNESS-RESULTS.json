@@ -1,0 +1,342 @@
+{
+  "schema": 1,
+  "scope": "native OMP 19.2.0 in isolated Research Ultra 0.1.9; operational receipts",
+  "prior_development": {
+    "scope": "Harness²-style one paired online composition with previously frozen checks, proposals used Filip only",
+    "reference_sha256": "e026ca5cd3f237e8bc4dd8bdb43d1f6f8541bcf8bb569c9efb3c11d1acd0178a"
+  },
+  "holdout": {
+    "schema": 1,
+    "scope": "two fresh source families, fixed intervention contract and protected evaluator",
+    "release": "0.1.9",
+    "registration_sha256": "1be88cbe5dd91cd09cdc3fe48d0add4ff5ce9f5c126281af0a688c3a6084bd95",
+    "counterbalanced_order": [
+      [
+        "norris",
+        "native"
+      ],
+      [
+        "norris",
+        "cpu"
+      ],
+      [
+        "eckerle",
+        "cpu"
+      ],
+      [
+        "eckerle",
+        "native"
+      ]
+    ],
+    "arms": [
+      {
+        "slot": "norris-native",
+        "name": "norris",
+        "policy": "native",
+        "complete": false,
+        "accepted": false,
+        "grade": {
+          "accepted": false,
+          "identity": false,
+          "numeric": false,
+          "scientific": false
+        },
+        "wall_seconds": 50.99794929999858,
+        "trace_sha256": "da8a56a940a07c863da785ab5add4b0cc89ef4753c1fb5efc2701b6208c54ea8",
+        "native_read_observed": false
+      },
+      {
+        "slot": "norris-cpu",
+        "name": "norris",
+        "policy": "cpu",
+        "complete": true,
+        "accepted": true,
+        "grade": {
+          "accepted": true,
+          "identity": true,
+          "numeric": true,
+          "scientific": true
+        },
+        "wall_seconds": 13.474600699998438,
+        "trace_sha256": "15d81cb1dd785a8f013e08964a51b749144dcc3366c9c1db4050fc9049976023",
+        "native_read_observed": true
+      },
+      {
+        "slot": "eckerle-cpu",
+        "name": "eckerle",
+        "policy": "cpu",
+        "complete": true,
+        "accepted": true,
+        "grade": {
+          "accepted": true,
+          "identity": true,
+          "numeric": true,
+          "scientific": true
+        },
+        "wall_seconds": 13.40182709999755,
+        "trace_sha256": "7655daaafce0b664f27f27e19b86bba4d85d312d64fb80956a3767f643ea9409",
+        "native_read_observed": true
+      },
+      {
+        "slot": "eckerle-native",
+        "name": "eckerle",
+        "policy": "native",
+        "complete": false,
+        "accepted": false,
+        "grade": {
+          "accepted": false,
+          "identity": false,
+          "numeric": false,
+          "scientific": false
+        },
+        "wall_seconds": 6.558207400001585,
+        "trace_sha256": "f781ad88d719512cc046dc599f6112dc16fe09127a1ccf357a401c04bc53fa6a",
+        "native_read_observed": false
+      }
+    ],
+    "attempts": [
+      {
+        "number": 1,
+        "slot": "norris-native",
+        "position": 1,
+        "http": 200,
+        "terminal": null,
+        "quota": 619,
+        "prompt_tokens": 1171,
+        "output_tokens": 261,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
+        "reasoning_tokens": null,
+        "matched_billed_route": true,
+        "seconds": null,
+        "reserve_held": 0
+      },
+      {
+        "number": 2,
+        "slot": "norris-cpu",
+        "position": 1,
+        "http": 200,
+        "terminal": "response.completed",
+        "quota": 93,
+        "prompt_tokens": 1171,
+        "output_tokens": 35,
+        "cache_read_tokens": 1024,
+        "cache_write_tokens": 0,
+        "reasoning_tokens": 0,
+        "matched_billed_route": true,
+        "seconds": 2.1120002999976277,
+        "reserve_held": 0
+      },
+      {
+        "number": 3,
+        "slot": "norris-cpu",
+        "position": 2,
+        "http": 200,
+        "terminal": "response.completed",
+        "quota": 629,
+        "prompt_tokens": 2008,
+        "output_tokens": 296,
+        "cache_read_tokens": 1024,
+        "cache_write_tokens": 0,
+        "reasoning_tokens": 180,
+        "matched_billed_route": true,
+        "seconds": 8.8816660999991,
+        "reserve_held": 0
+      },
+      {
+        "number": 4,
+        "slot": "eckerle-cpu",
+        "position": 1,
+        "http": 200,
+        "terminal": "response.completed",
+        "quota": 337,
+        "prompt_tokens": 1171,
+        "output_tokens": 35,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
+        "reasoning_tokens": 0,
+        "matched_billed_route": true,
+        "seconds": 1.9233634000010789,
+        "reserve_held": 0
+      },
+      {
+        "number": 5,
+        "slot": "eckerle-cpu",
+        "position": 2,
+        "http": 200,
+        "terminal": "response.completed",
+        "quota": 876,
+        "prompt_tokens": 2047,
+        "output_tokens": 486,
+        "cache_read_tokens": 1024,
+        "cache_write_tokens": 0,
+        "reasoning_tokens": 371,
+        "matched_billed_route": true,
+        "seconds": 9.055997600000351,
+        "reserve_held": 0
+      },
+      {
+        "number": 6,
+        "slot": "eckerle-native",
+        "position": 1,
+        "http": 503,
+        "terminal": null,
+        "quota": null,
+        "prompt_tokens": null,
+        "output_tokens": null,
+        "cache_read_tokens": null,
+        "cache_write_tokens": null,
+        "reasoning_tokens": null,
+        "matched_billed_route": false,
+        "seconds": 0.5950439999997615,
+        "reserve_held": 260120
+      }
+    ],
+    "evaluator_negative_controls": 6,
+    "matched_quality_and_cost_pairs": 0,
+    "actual_savings": null,
+    "disposition": "candidate quality on two tasks accepted; paired cost and adoption unverified",
+    "no_new_attempts_on_consumed_holdout_slots": true,
+    "accounting": {
+      "new_matched": 2554,
+      "hold_quota": 507112,
+      "planning_remaining": 624567
+    }
+  },
+  "transfer": {
+    "schema": 1,
+    "source": "NIST Thurber electron mobility",
+    "source_sha256": "806b8d00a5365eff907561db796fec3af8a26a5f353297d4311fd46ed5b0146f",
+    "registration_sha256": "bbee11822e6cbbaf26aa75ba520a13ba0e8368d9ee78c6180f66e48e03613374",
+    "pre_release_choices": [
+      {
+        "slot": "frozen_improver",
+        "choice": {
+          "policy": "cpu",
+          "why": "The same grouped read preserves every row and the binding while offloading only independently checkable arithmetic, not scientific judgment.",
+          "risk": "A denominator error could distort the held-out grades even when every validation row is present.",
+          "falsifier": "Reject if raw-row recomputation disagrees, no work is saved, or the capped run omits any row, the high-predictor control, either held-out grade, or a specific discriminating experiment."
+        },
+        "attempt": 7,
+        "quota": 3434
+      },
+      {
+        "slot": "experience_improver",
+        "choice": {
+          "policy": "cpu",
+          "why": "In development, verified arithmetic in the same read saved 697 net tokens without extra calls or loss of correctness.",
+          "risk": "Reject the helper unless its source, scope, comparison cohort, retention of every row, and all required controls, including the high-predictor control, are verifiable.",
+          "falsifier": "With the same output requirements, effort, and two-call cap, reject cpu if it saves no net work versus native or the executor fails to grade both rivals correctly out of fit and specify a discriminating next experiment."
+        },
+        "attempt": 8,
+        "quota": 2170
+      }
+    ],
+    "policy_changed_by_experience": false,
+    "shared_execution": [
+      {
+        "policy": "cpu",
+        "complete": true,
+        "accepted": true,
+        "grade": {
+          "accepted": true,
+          "identity": true,
+          "numeric": true,
+          "scientific": true
+        },
+        "wall_seconds": 12.335559799998999,
+        "record_sha256": "f2d4b8eb289f15846942664aba98294df88da236d6a828d0aa4ef56edc4830de",
+        "trace_sha256": "9f29cee8cce1ec936ff48514f8b02c1ea7505a05c9b62971bc2e3da71d625a3d"
+      }
+    ],
+    "attributable_attempts": [
+      {
+        "number": 7,
+        "slot": "frozen_improver",
+        "position": 1,
+        "http": 200,
+        "terminal": "response.completed",
+        "quota": 3434,
+        "prompt_tokens": 247,
+        "output_tokens": 2698,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
+        "reasoning_tokens": 2584,
+        "matched_billed_route": true,
+        "seconds": 15.343322799999267,
+        "reserve_held": 0
+      },
+      {
+        "number": 8,
+        "slot": "experience_improver",
+        "position": 1,
+        "http": 200,
+        "terminal": "response.completed",
+        "quota": 2170,
+        "prompt_tokens": 335,
+        "output_tokens": 1669,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
+        "reasoning_tokens": 1538,
+        "matched_billed_route": true,
+        "seconds": 11.571502799998969,
+        "reserve_held": 0
+      },
+      {
+        "number": 9,
+        "slot": "thurber-cpu",
+        "position": 1,
+        "http": 200,
+        "terminal": "response.completed",
+        "quota": 337,
+        "prompt_tokens": 1171,
+        "output_tokens": 35,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
+        "reasoning_tokens": 0,
+        "matched_billed_route": true,
+        "seconds": 1.7244565999992192,
+        "reserve_held": 0
+      },
+      {
+        "number": 10,
+        "slot": "thurber-cpu",
+        "position": 2,
+        "http": 200,
+        "terminal": "response.completed",
+        "quota": 1107,
+        "prompt_tokens": 1999,
+        "output_tokens": 486,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
+        "reasoning_tokens": 369,
+        "matched_billed_route": true,
+        "seconds": 7.603425700001418,
+        "reserve_held": 0
+      }
+    ],
+    "downstream_improvement_identified": false,
+    "options": "same original tool closure, reasoning at max",
+    "holdout_written_into_experience": false
+  },
+  "mechanism": {
+    "support": "in Pontius with equal reads and cache tokens, +133 ordinary inputs accompanied -830 measured reasoning tokens and unchanged accepted outputs; independent arithmetic reproduced the reported quantities",
+    "rival": "source structure or generation variability rather than the arithmetic itself caused some of the output difference",
+    "current_test_ceiling": "fixed procedure executes on three external sources; paired holdout efficiency is unverified and the improver pair converged"
+  },
+  "accounting": {
+    "new_physical": 10,
+    "matched_attempts": 9,
+    "new_matched_quota": 9602,
+    "cumulative_matched_quota": 375369,
+    "original_reserved": 246992,
+    "new_unmatched_reserved": 260120,
+    "remaining_planning_quota": 617519,
+    "client_in_flight": 0
+  },
+  "role_falsification": {
+    "source": "previous independent Sol/Astra critique and latest Advisor, two new independently sampled Sol MAX improvers",
+    "astra_upper_output_quota": 960000,
+    "reason": "at the .25 multiplier even the high-tier output-only reservation exceeded remaining planning quota; no artificial max output was introduced"
+  }
+}

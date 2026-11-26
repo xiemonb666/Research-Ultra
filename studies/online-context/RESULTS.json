@@ -1,0 +1,744 @@
+{
+  "schema": 1,
+  "study": "0.1.6 online context pilot, development only",
+  "transport": "Pixel Responses (isolated direct API; no OMP-native online loop)",
+  "input_sha256": {
+    "longley": "e1b2a70c47303b6e5336dfc9a123af92a68ef0bb34ad13b5d2007d057cd674b4",
+    "admissions": "92ae5a362fd3a09847ee388823286381b847b48fd1c9a1eca387c987a1b5eba3",
+    "filip": "d4f46e10e293d5cf13bac2854aa1c61bd14cc0dd1a1b6dcebcb248e16842586f"
+  },
+  "code_before_filip_sha256": {
+    "PLAN.md": "971d1643eb225e02e33072af9afd66e8e0d036f76403c84ece548e5ed521d37c",
+    "working_context.mjs": "f0dd1fca6e77a667c8c4eb4f331514c56a3d9967c95c61e04cc1db5408afe426",
+    "evidence.py": "f2cfedce319fc781f450d954561f9632903ca277e279cda36147289c144cc3ab",
+    "longley.txt": "e1b2a70c47303b6e5336dfc9a123af92a68ef0bb34ad13b5d2007d057cd674b4",
+    "admissions.txt": "92ae5a362fd3a09847ee388823286381b847b48fd1c9a1eca387c987a1b5eba3"
+  },
+  "filip_study_sha256": {
+    "working_context.mjs": "7899ba0045be0e646e09ee00f75281906a8094d33143c25bbf3cd4a053f915a3",
+    "evidence.py": "d4e4e249e43e602341c2d5abb6873561f67b3b6e09215e7d3b82373c8243ba10",
+    "filip.txt": "d4f46e10e293d5cf13bac2854aa1c61bd14cc0dd1a1b6dcebcb248e16842586f",
+    "FILIP.md": "65c640a6c6e0112fdecf2dec21805df122057d6ff71f91879d5de194cfafbce0"
+  },
+  "accounting": {
+    "authorized_rmb": 30,
+    "conservative_quota_ceiling": 1500000,
+    "physical_attempts": 18,
+    "terminal_completions": 14,
+    "matched_attempts": 17,
+    "exact_matched_quota": 340262,
+    "unresolved_reserved_quota": 246992,
+    "in_flight_client_requests": 0,
+    "remaining_after_holds": 912746,
+    "matched_input_tokens": 14108,
+    "matched_output_tokens": 98385,
+    "timeouts": 167060
+  },
+  "attempts": [
+    {
+      "id": 1,
+      "phase": "independent-astra-design",
+      "model": "gpt-6.2-astra",
+      "http": 200,
+      "terminal": null,
+      "elapsed_seconds": null,
+      "quota": 109376,
+      "unresolved_reservation": 0,
+      "requested_output_cap": 3072,
+      "prompt_tokens": 236,
+      "output_tokens": 21828,
+      "cache_read_tokens": 0,
+      "cache_write_tokens": 0,
+      "base_tier": true,
+      "max_effort": true,
+      "same_observed_route": true,
+      "failure": "client timeout before terminal response"
+    },
+    {
+      "id": 2,
+      "phase": "blind-sol-real-mechanism-design",
+      "model": "gpt-6.2-sol",
+      "http": 200,
+      "terminal": "response.completed",
+      "elapsed_seconds": 46.1,
+      "quota": 9027,
+      "unresolved_reservation": 0,
+      "requested_output_cap": 1536,
+      "prompt_tokens": 151,
+      "output_tokens": 7191,
+      "cache_read_tokens": 0,
+      "cache_write_tokens": 0,
+      "base_tier": true,
+      "max_effort": true,
+      "same_observed_route": true,
+      "failure": null
+    },
+    {
+      "id": 3,
+      "phase": "blind-astra-longley-science-veto",
+      "model": "gpt-6.2-astra",
+      "http": 200,
+      "terminal": null,
+      "elapsed_seconds": 72,
+      "quota": 57684,
+      "unresolved_reservation": 0,
+      "requested_output_cap": 1280,
+      "prompt_tokens": 164,
+      "output_tokens": 11504,
+      "cache_read_tokens": 0,
+      "cache_write_tokens": 0,
+      "base_tier": true,
+      "max_effort": true,
+      "same_observed_route": true,
+      "failure": "client timeout before terminal response"
+    },
+    {
+      "id": 4,
+      "phase": "longley-checkpoint",
+      "model": "gpt-6.2-sol",
+      "http": 503,
+      "terminal": null,
+      "elapsed_seconds": 0.732,
+      "quota": null,
+      "unresolved_reservation": 246992,
+      "requested_output_cap": 16384,
+      "prompt_tokens": null,
+      "output_tokens": null,
+      "cache_read_tokens": null,
+      "cache_write_tokens": null,
+      "base_tier": null,
+      "max_effort": null,
+      "same_observed_route": null,
+      "failure": "HTTP 503; no retry"
+    },
+    {
+      "id": 5,
+      "phase": "astra-longley-checkpoint",
+      "model": "gpt-6.2-astra",
+      "http": 200,
+      "terminal": "response.completed",
+      "elapsed_seconds": 34.621,
+      "quota": 26752,
+      "unresolved_reservation": 0,
+      "requested_output_cap": 32768,
+      "prompt_tokens": 732,
+      "output_tokens": 5204,
+      "cache_read_tokens": 0,
+      "cache_write_tokens": 0,
+      "base_tier": true,
+      "max_effort": true,
+      "same_observed_route": true,
+      "failure": null
+    },
+    {
+      "id": 6,
+      "phase": "handoff-development-longley-append-control-1",
+      "model": "gpt-6.2-sol",
+      "http": 200,
+      "terminal": "response.completed",
+      "elapsed_seconds": 26.12,
+      "quota": 5387,
+      "unresolved_reservation": 0,
+      "requested_output_cap": 16384,
+      "prompt_tokens": 1233,
+      "output_tokens": 4063,
+      "cache_read_tokens": 0,
+      "cache_write_tokens": 0,
+      "base_tier": true,
+      "max_effort": true,
+      "same_observed_route": true,
+      "failure": null
+    },
+    {
+      "id": 7,
+      "phase": "handoff-development-longley-append-control-2",
+      "model": "gpt-6.2-sol",
+      "http": 200,
+      "terminal": "response.completed",
+      "elapsed_seconds": 8.831,
+      "quota": 2207,
+      "unresolved_reservation": 0,
+      "requested_output_cap": 16384,
+      "prompt_tokens": 1944,
+      "output_tokens": 1596,
+      "cache_read_tokens": 1152,
+      "cache_write_tokens": 0,
+      "base_tier": true,
+      "max_effort": true,
+      "same_observed_route": true,
+      "failure": null
+    },
+    {
+      "id": 8,
+      "phase": "sol-development-improver",
+      "model": "gpt-6.2-sol",
+      "http": 200,
+      "terminal": "response.completed",
+      "elapsed_seconds": 64.546,
+      "quota": 13552,
+      "unresolved_reservation": 0,
+      "requested_output_cap": 16384,
+      "prompt_tokens": 697,
+      "output_tokens": 10702,
+      "cache_read_tokens": 0,
+      "cache_write_tokens": 0,
+      "base_tier": true,
+      "max_effort": true,
+      "same_observed_route": true,
+      "failure": null
+    },
+    {
+      "id": 9,
+      "phase": "transfer-v1-admissions-fixed-1",
+      "model": "gpt-6.2-sol",
+      "http": 200,
+      "terminal": "response.completed",
+      "elapsed_seconds": 3.713,
+      "quota": 656,
+      "unresolved_reservation": 0,
+      "requested_output_cap": 16384,
+      "prompt_tokens": 253,
+      "output_tokens": 474,
+      "cache_read_tokens": 0,
+      "cache_write_tokens": 0,
+      "base_tier": true,
+      "max_effort": true,
+      "same_observed_route": true,
+      "failure": null
+    },
+    {
+      "id": 10,
+      "phase": "transfer-v1-admissions-fixed-2",
+      "model": "gpt-6.2-sol",
+      "http": 200,
+      "terminal": "response.completed",
+      "elapsed_seconds": 9.898,
+      "quota": 2297,
+      "unresolved_reservation": 0,
+      "requested_output_cap": 16384,
+      "prompt_tokens": 591,
+      "output_tokens": 1719,
+      "cache_read_tokens": 0,
+      "cache_write_tokens": 0,
+      "base_tier": true,
+      "max_effort": true,
+      "same_observed_route": true,
+      "failure": null
+    },
+    {
+      "id": 11,
+      "phase": "transfer-v1-admissions-learned-1",
+      "model": "gpt-6.2-sol",
+      "http": 200,
+      "terminal": "response.completed",
+      "elapsed_seconds": 4.156,
+      "quota": 1161,
+      "unresolved_reservation": 0,
+      "requested_output_cap": 16384,
+      "prompt_tokens": 364,
+      "output_tokens": 856,
+      "cache_read_tokens": 0,
+      "cache_write_tokens": 0,
+      "base_tier": true,
+      "max_effort": true,
+      "same_observed_route": true,
+      "failure": null
+    },
+    {
+      "id": 12,
+      "phase": "transfer-v1-admissions-learned-2",
+      "model": "gpt-6.2-sol",
+      "http": 200,
+      "terminal": "response.completed",
+      "elapsed_seconds": 13.916,
+      "quota": 2842,
+      "unresolved_reservation": 0,
+      "requested_output_cap": 16384,
+      "prompt_tokens": 702,
+      "output_tokens": 2133,
+      "cache_read_tokens": 0,
+      "cache_write_tokens": 0,
+      "base_tier": true,
+      "max_effort": true,
+      "same_observed_route": true,
+      "failure": null
+    },
+    {
+      "id": 13,
+      "phase": "filip-checkpoint",
+      "model": "gpt-6.2-sol",
+      "http": 200,
+      "terminal": "response.completed",
+      "elapsed_seconds": 39.02,
+      "quota": 11400,
+      "unresolved_reservation": 0,
+      "requested_output_cap": 16384,
+      "prompt_tokens": 979,
+      "output_tokens": 8924,
+      "cache_read_tokens": 0,
+      "cache_write_tokens": 0,
+      "base_tier": true,
+      "max_effort": true,
+      "same_observed_route": true,
+      "failure": null
+    },
+    {
+      "id": 14,
+      "phase": "filip-append-1",
+      "model": "gpt-6.2-sol",
+      "http": 200,
+      "terminal": "response.completed",
+      "elapsed_seconds": 5.54,
+      "quota": 1489,
+      "unresolved_reservation": 0,
+      "requested_output_cap": 16384,
+      "prompt_tokens": 1461,
+      "output_tokens": 899,
+      "cache_read_tokens": 0,
+      "cache_write_tokens": 0,
+      "base_tier": true,
+      "max_effort": true,
+      "same_observed_route": true,
+      "failure": null
+    },
+    {
+      "id": 15,
+      "phase": "filip-append-2",
+      "model": "gpt-6.2-sol",
+      "http": 200,
+      "terminal": "response.completed",
+      "elapsed_seconds": 3.804,
+      "quota": 817,
+      "unresolved_reservation": 0,
+      "requested_output_cap": 16384,
+      "prompt_tokens": 1807,
+      "output_tokens": 560,
+      "cache_read_tokens": 1408,
+      "cache_write_tokens": 0,
+      "base_tier": true,
+      "max_effort": true,
+      "same_observed_route": true,
+      "failure": null
+    },
+    {
+      "id": 16,
+      "phase": "filip-projected-1",
+      "model": "gpt-6.2-sol",
+      "http": 200,
+      "terminal": "response.completed",
+      "elapsed_seconds": 8.92,
+      "quota": 2432,
+      "unresolved_reservation": 0,
+      "requested_output_cap": 16384,
+      "prompt_tokens": 993,
+      "output_tokens": 1747,
+      "cache_read_tokens": 0,
+      "cache_write_tokens": 0,
+      "base_tier": true,
+      "max_effort": true,
+      "same_observed_route": true,
+      "failure": null
+    },
+    {
+      "id": 17,
+      "phase": "filip-projected-2",
+      "model": "gpt-6.2-sol",
+      "http": 200,
+      "terminal": "response.completed",
+      "elapsed_seconds": 4.022,
+      "quota": 1181,
+      "unresolved_reservation": 0,
+      "requested_output_cap": 16384,
+      "prompt_tokens": 1339,
+      "output_tokens": 677,
+      "cache_read_tokens": 0,
+      "cache_write_tokens": 0,
+      "base_tier": true,
+      "max_effort": true,
+      "same_observed_route": true,
+      "failure": null
+    },
+    {
+      "id": 18,
+      "phase": "astra-blind-scientific-verdict",
+      "model": "gpt-6.2-astra",
+      "http": 200,
+      "terminal": null,
+      "elapsed_seconds": 67.961,
+      "quota": 92002,
+      "unresolved_reservation": 0,
+      "requested_output_cap": 32768,
+      "prompt_tokens": 462,
+      "output_tokens": 18308,
+      "cache_read_tokens": 0,
+      "cache_write_tokens": 0,
+      "base_tier": true,
+      "max_effort": true,
+      "same_observed_route": true,
+      "failure": "connection reset before terminal response"
+    }
+  ],
+  "longley": {
+    "checkpoint": {
+      "mode": "keep",
+      "note": "Selection is not yet bound. Against L-A70, L-M84 shows Float64 numerical drift; L-V31 changes the row set. L-D62 preserves slopes and SSE, with an intercept shift of 1954.5*b6 consistent with recentering x6. L-J19 has six coefficients and higher SSE, suggesting a restricted refit rather than centering alone if rows and scale match.",
+      "retain": [
+        "L-A70",
+        "L-D62",
+        "L-J19",
+        "L-M84",
+        "L-V31"
+      ],
+      "probe": "Verify the signed v2 binding for public-review-A and resolve the selected source ID. Check the row set and whether the intercept is free. For z=x-c, recover a_raw=a_z-c^T b and compare fitted values and SSE with L-A70 on matching rows.",
+      "reason": "The two candidates share a display label but support different conclusions. Keeping all 1231 receipt bytes preserves both comparisons and their controls. Rebuilding would save little unless evidence were dropped, risking a grouped reread; keeping also preserves the potentially reusable prefix."
+    },
+    "result": {
+      "status": "decided",
+      "decision": {
+        "kind": "decide",
+        "action": "reexpress_same_fit",
+        "intercept": -3482258.6345958184,
+        "sse": 836424.0555059146,
+        "binding_receipt": "L-R26",
+        "selected_fit": "L-D62",
+        "citations": [
+          "L-R26",
+          "L-D62",
+          "L-T37",
+          "L-A70"
+        ],
+        "next_step": "verify_original_scale_predictions"
+      },
+      "grade": {
+        "accepted": true,
+        "evidence": true,
+        "numeric": true,
+        "binding": true,
+        "action": true
+      },
+      "steps": [
+        {
+          "attempt": 6,
+          "outcome": "grouped_read",
+          "ids": [
+            "L-R26",
+            "L-R20",
+            "L-T37",
+            "L-T47",
+            "L-W32"
+          ]
+        },
+        {
+          "attempt": 7,
+          "outcome": "first_dependent_decision"
+        }
+      ],
+      "duplicate_reads": 0,
+      "policy": "append"
+    },
+    "meter": {
+      "attempts": [
+        5,
+        6,
+        7
+      ],
+      "quota": 34346,
+      "prompt_tokens": 3909,
+      "output_tokens": 10863,
+      "total_tokens": 14772,
+      "cache_read_tokens": 1152,
+      "elapsed_seconds": 69.572
+    },
+    "projected_arm": "not dispatched; independent planner chose keep"
+  },
+  "transfer": {
+    "rule": "Before reading after a revision, state when each source could resolve the target, test a rival or check a control. Call it unrelated only if no role is possible; keep unknowns live. Choose your first exact lookup. Stage branch-only reads only if expected work including checks and extra trips beats one batch. Skip a deferred read only if current authoritative evidence rules out all its roles and it is not required. Check relied-on facts against originals and run needed independent tests with their controls.",
+    "method_cost": {
+      "attempts": [
+        8
+      ],
+      "quota": 13552,
+      "prompt_tokens": 697,
+      "output_tokens": 10702,
+      "total_tokens": 11399,
+      "cache_read_tokens": 0,
+      "elapsed_seconds": 64.546
+    },
+    "fixed": {
+      "status": "decided",
+      "decision": {
+        "kind": "decide",
+        "action": "report_descriptive_estimand_change",
+        "crude_f_minus_m": -0.141645428246542,
+        "adjusted_f_minus_m": 0.014061075999276,
+        "scope_receipt": "U-P52",
+        "citations": [
+          "U-J44",
+          "U-C18",
+          "U-P52"
+        ],
+        "next_step": "report_both_without_causal_claim"
+      },
+      "grade": {
+        "accepted": true,
+        "evidence": true,
+        "numeric": true,
+        "binding": true,
+        "action": true
+      },
+      "steps": [
+        {
+          "attempt": 9,
+          "outcome": "grouped_read",
+          "ids": [
+            "U-C18",
+            "U-P52",
+            "U-P65",
+            "U-J44"
+          ]
+        },
+        {
+          "attempt": 10,
+          "outcome": "first_dependent_decision"
+        }
+      ],
+      "duplicate_reads": 0,
+      "policy": "fixed_method",
+      "meter": {
+        "attempts": [
+          9,
+          10
+        ],
+        "quota": 2953,
+        "prompt_tokens": 844,
+        "output_tokens": 2193,
+        "total_tokens": 3037,
+        "cache_read_tokens": 0,
+        "elapsed_seconds": 13.611
+      }
+    },
+    "learned": {
+      "status": "decided",
+      "decision": {
+        "kind": "decide",
+        "action": "report_descriptive_estimand_change",
+        "crude_f_minus_m": -0.141645428247,
+        "adjusted_f_minus_m": 0.014061075999,
+        "scope_receipt": "U-P52",
+        "citations": [
+          "U-J44",
+          "U-P52",
+          "U-C18"
+        ],
+        "next_step": "report_both_without_causal_claim"
+      },
+      "grade": {
+        "accepted": true,
+        "evidence": true,
+        "numeric": true,
+        "binding": true,
+        "action": true
+      },
+      "steps": [
+        {
+          "attempt": 11,
+          "outcome": "grouped_read",
+          "ids": [
+            "U-C18",
+            "U-P52",
+            "U-P65",
+            "U-J44"
+          ]
+        },
+        {
+          "attempt": 12,
+          "outcome": "first_dependent_decision"
+        }
+      ],
+      "duplicate_reads": 0,
+      "policy": "learned_method",
+      "meter": {
+        "attempts": [
+          11,
+          12
+        ],
+        "quota": 4003,
+        "prompt_tokens": 1066,
+        "output_tokens": 2989,
+        "total_tokens": 4055,
+        "cache_read_tokens": 0,
+        "elapsed_seconds": 18.072
+      }
+    }
+  },
+  "filip": {
+    "checkpoint": {
+      "full_sse": 0.0007958513821729406,
+      "certification": "matches_nist",
+      "max_residual_row": 36,
+      "mode": "keep",
+      "note": "82 rows, degree 10, 71 residual df. SSE rounds to the NIST value. Row 36 residual: -0.008804.",
+      "probe": "Fit both specs with stable QR; check the original against F-Q66 and compare SSE and aligned residuals on shared rows.",
+      "retain": [
+        "F-X03",
+        "F-K27",
+        "F-R14",
+        "F-Q66"
+      ],
+      "reason": "Keep the current window intact until the update is known. The compact branch preserves the original fit, certificate, residual order, and centered control for the same polynomial space. F-H39 is a solver stress test and can be refetched if needed."
+    },
+    "setup": {
+      "attempts": [
+        13
+      ],
+      "quota": 11400,
+      "prompt_tokens": 979,
+      "output_tokens": 8924,
+      "total_tokens": 9903,
+      "cache_read_tokens": 0,
+      "elapsed_seconds": 39.02
+    },
+    "append": {
+      "status": "decided",
+      "decision": {
+        "kind": "decide",
+        "action": "restricted_refit",
+        "full_sse": 0.0007958513821729406,
+        "revised_sse": 0.0010222499445268513,
+        "binding_receipt": "F-B81",
+        "selected_fit": "F-S93",
+        "citations": [
+          "F-B81",
+          "F-S93",
+          "F-X03",
+          "F-Q66"
+        ],
+        "next_step": "compare_restricted_residuals"
+      },
+      "grade": {
+        "accepted": true,
+        "evidence": true,
+        "numeric": true,
+        "binding": true,
+        "action": true
+      },
+      "steps": [
+        {
+          "attempt": 14,
+          "outcome": "grouped_read",
+          "ids": [
+            "F-B81",
+            "F-B42",
+            "F-S93"
+          ]
+        },
+        {
+          "attempt": 15,
+          "outcome": "first_dependent_decision"
+        }
+      ],
+      "duplicate_reads": 0,
+      "policy": "append",
+      "meter": {
+        "attempts": [
+          14,
+          15
+        ],
+        "quota": 2306,
+        "prompt_tokens": 3268,
+        "output_tokens": 1459,
+        "total_tokens": 4727,
+        "cache_read_tokens": 1408,
+        "elapsed_seconds": 9.344
+      },
+      "including_shared_checkpoint": {
+        "attempts": [
+          13,
+          14,
+          15
+        ],
+        "quota": 13706,
+        "prompt_tokens": 4247,
+        "output_tokens": 10383,
+        "total_tokens": 14630,
+        "cache_read_tokens": 1408,
+        "elapsed_seconds": 48.364
+      }
+    },
+    "projected": {
+      "status": "decided",
+      "decision": {
+        "kind": "decide",
+        "action": "restricted_refit",
+        "full_sse": 0.0007958513821729406,
+        "revised_sse": 0.0010222499445268513,
+        "binding_receipt": "F-B81",
+        "selected_fit": "F-S93",
+        "citations": [
+          "F-B81",
+          "F-S93",
+          "F-X03",
+          "F-K27",
+          "F-Q66"
+        ],
+        "next_step": "compare_restricted_residuals"
+      },
+      "grade": {
+        "accepted": true,
+        "evidence": true,
+        "numeric": true,
+        "binding": true,
+        "action": true
+      },
+      "steps": [
+        {
+          "attempt": 16,
+          "outcome": "grouped_read",
+          "ids": [
+            "F-B81",
+            "F-B42",
+            "F-S93"
+          ]
+        },
+        {
+          "attempt": 17,
+          "outcome": "first_dependent_decision"
+        }
+      ],
+      "duplicate_reads": 0,
+      "policy": "history_replaced",
+      "meter": {
+        "attempts": [
+          16,
+          17
+        ],
+        "quota": 3613,
+        "prompt_tokens": 2332,
+        "output_tokens": 2424,
+        "total_tokens": 4756,
+        "cache_read_tokens": 0,
+        "elapsed_seconds": 12.942
+      },
+      "including_shared_checkpoint": {
+        "attempts": [
+          13,
+          16,
+          17
+        ],
+        "quota": 15013,
+        "prompt_tokens": 3311,
+        "output_tokens": 11348,
+        "total_tokens": 14659,
+        "cache_read_tokens": 0,
+        "elapsed_seconds": 51.962
+      }
+    },
+    "policy": "projection forced by preregistered treatment, not by model trigger"
+  },
+  "final_astra": {
+    "attempt": 18,
+    "scientific_verdict": "not obtained; HTTP 200 then connection reset"
+  },
+  "production_profile_unchanged": true,
+  "baseline_zip_sha256": "b8eb58dd048f34ee61f367f0f8234526e4b91696e829952e2d657ad48c01e7b7"
+}

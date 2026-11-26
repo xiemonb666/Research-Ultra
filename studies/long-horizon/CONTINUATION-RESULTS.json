@@ -1,0 +1,115 @@
+{
+  "schema": 1,
+  "study": "native live continuation after a preserved model-authored notebook",
+  "archive_base": "0.1.12",
+  "registration_sha256": "6d78d4e75221967c5c7e132ac09db1f55569eb7804ef91416264ee45669c8c02",
+  "preflight_sha256": "1a6205850f578791f57a6adaa50534c0756a459e3cd299343b029064e50f68a1",
+  "inputs": {
+    "frozen_original_journal_sha256": "ce7877316c9793bdf927edaee88b254cca4ae763a2675cea6d760c62ac1fcf2c",
+    "model_authored_note_sha256": "b12852474a010b39e76e37e955ffe1cbca5f6db157d9a83c67f73ae3cee6a284",
+    "released_audit_sha256": "49e2bfb57a1a80ead9893489921c1a9818fe4aefda33f5193708e94b8eccdca5",
+    "originals": [
+      {
+        "id": "online-context",
+        "sha256": "a0d0232e2245a1710ed12c67f50c77d3b71fb3e2852aa76189614ee10b4f8347"
+      },
+      {
+        "id": "native-rollover",
+        "sha256": "d14e03a6b98da6aa7b2665275820ca8f384d254e996b31be3a1b9bed19f48694"
+      },
+      {
+        "id": "filip-carry",
+        "sha256": "a63af32ea2ca9557579cc5de9a06af2528609e882b26e4394b3f69297ecffa67"
+      },
+      {
+        "id": "pontius",
+        "sha256": "e026ca5cd3f237e8bc4dd8bdb43d1f6f8541bcf8bb569c9efb3c11d1acd0178a"
+      },
+      {
+        "id": "procedure-transfer",
+        "sha256": "9ff575d5574f0a9522973a37c53c7f36cfefd68267753078e3c788e39566494f"
+      },
+      {
+        "id": "live-publication",
+        "sha256": "d36cfd145ed0b25eab5045ade0fa99bbca3afa826250b38f03e09b71f11d2c84"
+      }
+    ]
+  },
+  "isolation": {
+    "unchanged_source_journal": true,
+    "production_unchanged": true,
+    "active_release": "0.1.0",
+    "forced_online_rollover": false,
+    "author_stage_repurchased": false
+  },
+  "native_loopback": {
+    "nonforwarding": true,
+    "paths": {
+      "keep": {
+        "requests": 2,
+        "exact_current_audit_observed": true,
+        "exact_archive_refetch": null,
+        "journal_compactions": 0,
+        "notebook_revisions": 1,
+        "final_archived_pairs": 6,
+        "last_request_bytes": 132744
+      },
+      "refetch": {
+        "requests": 2,
+        "exact_current_audit_observed": true,
+        "exact_archive_refetch": true,
+        "journal_compactions": 0,
+        "notebook_revisions": 1,
+        "final_archived_pairs": 6,
+        "last_request_bytes": 142195
+      },
+      "new-window": {
+        "requests": 4,
+        "exact_current_audit_observed": true,
+        "exact_archive_refetch": null,
+        "journal_compactions": 1,
+        "notebook_revisions": 2,
+        "final_archived_pairs": 0,
+        "last_request_bytes": 21914
+      }
+    },
+    "early_rollover_denied": true,
+    "loss_of_registered_negative_denied": true
+  },
+  "online": {
+    "stage": "independent blind Astra MAX before any Sol continuation",
+    "known_max_effort": true,
+    "native_full_output_allowance": 128000,
+    "requests": 1,
+    "completed_provider_terminals": 0,
+    "first": {
+      "http": 503,
+      "registered_scope_observed": null,
+      "exact_quota": null,
+      "prepared_bytes": 73386,
+      "planning_reserved": 1163945
+    },
+    "retry": false,
+    "first_model_action_accepted": false,
+    "sol_online_resumed": false,
+    "joint_closed_loop_verified": false,
+    "production_cache_noninferiority": "unverified",
+    "paid_rewarming": "unobserved"
+  },
+  "harness_transfer": {
+    "admissible_accepted_successor_evidence": false,
+    "comparison_dispatched": false,
+    "note": "Do not convert this failed reviewer transport into an experience or quality observation. The guard preflight is operational evidence only."
+  },
+  "accounting": {
+    "original_cny": 30,
+    "additional_cny": 40,
+    "total_planning_quota": 3500000,
+    "previous_exact_matched_quota": 385231,
+    "total_exact_matched_quota": 385231,
+    "previous_unknown_reserve": 767232,
+    "new_unmatched_reserve": 1163945,
+    "remaining_planning_quota": 1183592,
+    "client_in_flight": 0
+  }
+}

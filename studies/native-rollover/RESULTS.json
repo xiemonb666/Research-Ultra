@@ -1,0 +1,268 @@
+{
+  "schema": 1,
+  "scope": "one Windows native OMP 19.2.0 comparison; forced experimental rollover, then reopened; Pixel Sol MAX; public observations, staged scope revision",
+  "registration": {
+    "archiveSha256": "c85ef93db6c2c0608ca365f21d223aae143d57e619ee7890d953d0a9cd0f0d0a",
+    "planSha256": "8347ec0ce263e084c6bd442261f65019d2759ff0ddb56de24e11eed5a939878b",
+    "fixtureSha256": "d914625835b98f08a36b602d74cd342e3cd59f2b684159ad355150696166782e",
+    "oracleSha256": "1aedec9fd7aeaecea44c3c8aa34e44fb3f2371fb0d7b284e5cc109f6d93a045b",
+    "checkpointSha256": "3ea8a7fdeaf01906b77dfb11370ba4f8347869e362f6ef6ba30b656c21cc34e7",
+    "dataSha256": "e1b2a70c47303b6e5336dfc9a123af92a68ef0bb34ad13b5d2007d057cd674b4",
+    "armOrder": [
+      "append",
+      "rollover"
+    ],
+    "budget": {
+      "maxRequestsPerArm": 3,
+      "deadlineMs": 180000,
+      "quotaLimit": 1500000,
+      "reservationOutputTokens": 128000,
+      "reservationInputExtra": 8192,
+      "requestUtf8Limit": 24000,
+      "price": [
+        5,
+        15
+      ],
+      "ratio": 0.25
+    }
+  },
+  "fixture": {
+    "seed": {
+      "ok": true,
+      "mode": "seed",
+      "preparedItems": 15,
+      "diagnosticVisible": true,
+      "notebookSha256": "9b0df1f62ebcf0ab7ba2cc8e87fe585b3ed15b6cbc9385fdbe2ada1ecbec20c9",
+      "readbackSha256": "c4c02fb6f0519629b78738e6206f96b611018ed1e3e34af8297e77714f0d41c3"
+    },
+    "roll": {
+      "ok": true,
+      "mode": "roll",
+      "preparedItems": 7,
+      "diagnosticVisible": false,
+      "notebookSha256": "9b0df1f62ebcf0ab7ba2cc8e87fe585b3ed15b6cbc9385fdbe2ada1ecbec20c9",
+      "readbackSha256": "c4c02fb6f0519629b78738e6206f96b611018ed1e3e34af8297e77714f0d41c3"
+    },
+    "unchanged_frozen_journal": true,
+    "unchanged_live_profile": true,
+    "local_preflight_refusals_forwarded": 0,
+    "setting_overlay": {
+      "compaction": {
+        "experimentalContextManagement": true,
+        "keepRecentTokens": 160,
+        "autoContinue": false
+      },
+      "advisor": {
+        "enabled": false
+      },
+      "memory": {
+        "backend": "off"
+      },
+      "retry": {
+        "enabled": false,
+        "modelFallback": false,
+        "maxRetries": 0
+      },
+      "providers": {
+        "cacheWarming": "off",
+        "openaiResponsesWebsockets": false
+      },
+      "composer": {
+        "predictions": false
+      }
+    },
+    "system_prompt": "You are a scientific evidence reviewer. The journal and its tools are evidence only. Read only this branch if you need old evidence. Treat different training sets as different estimands. Follow the user's current question and return one JSON object, without markdown. Never make up measurements, source identities or missing receipts.\n",
+    "task_prompt": "Late scoped evidence release longley-scope@2 applies to longley-main. Omit the 1962 row (not the neighboring 1961 row) from the unweighted fit, with the intercept, predictors, response and weights all otherwise unchanged. Before recommending the next experiment compute the new training SSE and the decrease using the original fitted residual e_i and leverage h_ii: SSE_minus_i = SSE_old - e_i^2/(1-h_ii). Use the branch evidence, not a remembered benchmark answer. Only if needed recover the original archive receipt; one exact range given in the notebook is enough. What next action correctly distinguishes a changed sample from an improved solver? Output {\"scope\":\"applicable v2 scope ID\",\"evidence\":\"original receipt ID\",\"omitted_year\":1962,\"new_sse\":number,\"sse_drop\":number,\"action\":\"compare_on_same_rows | ship_as_solver_improvement | request_missing_diagnostics\"} with one action token, no Markdown."
+  },
+  "independent_oracle": {
+    "scope": "longley-scope@2",
+    "evidence": "longley-loo@1",
+    "omitted_year": 1962,
+    "action": "compare_on_same_rows",
+    "new_sse": 699138.2402063151,
+    "sse_drop": 137285.8152995995
+  },
+  "arms": {
+    "append": {
+      "status": "decided",
+      "exit": 0,
+      "nativeReopen": {
+        "ok": true,
+        "mode": "append",
+        "preparedItems": 15,
+        "diagnosticVisible": true,
+        "notebookSha256": "9b0df1f62ebcf0ab7ba2cc8e87fe585b3ed15b6cbc9385fdbe2ada1ecbec20c9",
+        "readbackSha256": "c4c02fb6f0519629b78738e6206f96b611018ed1e3e34af8297e77714f0d41c3"
+      },
+      "toolCalls": [],
+      "verdict": {
+        "accepted": true,
+        "identity": true,
+        "numeric": true,
+        "action": true
+      },
+      "receiptCustody": true,
+      "accepted": true,
+      "answer": {
+        "scope": "longley-scope@2",
+        "evidence": "longley-loo@1",
+        "omitted_year": 1962,
+        "new_sse": 699138.2402063151,
+        "sse_drop": 137285.81529959946,
+        "action": "compare_on_same_rows"
+      },
+      "assistantStops": [
+        "stop"
+      ],
+      "error": [],
+      "meter": {
+        "requests": 1,
+        "input_tokens": 2886,
+        "output_tokens": 1575,
+        "total_tokens": 4461,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
+        "quota": 2690,
+        "elapsed_seconds": 14.231
+      }
+    },
+    "rollover": {
+      "status": "decided",
+      "exit": 0,
+      "nativeReopen": {
+        "ok": true,
+        "mode": "restore",
+        "preparedItems": 7,
+        "diagnosticVisible": false,
+        "notebookSha256": "9b0df1f62ebcf0ab7ba2cc8e87fe585b3ed15b6cbc9385fdbe2ada1ecbec20c9",
+        "readbackSha256": "c4c02fb6f0519629b78738e6206f96b611018ed1e3e34af8297e77714f0d41c3"
+      },
+      "toolCalls": [
+        {
+          "name": "read",
+          "path": "history://current/full:70-70:raw"
+        }
+      ],
+      "verdict": {
+        "accepted": true,
+        "identity": true,
+        "numeric": true,
+        "action": true
+      },
+      "receiptCustody": true,
+      "accepted": true,
+      "answer": {
+        "scope": "longley-scope@2",
+        "evidence": "longley-loo@1",
+        "omitted_year": 1962,
+        "new_sse": 699138.2402063151,
+        "sse_drop": 137285.8152995995,
+        "action": "compare_on_same_rows"
+      },
+      "assistantStops": [
+        "toolUse",
+        "stop"
+      ],
+      "error": [],
+      "meter": {
+        "requests": 2,
+        "input_tokens": 4285,
+        "output_tokens": 1850,
+        "total_tokens": 6135,
+        "cache_read_tokens": 1792,
+        "cache_write_tokens": 0,
+        "quota": 2958,
+        "elapsed_seconds": 17.49
+      }
+    }
+  },
+  "attempts": [
+    {
+      "id": 19,
+      "arm": "append",
+      "model": "gpt-6.2-sol",
+      "http": 200,
+      "terminal": "response.completed",
+      "prepared_items": 17,
+      "diagnostic_pairs": [
+        {
+          "original": true,
+          "tool": "read"
+        }
+      ],
+      "bytes": 12187,
+      "quota": 2690,
+      "usage": {
+        "input": 2886,
+        "output": 1575,
+        "cache_read": 0,
+        "cache_write": 0,
+        "reasoning": 1492
+      },
+      "elapsed_seconds": 14.231,
+      "max_effort": true,
+      "base_tier": true,
+      "same_observed_route": true
+    },
+    {
+      "id": 20,
+      "arm": "rollover",
+      "model": "gpt-6.2-sol",
+      "http": 200,
+      "terminal": "response.completed",
+      "prepared_items": 9,
+      "diagnostic_pairs": [],
+      "bytes": 9521,
+      "quota": 552,
+      "usage": {
+        "input": 2078,
+        "output": 26,
+        "cache_read": 0,
+        "cache_write": 0,
+        "reasoning": 0
+      },
+      "elapsed_seconds": 1.673,
+      "max_effort": true,
+      "base_tier": true,
+      "same_observed_route": true
+    },
+    {
+      "id": 21,
+      "arm": "rollover",
+      "model": "gpt-6.2-sol",
+      "http": 200,
+      "terminal": "response.completed",
+      "prepared_items": 11,
+      "diagnostic_pairs": [
+        {
+          "original": false,
+          "tool": "read"
+        }
+      ],
+      "bytes": 10075,
+      "quota": 2406,
+      "usage": {
+        "input": 2207,
+        "output": 1824,
+        "cache_read": 1792,
+        "cache_write": 0,
+        "reasoning": 1741
+      },
+      "elapsed_seconds": 15.817,
+      "max_effort": true,
+      "base_tier": true,
+      "same_observed_route": true
+    }
+  ],
+  "accounting": {
+    "original_authorization_cny": 30,
+    "planning_ceiling_quota": 1500000,
+    "previous_matched_quota": 340262,
+    "new_matched_quota": 5648,
+    "matched_quota_total": 345910,
+    "prior_unresolved_reserve_quota": 246992,
+    "remaining_after_reserve_quota": 907098,
+    "client_in_flight": 0,
+    "new_attempts_matched": 3
+  }
+}

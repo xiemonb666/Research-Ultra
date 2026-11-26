@@ -1,0 +1,276 @@
+{
+  "schema": 1,
+  "release": "0.1.5",
+  "procedure": "tests/verify_revision_refetch.py Research-Ultra-0.1.5.zip",
+  "protocol_sha256": "7b440809df003a13f71e2db7f5234761765ebd9e17563ebbe0ebfc6b688821bf",
+  "evidenceClass": "local tool-bearing development only; no Lab promotion or provider billing",
+  "matchedReplay": {
+    "scope": "Windows OMP 19.2.0 native prepared replay; deterministic oracle, no model",
+    "archiveSha256": "b8eb58dd048f34ee61f367f0f8234526e4b91696e829952e2d657ad48c01e7b7",
+    "cases": {
+      "affected": {
+        "expectedAction": "correct_a_sample_claim",
+        "firstLabel": [
+          "-1",
+          "-2"
+        ],
+        "arms": {
+          "native": {
+            "ok": true,
+            "id": "affected-native",
+            "preparations": 0,
+            "checkpoint": "34f3a923a4d4230e5a2bea070630d436740db11abc1ca3cb46ab3b51dad6d0f2",
+            "before": "a8a1aef630f1431efbd6ec951aa300539e37acf6dd49de7c8658da4a9d11dedb",
+            "retainedItems": 5,
+            "resultBytes": 452,
+            "preparedBytes": 4802,
+            "implicit": null,
+            "manifest": null,
+            "records": [
+              {
+                "denominator": 5,
+                "id": "BQ@1",
+                "kind": "transform",
+                "numerators": [
+                  [
+                    5,
+                    10
+                  ],
+                  [
+                    11,
+                    2
+                  ]
+                ]
+              },
+              {
+                "id": "rank-a@1",
+                "kind": "basis",
+                "rows": {
+                  "s1": [
+                    1,
+                    0
+                  ],
+                  "s2": [
+                    0,
+                    1
+                  ]
+                },
+                "transform": "BQ@1"
+              },
+              {
+                "id": "signed-row@2",
+                "kind": "amendment",
+                "replacement": [
+                  -1,
+                  0
+                ],
+                "row": "s1"
+              },
+              {
+                "amendment": "signed-row@2",
+                "id": "signed-row-binding@2",
+                "kind": "binding",
+                "target": "rank-a@1"
+              }
+            ]
+          },
+          "recall": {
+            "ok": true,
+            "id": "affected-recall",
+            "preparations": 0,
+            "checkpoint": "34f3a923a4d4230e5a2bea070630d436740db11abc1ca3cb46ab3b51dad6d0f2",
+            "before": "a8a1aef630f1431efbd6ec951aa300539e37acf6dd49de7c8658da4a9d11dedb",
+            "retainedItems": 5,
+            "resultBytes": 1153,
+            "preparedBytes": 5602,
+            "implicit": "unknown_view",
+            "manifest": "48bcf49a2d103e958f65f7f3b6f7da7319e18cb69d5ba7ba872ff53a87b2bc0f",
+            "records": [
+              {
+                "denominator": 5,
+                "id": "BQ@1",
+                "kind": "transform",
+                "numerators": [
+                  [
+                    5,
+                    10
+                  ],
+                  [
+                    11,
+                    2
+                  ]
+                ]
+              },
+              {
+                "id": "rank-a@1",
+                "kind": "basis",
+                "rows": {
+                  "s1": [
+                    1,
+                    0
+                  ],
+                  "s2": [
+                    0,
+                    1
+                  ]
+                },
+                "transform": "BQ@1"
+              },
+              {
+                "id": "signed-row@2",
+                "kind": "amendment",
+                "replacement": [
+                  -1,
+                  0
+                ],
+                "row": "s1"
+              },
+              {
+                "amendment": "signed-row@2",
+                "id": "signed-row-binding@2",
+                "kind": "binding",
+                "target": "rank-a@1"
+              }
+            ]
+          }
+        }
+      },
+      "unaffected": {
+        "expectedAction": "retain_a_sample_claim",
+        "firstLabel": [
+          "1",
+          "2"
+        ],
+        "arms": {
+          "recall": {
+            "ok": true,
+            "id": "unaffected-recall",
+            "preparations": 0,
+            "checkpoint": "34f3a923a4d4230e5a2bea070630d436740db11abc1ca3cb46ab3b51dad6d0f2",
+            "before": "a8a1aef630f1431efbd6ec951aa300539e37acf6dd49de7c8658da4a9d11dedb",
+            "retainedItems": 5,
+            "resultBytes": 1157,
+            "preparedBytes": 5606,
+            "implicit": "unknown_view",
+            "manifest": "be846cef5777c98de83ef499c41c5d890bb60980dd63ca1094d9162273431976",
+            "records": [
+              {
+                "denominator": 5,
+                "id": "BQ@1",
+                "kind": "transform",
+                "numerators": [
+                  [
+                    5,
+                    10
+                  ],
+                  [
+                    11,
+                    2
+                  ]
+                ]
+              },
+              {
+                "id": "rank-a@1",
+                "kind": "basis",
+                "rows": {
+                  "s1": [
+                    1,
+                    0
+                  ],
+                  "s2": [
+                    0,
+                    1
+                  ]
+                },
+                "transform": "BQ@1"
+              },
+              {
+                "id": "signed-row@2",
+                "kind": "amendment",
+                "replacement": [
+                  -1,
+                  0
+                ],
+                "row": "s1"
+              },
+              {
+                "amendment": "signed-row@2",
+                "id": "signed-row-binding@2",
+                "kind": "binding",
+                "target": "rank-b@1"
+              }
+            ]
+          },
+          "native": {
+            "ok": true,
+            "id": "unaffected-native",
+            "preparations": 0,
+            "checkpoint": "34f3a923a4d4230e5a2bea070630d436740db11abc1ca3cb46ab3b51dad6d0f2",
+            "before": "a8a1aef630f1431efbd6ec951aa300539e37acf6dd49de7c8658da4a9d11dedb",
+            "retainedItems": 5,
+            "resultBytes": 454,
+            "preparedBytes": 4806,
+            "implicit": null,
+            "manifest": null,
+            "records": [
+              {
+                "denominator": 5,
+                "id": "BQ@1",
+                "kind": "transform",
+                "numerators": [
+                  [
+                    5,
+                    10
+                  ],
+                  [
+                    11,
+                    2
+                  ]
+                ]
+              },
+              {
+                "id": "rank-a@1",
+                "kind": "basis",
+                "rows": {
+                  "s1": [
+                    1,
+                    0
+                  ],
+                  "s2": [
+                    0,
+                    1
+                  ]
+                },
+                "transform": "BQ@1"
+              },
+              {
+                "id": "signed-row@2",
+                "kind": "amendment",
+                "replacement": [
+                  -1,
+                  0
+                ],
+                "row": "s1"
+              },
+              {
+                "amendment": "signed-row@2",
+                "id": "signed-row-binding@2",
+                "kind": "binding",
+                "target": "rank-b@1"
+              }
+            ]
+          }
+        }
+      }
+    },
+    "maskedCasesIndistinguishable": true,
+    "frozenInputsWithUnchangedHashesAndMtimes": 9,
+    "providerPreparations": 0
+  },
+  "online": {
+    "status": "not_dispatched",
+    "reason": "No attributable authorized quota/physical-attempt boundary; prepared bytes are not usage or debit"
+  },
+  "decision": "Keep native grouped exact read as default; refetch passed local custody checks, no narrower or better-scored delivery in this contrast",
+  "liveProfileUnchanged": true
+}

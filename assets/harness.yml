@@ -1,0 +1,77 @@
+# Research Ultra release defaults: loaded per launch, never written into the personal config.
+defaultThinkingLevel: max
+textVerbosity: high
+modelRoleStorage: global
+enabledModels: [pixel/gpt-6.2-sol, pixel/gpt-6.2-astra]
+modelProviderOrder: [pixel]
+modelRoles:
+  default: pixel/gpt-6.2-sol:max
+  smol: pixel/gpt-6.2-sol:medium
+  slow: pixel/gpt-6.2-astra:max
+  plan: pixel/gpt-6.2-astra:max
+  task: pixel/gpt-6.2-sol:max
+  advisor: pixel/gpt-6.2-astra:max
+  vision: pixel/gpt-6.2-astra:high
+  tiny: pixel/gpt-6.2-sol:low
+  commit: pixel/gpt-6.2-sol:low
+  memory: pixel/gpt-6.2-sol:medium
+  widget: pixel/gpt-6.2-sol:low
+  judge: "@slow"
+  web: web/hosted
+cycleOrder: [default, slow]
+composer:
+  predictions: false
+advisor:
+  enabled: true
+  reviewMode: agent-end
+  syncBacklog: "1"
+  continueSeverity: blocker
+providers:
+  autoThinkingMaxEffort: max
+  cacheRetention: short
+  cacheWarming: "off"
+provider:
+  appendOnlyContext: "on"
+contextPromotion:
+  enabled: false
+compaction:
+  methodOrder: [handoff, soft]
+  keepRecentTokens: 48000
+memory:
+  backend: mnemopi
+mnemopi:
+  scoping: per-project
+  autoRecall: false
+  autoRetain: false
+  noEmbeddings: true
+  llmMode: none
+secrets:
+  enabled: true
+task:
+  maxConcurrency: 6
+  maxRuntimeMs: 1800000
+  crossInstance: false
+  isolation:
+    enabled: true
+    apply: false
+    merge: patch
+isolation:
+  backend: rcopy
+session:
+  worktreeScope: directory
+display:
+  subagentLivePreview: true
+retry:
+  enabled: true
+  maxRetries: 5
+  modelFallback: true
+  fallbackChains:
+    default: []
+    tiny: []
+    memory: []
+    advisor: []
+    judge: []
+    web: []
+    image: []
+    speech: []
+    dictation: []

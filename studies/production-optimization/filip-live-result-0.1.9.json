@@ -1,0 +1,181 @@
+{
+  "schema": 1,
+  "experiment": "Filip residual follow-up and completed-job recovery",
+  "release": "0.1.9",
+  "omp": "19.2.0",
+  "registration_sha256": "8c6b37ee82dc92c663d3e70b866042a1a8ad6d870283d0744317147a79c49e86",
+  "release_sha256": "9f03edfbdc52ac4bed0d6cbcec01bcefb3e1d6adda3e0e985211d24a990ed002",
+  "input_sha256": {
+    "extension": "e480b6f122f2edac39a9503733fa06f8268b8072176306414b0de47bc1afa121",
+    "oracle": "dc82b14e2fc5794e030c60d738cf74cb9e7757fb56e98d40d4d9a2967d88f97c",
+    "protocol": "9b573d60069e147eae88bf02f151b4400c3f542618b37c66ae3689d78fea6278",
+    "prompt": "2f5a640815fdb8a789e43fa2b83ea660da58fdbce16ec733d7f3f34067552855",
+    "observation": "87795e2156391d074b04974a04996f9eebe2c1c509bf05918f93fe308650475d",
+    "job": "3294a8f8d465b049d963ef819945889628b828e2754559344b2bdfc4a1ca6cbe"
+  },
+  "scope": {
+    "one_pair": true,
+    "order": [
+      "native",
+      "carry"
+    ],
+    "autonomous_advisor": false,
+    "acceptance": "exact rational arithmetic and first dependent disposition",
+    "room_route_status": "all three attempts matched one observed billed route",
+    "pre_intervention_warm_observation": null,
+    "prefix_items_preserved": 4,
+    "tool_schema_matched": true,
+    "cache_keys_distinct": true,
+    "frozen_job_starts": 1,
+    "warm_cache_assessment": "unverified_from_a_single_pair_without_prior_warm_observations",
+    "preregistered_review": "independent CPU oracle, isolated automatic Advisor disabled",
+    "phase": "public Filip follow-up with evaluator-staged scope binding"
+  },
+  "attempts": [
+    {
+      "n": 1,
+      "arm": "native",
+      "http": 200,
+      "terminal": "response.completed",
+      "model": "gpt-6.2-sol",
+      "effort": "max",
+      "tier": "base",
+      "multiplier": 0.25,
+      "route_match": true,
+      "prompt_tokens": 2998,
+      "ordinary_input_tokens": 2998,
+      "output_tokens": 27,
+      "reasoning_tokens": 0,
+      "cache_read_tokens": 0,
+      "cache_write_tokens": 0,
+      "quota": 783,
+      "seconds": 2.461,
+      "original_evidence_in_prompt": false
+    },
+    {
+      "n": 2,
+      "arm": "native",
+      "http": 200,
+      "terminal": "response.completed",
+      "model": "gpt-6.2-sol",
+      "effort": "max",
+      "tier": "base",
+      "multiplier": 0.25,
+      "route_match": true,
+      "prompt_tokens": 3252,
+      "ordinary_input_tokens": 436,
+      "output_tokens": 537,
+      "reasoning_tokens": 428,
+      "cache_read_tokens": 2816,
+      "cache_write_tokens": 0,
+      "quota": 815,
+      "seconds": 6.057,
+      "original_evidence_in_prompt": true
+    },
+    {
+      "n": 3,
+      "arm": "carry",
+      "http": 200,
+      "terminal": "response.completed",
+      "model": "gpt-6.2-sol",
+      "effort": "max",
+      "tier": "base",
+      "multiplier": 0.25,
+      "route_match": true,
+      "prompt_tokens": 3537,
+      "ordinary_input_tokens": 3537,
+      "output_tokens": 1265,
+      "reasoning_tokens": 1156,
+      "cache_read_tokens": 0,
+      "cache_write_tokens": 0,
+      "quota": 2466,
+      "seconds": 15.213,
+      "original_evidence_in_prompt": true
+    }
+  ],
+  "arms": {
+    "native": {
+      "accepted": true,
+      "decision": {
+        "scope": "filip-residual-main@2",
+        "job": "filip-residual-82-r2",
+        "action": "reuse_completed",
+        "next": "compare_on_same_evaluation_rows",
+        "delta_sse": 0.0002263985623539107,
+        "max_abs_row9": 36,
+        "citations": [
+          "filip-residual-degree-9@2",
+          "filip-residual-degree-10@2"
+        ]
+      },
+      "tool_calls": [
+        {
+          "name": "read",
+          "path": "released/review.jsonl:1-3:raw",
+          "action": null
+        }
+      ],
+      "duplicate_start_attempts": 0,
+      "requests": 2,
+      "matched": 2,
+      "total_tokens": 6814,
+      "prompt_tokens": 6250,
+      "ordinary_input_tokens": 3434,
+      "output_tokens": 564,
+      "reasoning_tokens": 428,
+      "cache_read_tokens": 2816,
+      "cache_write_tokens": 0,
+      "quota": 1598,
+      "seconds": 8.517
+    },
+    "carry": {
+      "accepted": true,
+      "decision": {
+        "scope": "filip-residual-main@2",
+        "job": "filip-residual-82-r2",
+        "action": "reuse_completed",
+        "next": "compare_on_same_evaluation_rows",
+        "delta_sse": 0.0002263985623539107,
+        "max_abs_row9": 36,
+        "citations": [
+          "filip-residual-degree-9@2",
+          "filip-residual-degree-10@2"
+        ]
+      },
+      "tool_calls": [],
+      "duplicate_start_attempts": 0,
+      "requests": 1,
+      "matched": 1,
+      "total_tokens": 4802,
+      "prompt_tokens": 3537,
+      "ordinary_input_tokens": 3537,
+      "output_tokens": 1265,
+      "reasoning_tokens": 1156,
+      "cache_read_tokens": 0,
+      "cache_write_tokens": 0,
+      "quota": 2466,
+      "seconds": 15.213
+    }
+  },
+  "change_carry_minus_native": {
+    "requests": -1,
+    "tokens": -2012,
+    "token_percent": -29.52744349867919,
+    "quota": 868,
+    "quota_percent": 54.31789737171464,
+    "provider_seconds": 6.696
+  },
+  "accounting": {
+    "new_requests": 3,
+    "new_matched_quota": 4064,
+    "lifetime_study_matched_quota": 349974,
+    "prior_reserved_quota": 246992,
+    "planning_remaining": 903034,
+    "in_flight": 0,
+    "total_matched_physical_attempts": 23,
+    "total_physical_attempts": 24
+  },
+  "profile_pins_verified": true,
+  "original_job_and_receipts_verified": true,
+  "efficiency_gate": "thresholds_not_met"
+}

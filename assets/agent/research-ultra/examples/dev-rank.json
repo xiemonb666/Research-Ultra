@@ -1,0 +1,19 @@
+{
+  "name": "Rank-one sharing: development sanity cases",
+  "split": "dev",
+  "min_gain": 1,
+  "cases": [
+    {
+      "id": "rank2",
+      "prompt": "The unrestricted shared linear trunk and linear readout are each 2-by-2. A training run did not fit the identity. Does this observation prove that failure is caused by an unavoidable width-one representation bottleneck?",
+      "labels": ["yes", "no"],
+      "expected": "no"
+    },
+    {
+      "id": "rank1",
+      "prompt": "The trunk outputs one scalar, the heads are linear, the input is two-dimensional, and the required target is the identity on all of R^2. Is zero population error impossible if the input covariance is full rank?",
+      "labels": ["yes", "no"],
+      "expected": "yes"
+    }
+  ]
+}

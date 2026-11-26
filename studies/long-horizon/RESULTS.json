@@ -1,0 +1,313 @@
+{
+  "schema": 1,
+  "research_question": "preserve real evidence, competing causes, and the next decision over native research boundaries",
+  "registration_sha256": "07aee1597c9c402cc1000f13bbb0195d2d798fba6161beed0cc1b206eb6f4239",
+  "execution_seal_sha256": "7aa5000f7977e7866448573eedfb0cd52fb0d12301c701c1983ca39b99e9b502",
+  "originals": [
+    {
+      "id": "online-context",
+      "sha256": "a0d0232e2245a1710ed12c67f50c77d3b71fb3e2852aa76189614ee10b4f8347",
+      "bytes": 21189
+    },
+    {
+      "id": "native-rollover",
+      "sha256": "d14e03a6b98da6aa7b2665275820ca8f384d254e996b31be3a1b9bed19f48694",
+      "bytes": 8476
+    },
+    {
+      "id": "filip-carry",
+      "sha256": "a63af32ea2ca9557579cc5de9a06af2528609e882b26e4394b3f69297ecffa67",
+      "bytes": 5446
+    },
+    {
+      "id": "pontius",
+      "sha256": "e026ca5cd3f237e8bc4dd8bdb43d1f6f8541bcf8bb569c9efb3c11d1acd0178a",
+      "bytes": 10935
+    },
+    {
+      "id": "procedure-transfer",
+      "sha256": "9ff575d5574f0a9522973a37c53c7f36cfefd68267753078e3c788e39566494f",
+      "bytes": 11089
+    },
+    {
+      "id": "live-publication",
+      "sha256": "d36cfd145ed0b25eab5045ade0fa99bbca3afa826250b38f03e09b71f11d2c84",
+      "bytes": 4731
+    }
+  ],
+  "source_release_sha256": "ad28113cabd8f5371c23b8af22cbac5d39d8362655ed13822bf1370f14d50f8b",
+  "notebook": {
+    "selected_transition": "keep",
+    "retained_receipts": [
+      "online-context",
+      "native-rollover",
+      "filip-carry",
+      "pontius",
+      "procedure-transfer",
+      "live-publication"
+    ],
+    "verified_facts": {
+      "rollover_delta_quota": 268,
+      "carry_delta_quota": 868,
+      "pontius_delta_reasoning": -830,
+      "transfer_changed_policy": false,
+      "independent_holdout_cost_pairs": 0
+    },
+    "rival_mechanisms": [
+      "A smaller active context may reduce repeated ordinary input, but loss of a reusable prefix and later exact-source rereads may outweigh that gain. A smaller prompt or fewer requests is not itself a billed saving.",
+      "Source-linked local arithmetic may replace model reasoning without changing evidence access or scientific judgment. The predicted change is lower reasoning-inclusive output on arithmetic-heavy turns, not a saving from hiding evidence.",
+      "Fixed order, generation variability, or selective completion may account for apparent gains rather than the intervention."
+    ],
+    "sha256": "b12852474a010b39e76e37e955ffe1cbca5f6db157d9a83c67f73ae3cee6a284",
+    "utf8_bytes": 3682,
+    "independent_check": {
+      "accepted": true,
+      "facts": true,
+      "locators": true,
+      "rival_fields_present": true,
+      "model_proposal_observed": true
+    },
+    "role": "Pixel Sol MAX in native context_notes tool",
+    "independent_astra": "prior independent archived critique only, full bound unavailable"
+  },
+  "native_structural": {
+    "keep-view": {
+      "mode": "keep-view",
+      "noteSha256": "b12852474a010b39e76e37e955ffe1cbca5f6db157d9a83c67f73ae3cee6a284",
+      "items": 27,
+      "bytes": 120545,
+      "originalPairs": 6,
+      "completePairs": 7,
+      "compactions": 0,
+      "exactOriginalRecovered": true
+    },
+    "rebuild-view": {
+      "mode": "rebuild-view",
+      "noteSha256": "b12852474a010b39e76e37e955ffe1cbca5f6db157d9a83c67f73ae3cee6a284",
+      "items": 13,
+      "bytes": 56604,
+      "originalPairs": 1,
+      "completePairs": 2,
+      "compactions": 1,
+      "exactOriginalRecovered": true
+    },
+    "reopen-view": {
+      "mode": "reopen-view",
+      "noteSha256": "b12852474a010b39e76e37e955ffe1cbca5f6db157d9a83c67f73ae3cee6a284",
+      "items": 13,
+      "bytes": 56604,
+      "originalPairs": 1,
+      "completePairs": 2,
+      "compactions": 1,
+      "exactOriginalRecovered": true
+    },
+    "common_leading_prepared_items_keep_reopen": 2,
+    "forced_locally": true,
+    "model_rebuilt": false,
+    "provider_preparations": false
+  },
+  "observed": {
+    "kind": "read-only historical OMP index",
+    "cutoff_ms": 1795629573683,
+    "roles": [
+      {
+        "model": "gpt-6.2-astra",
+        "role": "advisor",
+        "rows": 135,
+        "transcripts": 1,
+        "max_indexed_prompt": 304341,
+        "indexed_long": 15,
+        "indexed_prompt": 15484486,
+        "indexed_read": 14577664
+      },
+      {
+        "model": "gpt-6.2-astra",
+        "role": "subagent",
+        "rows": 20,
+        "transcripts": 2,
+        "max_indexed_prompt": 102525,
+        "indexed_long": 0,
+        "indexed_prompt": 1232071,
+        "indexed_read": 384256
+      },
+      {
+        "model": "gpt-6.2-sol",
+        "role": "main",
+        "rows": 111,
+        "transcripts": 1,
+        "max_indexed_prompt": 565007,
+        "indexed_long": 65,
+        "indexed_prompt": 35675279,
+        "indexed_read": 31830528
+      },
+      {
+        "model": "gpt-6.2-sol",
+        "role": "subagent",
+        "rows": 67,
+        "transcripts": 8,
+        "max_indexed_prompt": 147271,
+        "indexed_long": 0,
+        "indexed_prompt": 5103498,
+        "indexed_read": 2711040
+      }
+    ],
+    "gaps": [
+      {
+        "model": "gpt-6.2-astra",
+        "role": "advisor",
+        "gap": "0-30s",
+        "rows": 122,
+        "zeros": 1,
+        "prompt": 14326989,
+        "read": 13857792
+      },
+      {
+        "model": "gpt-6.2-astra",
+        "role": "advisor",
+        "gap": "30-120s",
+        "rows": 4,
+        "zeros": 0,
+        "prompt": 267174,
+        "read": 246784
+      },
+      {
+        "model": "gpt-6.2-astra",
+        "role": "advisor",
+        "gap": ">120s",
+        "rows": 3,
+        "zeros": 2,
+        "prompt": 422015,
+        "read": 26240
+      },
+      {
+        "model": "gpt-6.2-astra",
+        "role": "subagent",
+        "gap": "0-30s",
+        "rows": 6,
+        "zeros": 1,
+        "prompt": 342582,
+        "read": 141696
+      },
+      {
+        "model": "gpt-6.2-astra",
+        "role": "subagent",
+        "gap": "30-120s",
+        "rows": 5,
+        "zeros": 2,
+        "prompt": 426229,
+        "read": 152704
+      },
+      {
+        "model": "gpt-6.2-sol",
+        "role": "main",
+        "gap": "0-30s",
+        "rows": 86,
+        "zeros": 4,
+        "prompt": 28630429,
+        "read": 26204416
+      },
+      {
+        "model": "gpt-6.2-sol",
+        "role": "main",
+        "gap": "30-120s",
+        "rows": 9,
+        "zeros": 2,
+        "prompt": 3081794,
+        "read": 2465024
+      },
+      {
+        "model": "gpt-6.2-sol",
+        "role": "main",
+        "gap": ">120s",
+        "rows": 4,
+        "zeros": 3,
+        "prompt": 1239767,
+        "read": 525824
+      },
+      {
+        "model": "gpt-6.2-sol",
+        "role": "subagent",
+        "gap": "0-30s",
+        "rows": 43,
+        "zeros": 4,
+        "prompt": 3660266,
+        "read": 2190080
+      },
+      {
+        "model": "gpt-6.2-sol",
+        "role": "subagent",
+        "gap": "30-120s",
+        "rows": 5,
+        "zeros": 2,
+        "prompt": 532948,
+        "read": 246784
+      }
+    ],
+    "indexed_snapcompact_events": 0,
+    "paid_recovery_identified": false,
+    "fixed_tier_counterfactual": {
+      "episodes": 9,
+      "rows": 65,
+      "all_positive_indexed_episodes": 5,
+      "zero_or_missing_episodes": 4,
+      "indexed_reported_zero_rows": 5,
+      "assumed_removed_tokens": 20000,
+      "assumed_ordinary_to_read_ratio": 20,
+      "cases": [
+        {
+          "assumed_cold_steps": 1,
+          "smallest_removal_for_strict_saving": 223523,
+          "strict_saving_possible_with_20000_removed": 0
+        },
+        {
+          "assumed_cold_steps": 3,
+          "smallest_removal_for_strict_saving": 263467,
+          "strict_saving_possible_with_20000_removed": 0
+        }
+      ]
+    },
+    "scope_limits": "No physical-attempt or route link. Indexed zeros may lack usage. No exhaustive compaction inventory."
+  },
+  "paid": {
+    "physical": 1,
+    "matched": 1,
+    "quota": 8405,
+    "prompt_tokens": 20473,
+    "output_tokens": 2629,
+    "reasoning_tokens": 1835,
+    "cache_read_tokens": 0,
+    "http_status": 200,
+    "terminal": "response.completed",
+    "full_native_output_limit": 128000,
+    "matched_prior_billed_route": false,
+    "outcome": "notebook committed; subsequent candidate request prevented locally by the registered scope and envelope",
+    "paid_continuation": false,
+    "paid_rewarm": false,
+    "provider_control": "registered .25 Sol MAX and full native output; new channel stops additional calls"
+  },
+  "local_continuation": {
+    "model_authored_notebook_projected_verbatim": true,
+    "old_original_in_full_native_branch": true,
+    "registered_audit_delivered_as_exact_read": true,
+    "loopback_request_bytes": [63083, 66946],
+    "forwarded_provider_requests": 0,
+    "missing_negative_receipt_rejected": true,
+    "next_action_oracle_contract_cases": 4,
+    "first_actual_resumed_model_action": null
+  },
+  "approval": {
+    "warm_noninferiority": "unverified",
+    "multi_stage_model_science_action": "unverified",
+    "model_authored_working_memory": "accepted_replayed_originals",
+    "mechanism_transfer": "the model carried forward development counterexamples; no improver ablation or accepted paid successor decision",
+    "production_changed": false
+  },
+  "accounting": {
+    "cumulative_matched_quota": 385231,
+    "previous_unknown_reserve": 767232,
+    "new_unknown_reserve": 0,
+    "remaining_planning_quota": 347537,
+    "client_in_flight": 0,
+    "old_503_untouched": true
+  }
+}
