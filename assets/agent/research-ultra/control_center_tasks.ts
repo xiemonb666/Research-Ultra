@@ -89,10 +89,10 @@ export function taskSections(view: TaskSnapshot | undefined, selected: string | 
 	const running = view.scheduler?.state === "running";
 	const obs = view.observation;
 	const chain = obs.critical_path;
-	const queue = section(`Project queue  ·  ${taskBadge(view)}`, ...tasks.map(row => ({
+	const queue = section("Project queue", taskBadge(view), ...tasks.map(row => ({
 		text: `${row === task ? "▸ " : "  "}${text(row.id)}  [${text(row.state)}]${row.telemetry?.phase ? `  ${text(row.telemetry.phase)}` : ""}${row.reason ? `  ·  ${text(row.reason)}` : ""}`,
 		tone: tone(row),
-	})), ...(view.tasks.length > 1 ? [`${selectedIndex + 1}/${view.tasks.length}  ·  Alt+7/8 select task`] : []));
+	})), ...(view.tasks.length > 1 ? [`${selectedIndex + 1}/${view.tasks.length}  ·  7/8 select task`] : []));
 	const schedule = section("Scheduling / reservations",
 		`${text(view.scheduler?.state ?? "not started")}  ·  ${text(view.scheduler?.policy ?? "—")}  ·  snapshot ${time(stale)} old`,
 		...(view.scheduler?.native_job ? [`Native wake owner job: ${text(view.scheduler.native_job)}`] : []),

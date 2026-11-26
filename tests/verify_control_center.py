@@ -185,7 +185,7 @@ def compare_live_gpu(terminal, manager, cwd, env, home, tools, pid, screens):
     assert str(row["index"]) == native[1] and row["driver_model"] == native[2] and row["total_mib"] == int(native[6])
     process = next(p for p in row["processes"] if p["pid"] == int(raw_pid))
     assert process["used_mib"] == (None if memory.strip("[]") == "N/A" else float(memory)), process
-    terminal.type("\x1b9")
+    terminal.type("r")
     terminal.see(f"#{sid}", timeout=3)
     mib = process["used_mib"]
     memory_label = "VRAM N/A" if mib is None else f"{mib:g} MiB VRAM"
@@ -348,88 +348,102 @@ def main():
 
         terminal = Terminal(command, workspace, env)
         try:
-            terminal.see("Alt+X details", timeout=16)
-            terminal.see(f"/jobs native · RU {current}")
+            terminal.see("Alt+X open", timeout=16)
+            terminal.see(f"/jobs · RU {current}")
             if args.screens:
                 args.screens.mkdir(parents=True, exist_ok=True)
                 capture(terminal, args.screens / "control-center-startup.png")
             terminal.type("/ru-test-snapshot\r")
             terminal.wait(lambda: receipt.is_file() and receipt.read_text().count("\n") >= 1, "baseline fingerprint")
             terminal.type("unsent draft")
+            terminal.see("unsent draft")
             opening = monotonic()
             terminal.type("\x1bx")
-            terminal.see("CONTROL CENTER")
-            assert not terminal.screen.alternate, "dashboard must not take the alternate screen"
+            terminal.wait(lambda: terminal.screen.alternate and "CONTROL CENTER" in terminal.visible, "fullscreen Control Center")
+            assert "unsent draft" not in terminal.visible
             terminal.see("Context budget")
             open_ms = (monotonic() - opening) * 1000
-            terminal.type("\x1b[1;5D!")
-            terminal.see("unsent !draft")
-            terminal.type("\x7f\x1b[1;5C")
-            terminal.see("unsent draft")
+            terminal.type("\x1b[120;3:2u\x1b[D")
+            terminal.see("Panel diagnostics")
+            terminal.type("\x1b[C")
+            terminal.see("Context budget")
+            terminal.type("\x1b[C")
+            terminal.see("Advisor  /  runtime")
+            terminal.type("x\x1b[200~modal paste\x1b[201~")
+            terminal.type("1")
+            terminal.see("Context budget")
             if args.screens:
                 capture(terminal, args.screens / "control-center-overview.png")
-            terminal.type("\x1b3")
+            terminal.type("3")
             terminal.see("Historical cache")
             terminal.see("TTFT p50/p95")
             if args.screens:
                 capture(terminal, args.screens / "control-center-usage.png")
-            terminal.type("\x1b5")
+            terminal.type("5")
             terminal.see("Harness²")
             start_close = monotonic()
-            terminal.type("\x1bx")
-            terminal.wait(lambda: "CONTROL CENTER" not in terminal.visible, "close during SQLite read", timeout=1.5)
+            terminal.type("\x1b[120;3u")
+            terminal.wait(lambda: not terminal.screen.alternate and "unsent draft" in terminal.visible,
+                          "CSI-u Alt+X returns to the original draft during SQLite read", timeout=1.5)
             close_ms = (monotonic() - start_close) * 1000
-            terminal.see("unsent draft")
-            terminal.type("\x1bx")
-            terminal.see("CONTROL CENTER")
-            terminal.type("\x1b4")
-            terminal.see("Project queue")
+            terminal.type("\x1b[D!")
+            terminal.see("unsent draf!t")
+            terminal.type("\x7f\x1b[C\x1b[120;3u")
+            terminal.wait(lambda: terminal.screen.alternate and "CONTROL CENTER" in terminal.visible, "CSI-u Alt+X opens")
+            terminal.type("4")
+            terminal.see("Background jobs · /jobs")
+            terminal.wait(lambda: any("Background jobs · /jobs" in line and "│" in line and "Project queue" in line
+                                      for line in terminal.screen.display), "Work shows jobs and project queue side by side")
             terminal.see("train  [queued]")
             if args.gpu_pid:
                 compare_live_gpu(terminal, manager, workspace, env, home, agent / "research-ultra", args.gpu_pid, args.screens)
             if args.screens:
                 capture(terminal, args.screens / "control-center-work.png")
-            terminal.type("\x1b2")
-            terminal.see("Advisor  /  runtime")
-            terminal.type("\x1b6")
+            terminal.type("6")
             terminal.see("Panel diagnostics")
             health = next(line.strip() for line in terminal.visible.splitlines() if "Synchronous sample" in line)
-            terminal.type("\x1b ")
+            terminal.type(" ")
             terminal.see("PAUSED")
-            terminal.type("\x1b0")
+            terminal.type("?")
             terminal.see("Keyboard")
             terminal.pty.setwinsize(16, 28)
             terminal.screen.resize(16, 28)
-            terminal.see("Alt+X closes")
-            terminal.type("\x1bx")
-            terminal.wait(lambda: "Alt+X closes" not in terminal.visible, "Alt+X closes directly from Help in a 28-column terminal")
+            terminal.wait(lambda: "Esc close" in terminal.screen.display[-1], "exit hint stays at the bottom in 28 columns")
+            terminal.type("4")
+            terminal.wait(lambda: "Background jobs · /jobs" in terminal.visible and "Project queue" in terminal.visible
+                          and "│" not in terminal.visible, "narrow Work stacks jobs and queue")
+            terminal.type("\x1b[6~")
+            terminal.wait(lambda: "Background jobs · /jobs" not in terminal.visible
+                          and "Esc close" in terminal.screen.display[-1], "page scroll keeps the footer visible")
+            terminal.type("\x1b[H")
+            terminal.see("Background jobs · /jobs")
+            if args.screens:
+                capture(terminal, args.screens / "control-center-narrow.png")
+            terminal.type("?")
+            terminal.see("Keyboard")
+            terminal.type("\x1b")
+            terminal.wait(lambda: not terminal.screen.alternate, "Esc exits directly from narrow Help")
             terminal.pty.setwinsize(34, 120)
             terminal.screen.resize(34, 120)
             terminal.type("!")
             terminal.see("unsent draft!")
-            terminal.type("\x15\x1bx")
-            terminal.see("Context budget")
-            terminal.type("\x1b[1;5D")
-            terminal.see("Panel diagnostics")
-            terminal.type("\x1b[1;5C")
-            terminal.see("Context budget")
-            terminal.type("\x1b[1;5C")
-            terminal.see("Advisor  /  runtime")
-            terminal.type("/research work\r")
-            terminal.see("Project queue")
-            terminal.type("/ru-test-confirm\r")
+            terminal.type("\x15/ru-test-confirm\r")
             terminal.see("Release safety confirmation")
             terminal.type("\x1bx")
-            terminal.wait(lambda: "CONTROL CENTER" not in terminal.visible and "Release safety confirmation" in terminal.visible,
-                          "closing the dashboard keeps the native confirmation visible")
+            terminal.wait(lambda: terminal.screen.alternate and "CONTROL CENTER" in terminal.visible,
+                          "Alt+X opens even from a focused native confirmation")
+            terminal.type("\x1bx")
+            terminal.wait(lambda: not terminal.screen.alternate and "Release safety confirmation" in terminal.visible,
+                          "Alt+X restores the native confirmation")
             terminal.type("\x1b")
             answer = Path(str(receipt) + ".answer")
             terminal.wait(answer.is_file, "native confirmation settled")
             assert json.loads(answer.read_bytes()) is False
             terminal.type("/research work\r")
             terminal.see("Project queue")
-            terminal.type("/research close\r")
-            terminal.wait(lambda: "CONTROL CENTER" not in terminal.visible, "command closes without modal ownership")
+            terminal.type("q")
+            terminal.wait(lambda: not terminal.screen.alternate and f"/jobs · RU {current}" in terminal.visible,
+                          "q restores the main view after slash-command entry")
             terminal.type("/ru-test-snapshot\r")
             terminal.wait(lambda: receipt.read_text().count("\n") >= 2, "final fingerprint")
             snapshot, final = map(json.loads, receipt.read_text().splitlines())
@@ -439,8 +453,8 @@ def main():
                 assert control_fingerprint[field] == snapshot[field], field
             assert fingerprint(private) == before
             print(health)
-            print(f"ConPTY expand={open_ms:.1f} ms, Alt+X close while SQLite reads={close_ms:.1f} ms")
-            print("PASS: nonmodal expand/collapse, Ctrl+Left/Right tabs with an empty composer, six tabs, /jobs hint, narrow Help, native confirmation ownership, and draft editing.")
+            print(f"ConPTY fullscreen open={open_ms:.1f} ms, Alt+X close while SQLite reads={close_ms:.1f} ms")
+            print("PASS: fullscreen Alt+X, arrows, six tabs, wide and narrow Work, native confirmation restoration, and draft editing.")
             print("PASS: no provider requests or turns from UI; prompt, journal, tool fingerprints and profile files match.")
             terminal.type("/research run train\r")
             terminal.see("registered with OMP")
@@ -452,6 +466,7 @@ def main():
             woke = json.loads(receipt.read_text().splitlines()[-1])
             assert woke["turns"] == woke["requests"] == 1, woke
             terminal.type("/research work\r")
+            terminal.see("bash  ·  completed")
             terminal.see("train  [succeeded]")
             terminal.see("100%")
             assert len(OfflineModel.hits) == 1, OfflineModel.hits
@@ -459,9 +474,32 @@ def main():
             if args.screens:
                 capture(terminal, args.screens / "control-center-training.png")
             print("PASS: owned native completion produced one deliberate loopback wake; no real provider requests.")
+            terminal.type("q")
+            terminal.wait(lambda: not terminal.screen.alternate and f"/jobs · RU {current}" in terminal.visible,
+                          "return to the main view before quitting")
             terminal.type("/quit\r")
         finally:
             terminal.close()
+
+        keybindings = agent / "keybindings.yml"
+        keybindings.write_text("tui.editor.cursorLeft: [left, alt+x]\n", encoding="utf-8")
+        collision = Terminal(command, workspace, env)
+        try:
+            collision.see("/research open", timeout=12)
+            collision.type("reserved draft")
+            collision.see("reserved draft")
+            collision.type("\x1bx!")
+            collision.see("reserved draf!t")
+            assert not collision.screen.alternate
+            collision.type("\x1b[F\x15/research help\r")
+            collision.see("Keyboard")
+            collision.type("q")
+            collision.wait(lambda: not collision.screen.alternate, "q closes the dashboard when Alt+X is reserved")
+            collision.type("/quit\r")
+        finally:
+            collision.close()
+        assert keybindings.read_text(encoding="utf-8") == "tui.editor.cursorLeft: [left, alt+x]\n"
+        print("PASS: OMP's remapped Alt+X still edits the draft, and /research help opens the fullscreen dashboard.")
 
         if previous is not None:
             restored = {"active": previous, "previous": current}

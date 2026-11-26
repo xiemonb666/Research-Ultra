@@ -30,7 +30,7 @@ python -B research_ultra.py tasks resources
 python -B research_ultra.py tasks resources --gpu-diagnostics
 ```
 
-第一条保留标准 `gpus` 映射，另带 `gpu_sample`、逐字段状态与 PID 列表；第二条绕过缓存，附每次实际 argv、stdout、stderr、退出状态及耗时，只用于本机诊断（传出前脱敏）。OMP 里用 `/research work` 或 Alt+X 后 Alt+4；见物理设备卡片、样本年龄、占用与 PID。无依赖、无守护进程，不改变模型层、缓存策略或原生完成事件。从另一个版本回滚时旧实现不会读新缓存。
+第一条保留标准 `gpus` 映射，另带 `gpu_sample`、逐字段状态与 PID 列表。第二条绕过缓存，附实际 argv、stdout、stderr、退出状态及耗时，仅用于本机诊断，传出前需脱敏。在 OMP 输入 `/research work`，或按 `Alt+X` 后按 `4`。Work 页显示物理设备卡片、样本年龄、占用与 PID。从另一个版本回滚时旧实现不会读新缓存。
 
 ## 技术取舍
 

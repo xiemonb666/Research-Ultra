@@ -1,5 +1,10 @@
 # Research Ultra releases
 
+## 0.1.21 — Fullscreen Control Center
+
+- Restore an independent fullscreen dashboard with arrow keys, number shortcuts and Esc/q. Make Alt+X available outside the composer when the key is free.
+- Put native jobs and the project queue first in Work. Use two columns on wide terminals and a single scrolling column with a pinned footer on narrow terminals.
+
 ## 0.1.20 — Control Center navigation and jobs
 
 - Add Ctrl+Left and Ctrl+Right tab navigation when the Control Center is open and the composer is empty. Show `/jobs` on the collapsed panel.

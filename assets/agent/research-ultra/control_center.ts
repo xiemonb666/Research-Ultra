@@ -11,7 +11,7 @@ import {
 	cacheShare, HostSampler, modelName, nonnegative, projectReceipts, recordedBilling, UsageLog,
 	type BillingModel, type DailyRow, type ProjectReceipts, type Source,
 } from "./control_center_data";
-import { CONTROL_KEYS, createPanel, PAGES, textNode, type Frame, type Page, type Panel, type Row, type Section } from "./control_center_view";
+import { createPanel, PAGES, textNode, type Frame, type Page, type Row, type Section } from "./control_center_view";
 import { taskBadge, taskSections, type TaskSnapshot } from "./control_center_tasks";
 import { launchWave } from "./control_center_wave";
 import { gpuSection, readGpu, type GpuRead } from "./control_center_gpu";
@@ -255,19 +255,18 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 
 	function workSections(now: number) {
 		const jobs = owner?.getAsyncJobTree({ recentLimit: 10 }) ?? ctx.getAsyncJobSnapshot();
-		const rows = jobs ? [...jobs.running, ...jobs.recent].map(job => {
+		const rows = jobs ? [...jobs.running, ...jobs.recent].slice(0, 20).map(job => {
 			if (!jobIds.has(job.id)) jobIds.set(job.id, jobIds.size + 1);
 			return `Job ${jobIds.get(job.id)}  ${known(job.type, jobTypes)}  ·  ${known(job.status, jobStates)}  ·  ${age(job.startTime, job.endTime ?? now)}`;
 		}) : [];
-		const native = ctx.getAsyncJobSnapshot();
-		return [section("Host resources", [
+		return [section("Background jobs · /jobs", [
+			jobs ? { text: `${jobs.running.length} running  ·  ${jobs.recent.length} recent`, tone: jobs.running.length ? "accent" : "dim" }
+				: { text: "Job manager unavailable.", tone: "warning" },
+			...rows,
+		]), section("Host resources", [
 			device ? `CPU  ${percent(device.busy)} busy  ·  ${device.cores} logical cores` : "CPU: sampling",
 			device ? `RAM  ${((device.totalMemory - device.freeMemory) / GIB).toFixed(1)} / ${(device.totalMemory / GIB).toFixed(1)} GiB` : "RAM: sampling",
-		]), section("Background jobs  /  native", [
-			jobs ? `${jobs.running.length} running  ·  ${jobs.recent.length} recent` : "Job manager unavailable.",
-			...rows.slice(0, 20), native ? "Completion follows the owning OMP session; this view never requests a wake." : "Native wake state unavailable.",
-			"Use /jobs for output and controls.",
-		])];
+		])] as const;
 	}
 
 	function projectSections(now: number) {
@@ -365,20 +364,24 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 
 	function read(page: Page, selected?: string): Frame {
 		const now = Date.now();
-		const work = page === "Work" ? taskSections(tasks(), selected, now) : [];
-		return {
-			note: `LOCAL  ·  ${new Date(sampledAt).toLocaleTimeString("en-GB", { hour12: false })}`,
-			sections: page === "Team" ? teamSections(now) : page === "Usage" ? usageSections(now)
-				: page === "Work" ? [...work.slice(0, 2), gpuSection(gpu.value, now), ...work.slice(2), ...workSections(now)]
-				: page === "Project" ? projectSections(now) : page === "Health" ? healthSections() : overview(now),
-		};
+		let sections: Section[];
+		if (page === "Work") {
+			const [jobs, host] = workSections(now);
+			const [queue, ...details] = taskSections(tasks(), selected, now);
+			sections = [jobs, queue, gpuSection(gpu.value, now), ...details, host];
+		} else {
+			sections = page === "Team" ? teamSections(now) : page === "Usage" ? usageSections(now)
+				: page === "Project" ? projectSections(now) : page === "Health" ? healthSections() : overview(now);
+		}
+		return { note: `LOCAL · ${new Date(sampledAt).toLocaleTimeString("en-GB", { hour12: false })}`, sections };
 	}
 	return { read, refresh };
 }
 
 export default function controlCenter(pi: ExtensionAPI) {
-	const release = process.env.OMP_RU_RELEASE;
-	if (!release || !/^\d+\.\d+\.\d+$/.test(release)) return;
+	const configuredRelease = process.env.OMP_RU_RELEASE;
+	if (!configuredRelease || !/^\d+\.\d+\.\d+$/.test(configuredRelease)) return;
+	const release = configuredRelease;
 	let usage = new UsageLog();
 	let session: { command: (name: string) => void; dispose: () => void } | undefined;
 
@@ -388,77 +391,75 @@ export default function controlCenter(pi: ExtensionAPI) {
 		const lifetime = new AbortController();
 		const worker = diskReader();
 		const shortcutConflict = pi.getShortcutConflict(SHORTCUT) !== undefined;
-		const shortcut = shortcutConflict ? "/research close" : "Alt+X";
-		const allowed = new Set(Object.keys(CONTROL_KEYS).filter(key => pi.getShortcutConflict(key) === undefined));
-		// Plain Left is OMP's empty-composer Agent Hub gesture.
-		for (const [arrow, cursor] of [["ctrl+left", "tui.editor.cursorWordLeft"], ["ctrl+right", "tui.editor.cursorWordRight"]] as const) {
-			const conflict = pi.getShortcutConflict(arrow);
-			if (!conflict || (conflict.kind === "keybinding" && conflict.keybindings.length === 1 && conflict.keybindings[0] === cursor)) {
-				allowed.add(arrow);
-			}
-		}
 		const tasks = signal<TaskSnapshot | undefined>(undefined);
-		const open = signal(false);
 		const badge = signal("No project tasks yet");
 		const activeLine = signal<string | undefined>(undefined);
 		const path = resolve(ctx.cwd, ".ru-tasks", "view.json");
 		let pending = false;
-		let panel: Panel | undefined;
-		let nextPage: Page = "Overview";
-		let expanded: AbortController | undefined;
+		let overlay: AbortController | undefined;
+		let sampleDashboard: (() => void) | undefined;
 		let lastDisk = 0;
 
 		const collapsed = new UiNode("col", { children: () => [
-			textNode(`${shortcutConflict ? "/research" : "Alt+X"} details · /jobs native · RU ${release} · ${badge()}`, "accent"),
+			textNode(`${shortcutConflict ? "/research" : "Alt+X"} open · /jobs · RU ${release} · ${badge()}`, "accent"),
 			...(activeLine() ? [textNode(activeLine()!, "dim")] : []),
 		] });
-		const flip = (page?: Page) => {
-			if (open() && page) { nextPage = page; panel?.selectPage(page); return; }
-			if (open()) {
-				expanded?.abort();
-				expanded = undefined;
-				panel = undefined;
-				open.set(false);
-				return;
+		async function open(initial: Page = "Overview", help = false) {
+			if (overlay || lifetime.signal.aborted) return;
+			const view = new AbortController();
+			overlay = view;
+			const unavailable = () => {
+				view.abort();
+				ctx.ui.notify("Research Ultra control center is unavailable.", "warning");
+			};
+			try {
+				const reader = createReader(ctx, pi, usage, release, view.signal, shortcutConflict, tasks, worker.read);
+				lastDisk = 0;
+				tick();
+				await ctx.ui.custom<void>((host, _theme, _keymap, done) => {
+					const panel = createPanel(host, {
+						...reader, initial, help, release, shortcut: shortcutConflict ? undefined : SHORTCUT,
+						signal: view.signal, close: () => done(undefined), unavailable,
+						taskIds: () => tasks()?.tasks.map(task => task.id) ?? [],
+					});
+					sampleDashboard = panel.sample;
+					queueMicrotask(panel.sample);
+					return panel.node;
+				}, { overlay: true, fullscreen: true, signal: view.signal });
+			} catch {
+				if (!view.signal.aborted) unavailable();
+			} finally {
+				view.abort();
+				sampleDashboard = undefined;
+				overlay = undefined;
 			}
-			nextPage = page ?? "Overview";
-			open.set(true);
-			lastDisk = 0;
-		};
-		ctx.ui.setWidget(NS, host => new UiNode("col", { children: () => {
-			if (!open()) return [collapsed];
-			if (!panel) {
-				expanded = new AbortController();
-				const reader = createReader(ctx, pi, usage, release, expanded.signal, shortcutConflict, tasks, worker.read);
-				panel = createPanel(host, { ...reader, shortcut, initial: nextPage, taskIds: () => tasks()?.tasks.map(task => task.id) ?? [] });
-				queueMicrotask(() => { if (open()) tick(); });
-			}
-			return [panel.node];
-		} }));
+		}
+		ctx.ui.setWidget(NS, () => collapsed);
 		ctx.ui.setStatus(NS, shortcutConflict ? `RU ${release} /research` : `RU ${release} Alt+X`);
 
-		const removeKey = ctx.ui.composer.addKeyHandler(key => {
-			if (key.kind === "release") return false;
-			if (key.kind === "press" && key.id === SHORTCUT && !shortcutConflict) { flip(); return true; }
-			if (!open() || !allowed.has(key.id)) return false;
-			if ((key.id === "ctrl+left" || key.id === "ctrl+right") && ctx.ui.getEditorText() !== "") return false;
-			return panel?.key(key.id) ?? false;
-		});
-		// Emergency close only for the key the launcher reserved. Never consume Esc or typeable keys from native dialogs.
-		const removeEmergency = shortcutConflict ? undefined : ctx.ui.onTerminalInput(raw => {
-			if (!open() || raw.length > 32 || !raw.startsWith("\x1b")) return undefined;
+		const toggle = () => {
+			if (overlay) overlay.abort();
+			else void open();
+		};
+		// A free Alt+X switches views even when the terminal is focused away from the composer.
+		const removeInput = shortcutConflict ? undefined : ctx.ui.onTerminalInput(raw => {
+			if (raw.length > 32 || raw[0] !== "\x1b") return undefined;
 			const key = decodeKey(raw, { kitty: true, backspaceIsCtrl: false });
-			if (key?.id !== SHORTCUT || key.kind !== "press") return undefined;
-			flip();
+			if (key?.id !== SHORTCUT) return undefined;
+			if (key.kind === "press") toggle();
 			return { consume: true };
+		});
+		const removeKey = shortcutConflict ? undefined : ctx.ui.composer?.addKeyHandler(key => {
+			if (key.id !== SHORTCUT) return false;
+			if (key.kind === "press") toggle();
+			return true;
 		});
 
 		const tick = () => {
 			if (lifetime.signal.aborted) return;
 			const now = Date.now();
-			try { panel?.sample(); }
-			catch { if (open()) flip(); ctx.ui.notify("Research Ultra panel data unavailable; the composer is still active.", "warning"); }
-			if (pending || now - lastDisk < (open() ? TICK_MS : 3000)) return;
+			sampleDashboard?.();
+			if (pending || now - lastDisk < (overlay ? TICK_MS : 3000)) return;
 			lastDisk = now;
 			pending = true;
 			void Bun.file(path).exists().then(exists => {
@@ -479,17 +480,17 @@ export default function controlCenter(pi: ExtensionAPI) {
 		const timer = setInterval(tick, TICK_MS);
 		timer.unref?.();
 		const command = (name: string) => {
-			if (!name) { flip(); return; }
-			if (name === "close") { if (open()) flip(); return; }
-			if (name === "help") { if (!open()) flip(); queueMicrotask(() => panel?.key("alt+0")); return; }
+			if (!name) { toggle(); return; }
+			if (name === "close") { overlay?.abort(); return; }
+			if (name === "help") { void open("Overview", true); return; }
 			if (name === "run" || name.startsWith("run ")) { launchWave(ctx, name.split(/\s+/).slice(1)); return; }
 			const page = PAGES.find(value => value.toLowerCase() === name);
-			if (page) flip(page);
+			if (page) void open(page);
 			else ctx.ui.notify("/research [overview|team|usage|work|project|health|help|close|run]", "info");
 		};
 		session = { command, dispose: () => {
-			lifetime.abort(); expanded?.abort(); worker.stop(); clearInterval(timer);
-			removeKey(); removeEmergency?.(); ctx.ui.setWidget(NS, undefined); ctx.ui.setStatus(NS, undefined);
+			lifetime.abort(); overlay?.abort(); worker.stop(); clearInterval(timer);
+			removeInput?.(); removeKey?.(); ctx.ui.setWidget(NS, undefined); ctx.ui.setStatus(NS, undefined);
 		} };
 		queueMicrotask(tick);
 	}
