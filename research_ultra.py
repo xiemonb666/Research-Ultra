@@ -18,6 +18,7 @@ VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[a-z0-9.-]+)?\Z")
 FIXED_EXPORT = (".gitignore", "release.json", "research_ultra.py", "README.md", "CLM-STUDY.md", "CHANGELOG.md",
                 "tests/test_release.py", "tests/verify_clm.ts", "assets/harness.yml", "assets/models.example.yml")
 PUBLIC_EXTRAS = ("CONTEXT-BUDGET.md", "READINESS.md", "MANUAL.zh-CN.md", "tests/verify_rollover.ts",
+                 "CONTROL-CENTER.zh-CN.md", "tests/verify_control_center.py", "tests/control_center_probe.ts", "tests/test_control_center.ts",
                  "tests/verify_context_view.ts", "tests/verify_context_view.py", "tests/verify_revision_refetch.ts",
                  "tests/verify_revision_refetch.py", "studies/revision-refetch/PLAN.md", "studies/revision-refetch/RESULTS.json",
                  "studies/online-context/README.md", "studies/online-context/PLAN.md", "studies/online-context/HANDOFF.md",
@@ -237,7 +238,7 @@ def install(root, source):
     return result
 
 
-def invocation(root, state, args, clm_manifest=None, *, carry_plan=None):
+def invocation(root, state, args, clm_manifest=None, *, carry_plan=None, control_center=True):
     ident = state["active"]
     if ident is None:
         raise ReleaseError("No active release; run install first")
@@ -250,6 +251,13 @@ def invocation(root, state, args, clm_manifest=None, *, carry_plan=None):
     if overrides.is_file():
         call += ["--config", str(overrides)]
     env = environment(root)
+    env.pop("OMP_RU_RELEASE", None)
+    center = "research-ultra/control_center.ts"
+    native_extensions_only = any(a in {"--no-tools", "--no-extensions", "--trusted-extension", "-p", "--print", "--mode"}
+                                 or a.startswith(("--trusted-extension=", "--mode=")) for a in args)
+    if control_center and not native_extensions_only and center in release(base)["assets"]:
+        env["OMP_RU_RELEASE"] = ident
+        call += ["-e", str(profile(root) / center)]
     if clm_manifest is not None:
         env["OMP_CLM_MANIFEST"] = str(clm_manifest.resolve(strict=True))
         call += ["-e", str(profile(root) / "research-ultra" / "clm_workset.ts")]
@@ -291,6 +299,7 @@ def main(argv=None):
     launch = sub.add_parser("launch")
     launch.add_argument("--clm-manifest", type=Path)
     launch.add_argument("--carry-plan", type=Path, help="enable /research-carry with an evaluator-authorized plan")
+    launch.add_argument("--no-control-center", action="store_true", help="launch without the native research dashboard")
     launch.add_argument("omp_args", nargs=argparse.REMAINDER)
     sub.add_parser("pack").add_argument("file", type=Path)
     audit = sub.add_parser("audit", help="run cache_audit.py against the selected profile (read-only)")
@@ -332,7 +341,8 @@ def main(argv=None):
             state = state_at(root)
             if args.action == "launch":
                 forwarded = args.omp_args[1:] if args.omp_args[:1] == ["--"] else args.omp_args
-                call, env = invocation(root, state, forwarded, args.clm_manifest, carry_plan=args.carry_plan)
+                call, env = invocation(root, state, forwarded, args.clm_manifest, carry_plan=args.carry_plan,
+                                       control_center=not args.no_control_center)
                 return subprocess.call(call, env=env)
             if args.action == "rollback":
                 if state["previous"] is None:

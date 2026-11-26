@@ -453,6 +453,8 @@ def learn(db, args):
     contrast = show(db, args.contrast)
     if contrast["split"] != "dev":
         raise LabError("experience may not be learned from protected holdout probes")
+    if contrast["status"] != "complete":
+        raise LabError("experience requires a complete development contrast")
     if not (contrast["report"] or {}).get(args.candidate, {}).get("pairs"):
         raise LabError("an experience requires at least one graded matched pair")
     with db:

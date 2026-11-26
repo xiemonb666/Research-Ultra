@@ -1,5 +1,12 @@
 # Research Ultra releases
 
+## 0.1.15 — Research Ultra Control Center
+
+- Add the interactive startup widget, session status and collision-aware `Alt+X` / `/research` overlay for native OMP 19.2.0.
+- Honor `--no-tools` when selecting the default dashboard extension, as required by native OMP's launch argument rules.
+- Show local session, team, context and host metrics. Read selected aggregate history, billing exports and Lab development evidence on demand.
+- Reject experience writes from incomplete Lab contrasts, including contrasts interrupted after a graded pair.
+
 ## 0.1.14 — Team maintenance, OMP 19.2.0
 
 - Document controlled Windows use, selective receipt and journal migration, and update/rollback without sharing a personal profile. Carry forward verified safety fixes and tools; no executable or launch-default changes.

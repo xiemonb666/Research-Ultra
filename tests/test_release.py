@@ -67,6 +67,23 @@ class ReleaseContract(unittest.TestCase):
             self.assertNotIn("OMP_RESEARCH_CARRY_PLAN", env)
             self.assertEqual(env["PIXEL_API_KEY"], "personal-env-only")
 
+    def test_default_dashboard_respects_native_launch_modes(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(ru, "omp_binary", return_value="native-omp"):
+            root = Path(directory).resolve()
+            state = ru.install(root, ru.SOURCE)
+            center = str(ru.profile(root) / "research-ultra/control_center.ts")
+            cases = [([], True), (["--no-skills", "--no-session"], True), (["--no-tools"], False),
+                     (["--no-extensions"], False), (["--trusted-extension", "observer.ts"], False),
+                     (["--trusted-extension=observer.ts"], False), (["-p", "--mode=json"], False),
+                     (["--print"], False), (["--mode", "rpc"], False), (["--mode=rpc-ui"], False)]
+            for args, enabled in cases:
+                with self.subTest(args=args):
+                    call, env = ru.invocation(root, state, args)
+                    self.assertEqual(center in call, enabled)
+                    self.assertEqual(env.get("OMP_RU_RELEASE"), state["active"] if enabled else None)
+                    if args:
+                        self.assertEqual(call[-len(args):], args)
+
     def test_audit_reads_selected_profile_never_legacy_by_accident(self):
         with tempfile.TemporaryDirectory(prefix="Research Ultra 统计 ") as directory:
             home = Path(directory).resolve()

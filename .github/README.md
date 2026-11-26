@@ -12,7 +12,7 @@ An independent research workspace for native OMP — versioned evidence, indepen
 [![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776ab)](https://www.python.org/downloads/)
 [![Windows validated](https://img.shields.io/badge/Validated-Windows-0078d4)](../READINESS.md)
 
-[下载 v0.1.14](https://github.com/xiemonb666/Research-Ultra/releases/tag/v0.1.14) · [快速开始](#快速开始) · [中文操作手册](../MANUAL.zh-CN.md) · [验证证据](#验证证据) · [报告问题](https://github.com/xiemonb666/Research-Ultra/issues)
+[下载 v0.1.15](https://github.com/xiemonb666/Research-Ultra/releases/tag/v0.1.15) · [快速开始](#快速开始) · [中文操作手册](../MANUAL.zh-CN.md) · [控制中心](../CONTROL-CENTER.zh-CN.md) · [报告问题](https://github.com/xiemonb666/Research-Ultra/issues)
 
 </div>
 
@@ -29,6 +29,7 @@ An independent research workspace for native OMP — versioned evidence, indepen
 | **可复现实验** | 以固定种子和版本运行可信 CPU／GPU 作业；用本地收据校验日志、参数和产物，不重跑旧命令。 |
 | **证据与费用** | 原生分组精读和确定性计算；按选定 profile 检查请求生命周期，把索引、实际扣费和合格产出分开。 |
 | **受控科研改进** | 使用项目级 Harness Lab 冻结对照，保留负结果和独立留出；候选不自动晋升。 |
+| **原生科研控制中心** | `Alt+X` 或 `/research` 查看当前会话、上下文、协作与作业，区分用量估算、历史索引和导入账单。 |
 
 > [!NOTE]
 > **适合**有版本化数据、可核验假设和独立判据的科研任务。**不提供**权限沙箱、钱包硬上限、自动科研正确率认证或未经验证的自动换窗。实验性策略默认不加载。
@@ -39,15 +40,15 @@ An independent research workspace for native OMP — versioned evidence, indepen
 
 ### 1. 下载并安装
 
-从 [v0.1.14 Release](https://github.com/xiemonb666/Research-Ultra/releases/tag/v0.1.14) 下载 **Research-Ultra-0.1.14.zip**。在 PowerShell 中验证散列，将 ZIP 解压到长期保留的位置：
+从 [v0.1.15 Release](https://github.com/xiemonb666/Research-Ultra/releases/tag/v0.1.15) 下载 **Research-Ultra-0.1.15.zip**。在 PowerShell 中验证散列，将 ZIP 解压到长期保留的位置：
 
 ```powershell
-$zip = '.\Research-Ultra-0.1.14.zip'
-$expected = 'b30955ac44eae7b9835c1be9ea05be7707b9e27bb2139cc985b1a2b41387ba08'
+$zip = '.\Research-Ultra-0.1.15.zip'
+$expected = '320628037ccf3d5e73dbc23cc8f97da8532ebac9188c4b80a6da316cae3bedf0'
 if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) {
     throw 'Release checksum mismatch'
 }
-$dir = Join-Path $HOME 'Research-Ultra-0.1.14'
+$dir = Join-Path $HOME 'Research-Ultra-0.1.15'
 Expand-Archive -LiteralPath $zip -DestinationPath $dir
 $ru = Join-Path $dir 'research_ultra.py'
 python -B $ru install
@@ -67,6 +68,8 @@ python -B $ru launch -- config path
 # 重开经核验的独立研究会话，不重新执行作业：
 python -B $ru launch -- --resume '<session-id>'
 ```
+
+交互会话按 `Alt+X` 或输入 `/research` 打开控制中心。`--no-tools`、`--no-extensions`、受信任扩展和显式非交互模式不注入面板。详见[控制中心手册](../CONTROL-CENTER.zh-CN.md)。
 
 可显式使用 `--root <私有安装根>`（写在子命令之前），更新和回滚须指定同一根。Windows 上根目录须与 home 在同一卷。项目本身的 `.omp`、扩展和 CLI 覆盖仍可影响会话，请只在可信 checkout 中启动。[完整安装、迁移与恢复说明](../MANUAL.zh-CN.md)
 
@@ -120,6 +123,7 @@ python -B "$tools\experiment_design.py" "$tools\examples\dev-rank-followup.json"
 | 观察 | 已验收 | 不能推出 |
 | --- | --- | --- |
 | Windows 安装与团队迁移 | 0.1.14 原生 doctor、同版本重装、前版更新与回滚；独立验证可迁移 CPU 收据。 | 所有操作系统或用户个性化配置均已验证。 |
+| 控制中心 | Windows ConPTY 验证 `Alt+X`、`/research`、草稿恢复和特殊启动模式。面板交互中观测到零模型请求，提示、工具定义和分支指纹不变。 | 不证明所有终端键位配置可用，也不代表生产缓存收益。 |
 | 关闭远程预测 | 同路由两短题，两臂均合格，少一笔预测；毛扣 2,180 → 1,226 quota，下一正常请求读缓存量不变。 | 生产缓存改善、长程提速或普遍节费。 |
 | Pontius 本地算术收据 | 一次两臂同等验收、保留原件，执行总 Token 4,522 → 3,825、实扣 2,437 → 1,432 quota。 | 跨任务迁移收益；提案成本未算入上述单对。 |
 | 短程换窗、首调携带 | 原生换窗后可精确回取；首调携带有一次少用 Token 却更贵。 | 越短越好，或候选应成为默认。 |
