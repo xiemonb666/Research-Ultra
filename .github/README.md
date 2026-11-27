@@ -12,7 +12,7 @@ An independent research workspace for native OMP — versioned evidence, indepen
 [![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776ab)](https://www.python.org/downloads/)
 [![Windows validated](https://img.shields.io/badge/Validated-Windows-0078d4)](../READINESS.md)
 
-[下载 v0.1.15](https://github.com/xiemonb666/Research-Ultra/releases/tag/v0.1.15) · [快速开始](#快速开始) · [中文操作手册](../MANUAL.zh-CN.md) · [控制中心](../CONTROL-CENTER.zh-CN.md) · [报告问题](https://github.com/xiemonb666/Research-Ultra/issues)
+[下载最新稳定版](https://github.com/xiemonb666/Research-Ultra/releases/latest) · [快速开始](#快速开始) · [中文操作手册](../MANUAL.zh-CN.md) · [控制中心](../CONTROL-CENTER.zh-CN.md) · [报告问题](https://github.com/xiemonb666/Research-Ultra/issues)
 
 </div>
 
@@ -29,7 +29,7 @@ An independent research workspace for native OMP — versioned evidence, indepen
 | **可复现实验** | 以固定种子和版本运行可信 CPU／GPU 作业；用本地收据校验日志、参数和产物，不重跑旧命令。 |
 | **证据与费用** | 原生分组精读和确定性计算；按选定 profile 检查请求生命周期，把索引、实际扣费和合格产出分开。 |
 | **受控科研改进** | 使用项目级 Harness Lab 冻结对照，保留负结果和独立留出；候选不自动晋升。 |
-| **原生科研控制中心** | `Alt+X` 或 `/research` 查看当前会话、上下文、协作与作业，区分用量估算、历史索引和导入账单。 |
+| **原生科研控制中心** | `Alt+X` 或 `/research` 查看作业、事件时间线、上下文、记忆、Harness² 证据和硬件状态。索引用量、模型估算和导入账单分开显示。 |
 
 > [!NOTE]
 > **适合**有版本化数据、可核验假设和独立判据的科研任务。**不提供**权限沙箱、钱包硬上限、自动科研正确率认证或未经验证的自动换窗。实验性策略默认不加载。
@@ -40,17 +40,10 @@ An independent research workspace for native OMP — versioned evidence, indepen
 
 ### 1. 下载并安装
 
-从 [v0.1.15 Release](https://github.com/xiemonb666/Research-Ultra/releases/tag/v0.1.15) 下载 **Research-Ultra-0.1.15.zip**。在 PowerShell 中验证散列，将 ZIP 解压到长期保留的位置：
+从 [最新稳定版](https://github.com/xiemonb666/Research-Ultra/releases/latest) 下载 `Research-Ultra-<版本>.zip` 和同名 `.sha256` 文件。先按发行说明核对 SHA-256，将 ZIP 解压到长期保留的位置，然后在 PowerShell 中执行：
 
 ```powershell
-$zip = '.\Research-Ultra-0.1.15.zip'
-$expected = '320628037ccf3d5e73dbc23cc8f97da8532ebac9188c4b80a6da316cae3bedf0'
-if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) {
-    throw 'Release checksum mismatch'
-}
-$dir = Join-Path $HOME 'Research-Ultra-0.1.15'
-Expand-Archive -LiteralPath $zip -DestinationPath $dir
-$ru = Join-Path $dir 'research_ultra.py'
+$ru = Join-Path '<解压目录>' 'research_ultra.py'
 python -B $ru install
 python -B $ru doctor
 ```
