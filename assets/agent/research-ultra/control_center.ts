@@ -5,13 +5,16 @@ import { isLocalAgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-ses
 import { getSessionCompactionBoundaries } from "@oh-my-pi/pi-coding-agent/session/context-usage-runtime";
 import { signal, UiNode } from "@oh-my-pi/pi-tui";
 import { decodeKey } from "@oh-my-pi/pi-tui/driver/input/keys";
-import { getAgentDir, getStatsDbPath, VERSION } from "@oh-my-pi/pi-utils";
-import { resolve } from "node:path";
-import {
-	cacheShare, HostSampler, modelName, nonnegative, projectReceipts, recordedBilling, UsageLog,
-	type BillingModel, type DailyRow, type ProjectReceipts, type Source,
-} from "./control_center_data";
-import { createPanel, PAGES, textNode, type Frame, type Page, type Row, type Section } from "./control_center_view";
+import { getAgentDir, getSessionsDir, getStatsDbPath, VERSION } from "@oh-my-pi/pi-utils";
+import { isAbsolute, resolve } from "node:path";
+import { cacheShare, modelName, nonnegative, recordedBilling, UsageLog, type BillingModel, type DailyRow, type Source } from "./control_center_data";
+import { type LabEvidence, type MemoryEvidence, type ProjectEvidence } from "./control_center_evidence";
+import { HardwareMonitor } from "./control_center_hardware";
+import { journalProjection, type JournalProjection } from "./control_center_journal";
+import { alias, projectDirectory, requestObservation, sessionAlias, type EventSlice, type Observation, type RequestIndex } from "./control_center_observation";
+import { block as section, indexSections, modelRows, observedRows, sourceState } from "./control_center_sections";
+import type { DiskKind, DiskRequest } from "./control_center_worker";
+import { createPanel, PAGES, textNode, type Frame, type Page, type Section } from "./control_center_view";
 import { taskBadge, taskSections, type TaskSnapshot } from "./control_center_tasks";
 import { launchWave } from "./control_center_wave";
 import { gpuSection, readGpu, type GpuRead } from "./control_center_gpu";
@@ -26,12 +29,10 @@ const SPARK = "▁▂▃▄▅▆▇█";
 const GIB = 1024 ** 3;
 const UNKNOWN = "—";
 const effortNames = { off: true, minimal: true, low: true, medium: true, high: true, xhigh: true, max: true, auto: true };
-const reductionMethods = { remote: true, snapcompact: true, handoff: true, soft: true, shake: true };
 const agentStates = { running: true, idle: true, parked: true, aborted: true };
 const advisorStates = { running: true, paused: true, quota_exhausted: true, error: true, no_model: true };
 const jobStates = { running: true, completed: true, failed: true, cancelled: true };
 const jobTypes = { bash: true, task: true, eval: true };
-const noteLevels = ["nit", "concern", "blocker"] as const;
 
 const cell = (value: number | undefined) => value === undefined ? UNKNOWN : NUMBER.format(value);
 const percent = (value: number | undefined) => value === undefined ? UNKNOWN : `${(100 * value).toFixed(1)}%`;
@@ -44,13 +45,11 @@ const age = (value: number, now: number) => {
 };
 const spark = (values: readonly number[]) => values.length ? values.map(n => SPARK[Math.min(7, Math.max(0, Math.round(n * 7)))]).join("") : UNKNOWN;
 const known = (label: string | undefined, choices: Readonly<Record<string, boolean>>) => label && Object.hasOwn(choices, label) ? label : UNKNOWN;
-const section = (title: string, lines: (string | Row)[]): Section =>
-	({ title, rows: lines.map(line => typeof line === "string" ? { text: line } : line) });
-
-type DiskKind = "history" | "lab" | "tasks";
 type History = { rows: DailyRow[]; endDay: number; capped: boolean };
-type Lab = { complete: number; incomplete: number; running: number; lessons: number; stable: { model: string; revision: number }[] };
-type DiskValue = Source<History | Lab | TaskSnapshot> | { state: "same" };
+type DiskData = History | RequestIndex | LabEvidence | ProjectEvidence | MemoryEvidence | EventSlice | TaskSnapshot;
+type DiskValue = Source<DiskData> | { state: "same" };
+type ReadDisk = (kind: DiskKind, path: string, now: number, done: (value: DiskValue) => void, scope?: string, rootFile?: string) => void;
+interface ReadSlot<T> { at: number; pending: boolean; path?: string; value?: Source<T> }
 
 function diskReader() {
 	let worker: Worker | undefined;
@@ -63,7 +62,7 @@ function diskReader() {
 		for (const finish of pending.values()) finish({ state: "unavailable" });
 		pending.clear();
 	}
-	function read(kind: DiskKind, path: string, now: number, finish: (value: DiskValue) => void) {
+	const read: ReadDisk = (kind, path, now, finish, scope, rootFile) => {
 		try {
 			if (failed) { finish({ state: "unavailable" }); return; }
 			if (!worker) {
@@ -76,13 +75,13 @@ function diskReader() {
 				worker.onerror = () => { failed = true; stop(); };
 			}
 			pending.set(++id, finish);
-			worker.postMessage({ id, kind, path, now });
+			worker.postMessage({ id, kind, path, now, scope, rootFile } satisfies DiskRequest);
 		} catch {
 			failed = true;
 			stop();
 			finish({ state: "unavailable" });
 		}
-	}
+	};
 	return { read, stop };
 }
 
@@ -90,48 +89,36 @@ function runContext(ctx: ExtensionContext) {
 	return ctx.hasUI && ctx.mode === "tui" && ctx.agent.kind === "main";
 }
 
-function notesInBranch(ctx: ExtensionContext) {
-	const notes = { nit: 0, concern: 0, blocker: 0 };
-	let latest: { method?: string; tokensBefore: number; tokensAfter?: number } | undefined;
-	let recallEntries = 0;
-	let compactions = 0;
-	for (const entry of ctx.sessionManager.getBranch()) {
-		if (entry.type === "compaction") {
-			compactions++;
-			latest = { method: entry.method, tokensBefore: entry.tokensBefore, tokensAfter: entry.tokensAfter };
-		} else if (entry.type === "custom_message" && entry.customType === "memory-recall-changes") recallEntries++;
-		else if (entry.type === "custom_message" && entry.customType === "advisor") {
-			const details = entry.details as { notes?: { severity?: string }[] } | undefined;
-			for (const note of Array.isArray(details?.notes) ? details.notes : []) {
-				for (const level of noteLevels) if (note?.severity === level) notes[level]++;
-			}
-		}
-	}
-	return { notes, latest, recallEntries, compactions };
-}
 
 function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, release: string, lifetime: AbortSignal,
-	shortcutConflict: boolean, tasks: () => TaskSnapshot | undefined, disk: (kind: DiskKind, path: string, now: number, done: (v: DiskValue) => void) => void) {
+	shortcutConflict: boolean, tasks: () => TaskSnapshot | undefined, disk: ReadDisk, live: readonly Observation[]) {
 	const registry = AgentRegistry.global();
-	const host = new HostSampler();
+	const hardware = new HardwareMonitor();
 	const rootFile = ctx.sessionManager.getSessionFile();
 	const id = ctx.sessionManager.getSessionId();
 	const candidate = registry.get(ctx.agent.id)?.session;
 	const owner = candidate?.sessionManager.getSessionId() === id ? candidate : undefined;
 	const scopedDb = process.env.OMP_RESEARCH_STATS_DB;
 	const useDb = scopedDb && resolve(scopedDb) === resolve(getStatsDbPath()) ? scopedDb : undefined;
-	const branch = { at: 0, value: { notes: { nit: 0, concern: 0, blocker: 0 }, latest: undefined as { method?: string; tokensBefore: number; tokensAfter?: number } | undefined, recallEntries: 0, compactions: 0 } };
-	const history = { at: 0, pending: false, value: { state: "unset" } as Source<History> };
-	const lab = { at: 0, pending: false, value: { state: "unset" } as Source<Lab> };
-	const project = { at: 0, value: undefined as ProjectReceipts | undefined };
+	const projectDir = projectDirectory(rootFile, getSessionsDir());
+	const sessionTag = rootFile ? sessionAlias(rootFile) : alias("s", id);
+	const branch: { leaf?: string | null; value?: JournalProjection } = {};
+	const history: ReadSlot<History> = { at: 0, pending: false };
+	const requests: ReadSlot<RequestIndex> = { at: 0, pending: false };
+	const lab: ReadSlot<LabEvidence> = { at: 0, pending: false };
+	const project: ReadSlot<ProjectEvidence> = { at: 0, pending: false };
+	const memory: ReadSlot<MemoryEvidence> = { at: 0, pending: false };
+	const ledger: ReadSlot<EventSlice> = { at: 0, pending: false };
+	let indexEvents: Observation[] = [];
+	let indexedIds = new Set<string>();
+	let indexed: Source<RequestIndex> | undefined;
+	let lastContext: { at: number; revision: number; section: Section } | undefined;
 	const billing = { at: 0, value: undefined as Source<{ rows: BillingModel[]; modified: number }> | undefined };
 	const gpu = { at: 0, value: undefined as GpuRead | undefined };
-	const jobIds = new Map<string, number>();
-	const agentIds = new Map<string, number>();
-	let device: { cores: number; busy?: number; totalMemory: number; freeMemory: number; rss: number } | undefined;
 	let sampledAt = Date.now();
 	let refreshing = 0;
 	let refreshCost = 0;
+	let projectionPeak = 0;
 	let refreshPeak = 0;
 
 	function measure<T>(fn: () => T): T {
@@ -143,33 +130,63 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 		}
 	}
 
+	function load<T extends DiskData>(slot: ReadSlot<T>, kind: DiskKind, path: string | undefined, now: number,
+		force: boolean, scope?: string, file?: string) {
+		if (slot.path !== path) { slot.path = path; slot.at = 0; slot.pending = false; slot.value = undefined; }
+		if (!path) { slot.value = { state: "unset" }; return; }
+		if (slot.pending || (!force && now - slot.at < DISK_MS)) return;
+		slot.pending = true;
+		slot.at = now;
+		disk(kind, path, now, value => {
+			if (lifetime.aborted || slot.path !== path) return;
+			slot.pending = false;
+			if (value.state !== "same") slot.value = value as Source<T>;
+		}, scope, file);
+	}
+
+	function bankPath(): string | undefined {
+		if (!owner || !isLocalAgentSession(owner)) return undefined;
+		const state = owner.getMnemopiSessionState();
+		if (!state) return undefined;
+		const { scoping, retainBank, globalBank, baseBank, bank } = state.config;
+		if (scoping !== "per-project" && scoping !== "per-worktree" && scoping !== "per-project-tagged") return undefined;
+		if ((retainBank ?? bank) === (globalBank ?? baseBank ?? "default")) return undefined;
+		try {
+			const file = state.memory.beam.db.filename;
+			return isAbsolute(file) ? file : undefined;
+		} catch { return undefined; }
+	}
+
 	function refresh(page: Page, force: boolean) {
 		if (lifetime.aborted) return;
 		measure(() => {
 			const now = Date.now();
 			sampledAt = now;
-			if ((page === "Overview" || page === "Team" || page === "Project") && now - branch.at >= DISK_MS) {
-				branch.at = now;
-				branch.value = notesInBranch(ctx);
+			if (page !== "Hardware" && page !== "Work" && page !== "Health") {
+				const leaf = ctx.sessionManager.getLeafId();
+				if (!branch.value || leaf !== branch.leaf) {
+					branch.leaf = leaf;
+					const entries = [];
+					let cursor = leaf;
+					for (let i = 0; cursor && i < 2049; i++) {
+						const entry = ctx.sessionManager.getEntry(cursor);
+						if (!entry) break;
+						entries.push(entry);
+						if (entry.type === "reset_boundary") break;
+						cursor = entry.parentId;
+					}
+					branch.value = journalProjection(entries.reverse(), sessionTag);
+				}
 			}
-			if (page === "Work" || page === "Overview") device = host.sample();
-			if (page === "Usage" && useDb && !history.pending && (force || now - history.at >= DISK_MS)) {
-				history.at = now;
-				history.pending = true;
-				disk("history", useDb, now, value => {
-					history.pending = false;
-					if (!lifetime.aborted && value.state !== "same") history.value = value as Source<History>;
-				});
+			if (page === "Work" || page === "Hardware") hardware.sample();
+			if (page === "Usage") load(history, "history", useDb, now, force);
+			if (["Overview", "Team", "Usage", "Timeline"].includes(page)) load(requests, "requests", useDb, now, force, projectDir, rootFile);
+			if (["Project", "Harness", "Timeline"].includes(page)) {
+				load(lab, "lab", ctx.cwd, now, force, process.env.OMP_RU_LAB_STATE);
+				load(project, "project", ctx.cwd, now, force);
 			}
-			const labPath = process.env.OMP_RU_LAB_STATE;
-			if (page === "Project" && labPath && !lab.pending && (force || now - lab.at >= DISK_MS)) {
-				lab.at = now;
-				lab.pending = true;
-				disk("lab", labPath, now, value => {
-					lab.pending = false;
-					if (!lifetime.aborted && value.state !== "same") lab.value = value as Source<Lab>;
-				});
-			}
+			if (page === "Memory" || page === "Timeline") load(memory, "memory", bankPath(), now, force);
+			if (page === "Timeline" || page === "Work" || page === "Project") load(ledger, "ledger", resolve(ctx.cwd, ".ru-tasks", "state.sqlite"), now, force);
 			if (page === "Usage" && (force || now - billing.at >= DISK_MS) && (refreshing & 1) === 0) {
 				refreshing |= 1;
 				billing.at = now;
@@ -177,17 +194,14 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 					if (!lifetime.aborted) billing.value = value;
 				}).finally(() => { refreshing &= ~1; });
 			}
-			if (page === "Project" && (force || now - project.at >= DISK_MS) && (refreshing & 2) === 0) {
-				refreshing |= 2;
-				project.at = now;
-				void projectReceipts(ctx.cwd).then(value => { if (!lifetime.aborted) project.value = value; })
-					.finally(() => { refreshing &= ~2; });
-			}
-			if (page === "Work" && (force || now - gpu.at >= GPU_MS) && (refreshing & 4) === 0) {
+			if ((page === "Work" || page === "Hardware") && (force || now - gpu.at >= GPU_MS) && (refreshing & 4) === 0) {
 				refreshing |= 4;
 				gpu.at = now;
-				void readGpu().then(value => { if (!lifetime.aborted) gpu.value = value; })
-					.finally(() => { refreshing &= ~4; });
+				void readGpu(page === "Hardware", lifetime).then(value => {
+					if (lifetime.aborted) return;
+					gpu.value = value;
+					if (value.state === "ready") hardware.acceptGpu(value.value, Date.now());
+				}).finally(() => { refreshing &= ~4; });
 			}
 		});
 	}
@@ -202,7 +216,7 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 			`Completion rate  ${model.generationRate?.toFixed(1) ?? UNKNOWN} tok/s after first item`,
 			`OMP estimate  ${currency(model.priced ? model.estimate : undefined)}  ·  priced ${model.priced}/${model.recorded}`,
 		]));
-		const historical = history.value.state === "ready" ? history.value.value : undefined;
+		const historical = history.value?.state === "ready" ? history.value.value : undefined;
 		const historyRows = historical ? ["Sol", "Astra"].map(label => {
 			const rows = historical.rows.filter(row => modelName("pixel", row.model) === label);
 			const shares = Array.from({ length: 7 }, (_, day) => {
@@ -223,7 +237,8 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 		return [...summaries,
 			section("Historical cache  /  7 UTC days", [...historyRows, historical?.capped ? "Latest 10,000 indexed Pixel records." : "Source: selected profile’s existing stats index."]),
 			section("Pixel billing  /  saved receipt export", billRows),
-			section("Coverage", ["Settled main-session messages since launch. Retries and side calls can differ.",
+			...indexSections(requests.value, now),
+			section("Coverage", ["Live counters are settled main-session messages since launch. Indexed history can overlap.",
 				"TTFT uses the provider’s first event. Cache share includes cache-write tokens.",
 				...(usage.dropped ? [`${usage.dropped} older observations aged out of the local buffer.`] : [])]),
 		];
@@ -232,23 +247,24 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 	function teamSections(now: number) {
 		const refs = registry.list().filter(ref => ref.id === ctx.agent.id
 			|| Boolean(rootFile && ref.sessionFile && sessionFileBelongsToRoot(ref.sessionFile, rootFile)));
-		for (const ref of refs) if (!agentIds.has(ref.id) && ref.id !== ctx.agent.id) agentIds.set(ref.id, agentIds.size + 1);
-		const nick = (ref: string | undefined) => ref === ctx.agent.id ? "Main" : ref !== undefined && agentIds.has(ref) ? `#${agentIds.get(ref)}` : UNKNOWN;
+		const nick = (agentId: string | undefined) => agentId === ctx.agent.id ? "Main" : agentId ? alias("agent", agentId) : UNKNOWN;
+		const indexedRows = requests.value?.state === "ready" ? requests.value.value.requests : [];
 		const records = refs.sort((a, b) => Number(b.status === "running") - Number(a.status === "running") || a.createdAt - b.createdAt).map(ref => {
 			const m = ref.session?.model;
 			const route = modelName(m?.provider, m?.id) ?? UNKNOWN;
 			const effort = known(ref.session?.thinkingLevel, effortNames);
 			const parent = ref.kind === "main" ? "" : ` ← ${nick(ref.parentId)}`;
-			return `${nick(ref.id)}${parent}  ${ref.kind}  ·  ${known(ref.status, agentStates)}  ·  ${route}/${effort}  ·  ${age(ref.lastActivity, now)}`;
+			const tag = ref.sessionFile ? sessionAlias(ref.sessionFile) : undefined;
+			return `${nick(ref.id)}${parent} · ${ref.kind} · ${known(ref.status, agentStates)} · ${route}/${effort} · ${age(ref.lastActivity, now)}${tag ? ` · ${tag}${modelRows(indexedRows, tag)}` : ""}`;
 		});
 		const advisors = owner?.getAdvisorStatusOverview();
-		const notes = branch.value.notes;
+		const notes = branch.value?.notes;
 		return [section(`Agent tree  /  ${refs.length} scoped`, records.length ? records : ["Agent registry unavailable."]),
 			section("Advisor  /  runtime and delivered findings", [
 				...advisors?.advisors.map((item, index) => `${index + 1}. ${known(item.status, advisorStates)}${item.isPaused ? " (paused)" : ""}`
 					+ `  ·  backlog ${item.backlog}  ·  ${item.yielded ? "yielded" : "no yield observed"}`) ?? [],
 				...(!advisors?.advisors.length ? [advisors?.configured === false ? "Advisor disabled for this session." : "Advisor runtime unavailable."] : []),
-				`Current branch notes  ${notes.nit} nit  ${notes.concern} concern  ${notes.blocker} blocker`,
+				notes ? `Bounded branch notes  ${notes.nit} nit · ${notes.concern} concern · ${notes.blocker} blocker` : "Branch review metadata pending.",
 				"Alt+A Agent Hub  ·  /advisor status",]),
 		];
 	}
@@ -256,52 +272,105 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 	function workSections(now: number) {
 		const jobs = owner?.getAsyncJobTree({ recentLimit: 10 }) ?? ctx.getAsyncJobSnapshot();
 		const rows = jobs ? [...jobs.running, ...jobs.recent].slice(0, 20).map(job => {
-			if (!jobIds.has(job.id)) jobIds.set(job.id, jobIds.size + 1);
-			return `Job ${jobIds.get(job.id)}  ${known(job.type, jobTypes)}  ·  ${known(job.status, jobStates)}  ·  ${age(job.startTime, job.endTime ?? now)}`;
+			return `${alias("job", job.id)}  ${known(job.type, jobTypes)}  ·  ${known(job.status, jobStates)}  ·  ${age(job.startTime, job.endTime ?? now)}`;
 		}) : [];
 		return [section("Background jobs · /jobs", [
 			jobs ? { text: `${jobs.running.length} running  ·  ${jobs.recent.length} recent`, tone: jobs.running.length ? "accent" : "dim" }
 				: { text: "Job manager unavailable.", tone: "warning" },
 			...rows,
 		]), section("Host resources", [
-			device ? `CPU  ${percent(device.busy)} busy  ·  ${device.cores} logical cores` : "CPU: sampling",
-			device ? `RAM  ${((device.totalMemory - device.freeMemory) / GIB).toFixed(1)} / ${(device.totalMemory / GIB).toFixed(1)} GiB` : "RAM: sampling",
+			hardware.host ? `CPU  ${percent(hardware.host.cpu)} busy  ·  ${hardware.host.cores} logical cores` : "CPU: sampling",
+			hardware.host ? `RAM  ${((hardware.host.total - hardware.host.free) / GIB).toFixed(1)} / ${(hardware.host.total / GIB).toFixed(1)} GiB` : "RAM: sampling",
 		])] as const;
 	}
 
 	function projectSections(now: number) {
-		const result = project.value;
-		const settings = owner?.settings;
-		const backend = settings && lookup("memory.backend")?.get(settings);
-		const scope = settings && lookup("mnemopi.scoping")?.get(settings);
-		let counts = UNKNOWN;
-		if (owner && isLocalAgentSession(owner)) {
-			const memory = owner.getMnemopiSessionState()?.memory;
-			if (memory && (scope === "per-project" || scope === "per-worktree")) {
-				try {
-					counts = `${memory.beam.getWorkingStats().total} working  ·  ${memory.beam.getEpisodicStats().total} episodic`;
-				} catch { /* Bank may not be open for the current session. */ }
-			}
-		}
-		const labs = lab.value.state === "ready" ? lab.value.value : undefined;
-		return [section("Research progress  /  local receipts", [
-			result?.stateModified !== undefined ? `Handoff last edited ${age(result.stateModified, now)} ago  ·  research/STATE.md` : "No readable research/STATE.md in the current checkout.",
-			result && !result.unavailable ? `Recorded exit states  ${result.succeeded} success  ·  ${result.failed} other  ·  ${result.skipped} unreadable` : "Receipt metadata pending or unavailable.",
-			"The runner verifies receipt hashes on demand.",
-		]), section("Project memory  /  opened retain bank", [
-			`Backend  ${typeof backend === "string" && ["off", "local", "mnemopi", "hindsight"].includes(backend) ? backend : UNKNOWN}`
-				+ `   ·   scope ${scope === "per-project" || scope === "per-worktree" ? scope : UNKNOWN}`,
-			`Bank counts  ${counts}`,
-			`Recall-change entries in active branch  ${branch.value.recallEntries}`,
-		]), section("Harness²  /  development evidence", labs ? [
-			`${labs.complete} complete  ·  ${labs.incomplete} incomplete  ·  ${labs.running} recorded running`,
-			`${labs.lessons} lessons from completed development contrasts`,
-			...labs.stable.filter(item => item.model === "sol" || item.model === "astra").map(item => `${item.model} stable revision  ${item.revision}`),
-		] : [lab.value.state === "unset" ? "Select a project Lab state to show development counts." : "Selected Lab state unavailable."]),
-		section("Session research options", [
-			`CLM packet admission  ${process.env.OMP_CLM_MANIFEST ? "requested for session" : "not requested"}`,
-			`Evidence carry  ${process.env.OMP_RESEARCH_CARRY_PLAN ? "requested for session" : "not requested"}`,
+		const result = project.value?.state === "ready" ? project.value.value : undefined;
+		const goal = owner?.getGoalModeState()?.goal;
+		return [section("Research handoff", [
+			result?.stateModified !== undefined ? `research/STATE.md · edited ${age(result.stateModified, now)} ago` : `Handoff source ${sourceState(project.value)}`,
+			`Declared evidence index: ${result?.indexState ?? "pending"}`,
+			goal ? `Native goal: ${goal.status} · ${cell(goal.tokensUsed)} / ${cell(goal.tokenBudget)} tokens · ${cell(goal.timeUsedSeconds)} s` : "No live native goal exposed by this session.",
+		]), section("Evidence and run receipts", [
+			`${result?.receipts ?? UNKNOWN} receipt directories sampled${result?.capped ? " · sample capped" : ""}`,
+			...observedRows(result?.events ?? [], 12),
+		]), section("Scientific acceptance", [
+			...observedRows((ledger.value?.state === "ready" ? ledger.value.value.events : []).filter(event => event.kind === "science"), 8),
+			"Execution success, an operator declaration and verified scientific acceptance are distinct.",
 		])];
+	}
+
+	function contextSections(now: number) {
+		const revision = owner?.contextUsageRevision;
+		if (revision !== undefined && (!lastContext || (revision !== lastContext.revision && now - lastContext.at >= 1500))) {
+			const c = isLocalAgentSession(owner!) ? owner!.getContextBreakdown() : undefined;
+			const boundaries = c && getSessionCompactionBoundaries(owner!.settings, c.contextWindow, ctx.models.current());
+			lastContext = { at: now, revision, section: section("Context composition · native estimate", c ? [
+				`${cell(c.usedTokens)} / ${cell(c.contextWindow)} tokens · ${c.anchored ? "provider anchored + local tail" : "local estimate"}`,
+				`Messages ${cell(c.messagesTokens)} · tools ${cell(c.systemToolsTokens)} · skills ${cell(c.skillsTokens)}`,
+				`Instructions ${cell(c.instructionFilesTokens)} · system ${cell(c.systemPromptTokens)} · system context ${cell(c.systemContextTokens)}`,
+				boundaries ? `Auto threshold ${boundaries.thresholdPercent.toFixed(1)}% · speculation ${boundaries.speculationPercent?.toFixed(1) ?? UNKNOWN}%` : "No automatic boundary exposed.",
+			] : ["Native breakdown unavailable for this session."]) };
+		}
+		const events = branch.value?.events.filter(event => event.kind === "context") ?? [];
+		const tool = events.findLast(event => event.label === "research_view" || event.label === "clm_packet");
+		const carry = events.findLast(event => event.label === "Evidence Carry");
+		return [lastContext?.section ?? section("Context composition", ["Native breakdown unavailable."]),
+			section("Evidence admission", [
+				`CLM ${process.env.OMP_CLM_MANIFEST ? "requested this launch" : "not requested this launch"} · ${tool?.state ?? "no result in sampled branch"}`,
+				`Evidence Carry ${process.env.OMP_RESEARCH_CARRY_PLAN ? "requested this launch" : "not requested this launch"} · ${carry?.state ?? "no admission receipt in sampled branch"}`,
+			]), section("Compaction and cache decisions", [
+				`${branch.value?.compactions ?? UNKNOWN} compactions in sampled branch · ${owner?.isCompacting ? "running" : owner?.compactionSpeculation ?? "runtime unknown"}`,
+				...observedRows([...events, ...live.filter(event => event.kind === "context")], 16),
+			])];
+	}
+
+	function memorySections() {
+		const store = memory.value?.state === "ready" ? memory.value.value : undefined;
+		const backend = owner && lookup("memory.backend")?.get(owner.settings);
+		return [section("Mnemopi · current project retain bank", [
+			`Backend ${typeof backend === "string" && ["off", "local", "mnemopi", "hindsight"].includes(backend) ? backend : UNKNOWN} · ${sourceState(memory.value)}`,
+			store ? `${store.working} working · ${store.episodic} episodic${store.capped ? " · recent metadata capped" : ""}` : "No readable project-scoped retain bank exposed. Shared banks are excluded.",
+			`${branch.value?.recallChanges ?? UNKNOWN} recall-change deliveries in sampled branch`,
+		]), section("Retention, recall and revision", observedRows([...(store?.events ?? []), ...(branch.value?.events.filter(event => event.kind === "memory") ?? [])], 16))];
+	}
+
+	function harnessSections() {
+		const value = lab.value?.state === "ready" ? lab.value.value : undefined;
+		return [section("Harness² · development evidence", [
+			value ? `${value.selection} · ${value.recent} recent development contrasts${value.capped ? " · capped" : ""}` : `Lab ${sourceState(lab.value)}`,
+			...(value?.stable.map(row => `${row.model} stable revision ${row.revision} · Lab pointer, not production deployment`) ?? []),
+			"Held-out cases and protocol bodies are excluded.",
+		]), section("Contrasts, lessons and pointer history", observedRows(value?.events ?? [], 16)),
+			section("Evidence quality", ["Matched dev grades, recorded arm tokens and wall time are available in event detail.",
+				"No production gain, actual spend or transfer is inferred from a complete contrast or a retained lesson."])];
+	}
+
+	function timeline(now: number): Observation[] {
+		if (indexed !== requests.value) {
+			indexed = requests.value;
+			indexEvents = indexed?.state === "ready" ? indexed.value.requests.map(row => requestObservation(row)) : [];
+			indexedIds = new Set(indexEvents.map(event => event.id));
+		}
+		const events = [...indexEvents, ...live];
+		for (const event of branch.value?.events ?? []) if (!indexedIds.has(event.id)) events.push(event);
+		for (const source of [ledger.value, project.value, memory.value, lab.value]) if (source?.state === "ready") events.push(...source.value.events);
+		const jobs = owner?.getAsyncJobTree({ recentLimit: 10 }) ?? ctx.getAsyncJobSnapshot();
+		for (const job of [...(jobs?.running ?? []), ...(jobs?.recent ?? [])].slice(0, 32)) {
+			const key = alias("job", job.id), state = known(job.status, jobStates);
+			events.push({ id: `${key}:${state}`, at: job.endTime ?? job.startTime, source: "jobs", kind: "job", state, current: true,
+				session: sessionTag, label: `${known(job.type, jobTypes)} · ${key}`, link: key,
+				details: [`Native owner-tree snapshot · ${age(job.startTime, job.endTime ?? now)} elapsed`, "Completion is not proof that a wake was consumed."] });
+		}
+		const refs = registry.list().filter(ref => ref.id === ctx.agent.id || Boolean(rootFile && ref.sessionFile && sessionFileBelongsToRoot(ref.sessionFile, rootFile)));
+		for (const ref of refs.slice(0, 64)) {
+			const key = alias("agent", ref.id);
+			const tag = ref.sessionFile ? sessionAlias(ref.sessionFile) : ref.id === ctx.agent.id ? sessionTag : undefined;
+			events.push({ id: key, at: ref.createdAt, source: "registry", kind: "agent", state: known(ref.status, agentStates), current: true,
+				session: tag, agent: ref.id === ctx.agent.id ? "main" : "subagent", label: `Registered agent · ${key}`,
+				model: modelName(ref.session?.model?.provider, ref.session?.model?.id), details: [ref.parentId ? `Parent ${alias("agent", ref.parentId)}` : "No parent exposed", "Status is current, not the state at creation."] });
+		}
+		return events;
 	}
 
 	function healthSections() {
@@ -322,8 +391,8 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 			`Auto recall ${healthSetting("mnemopi.autoRecall")}  ·  auto retain ${healthSetting("mnemopi.autoRetain")}`,
 		]), section("Panel diagnostics", [
 			`Panel samples ${TICK_MS} ms  ·  disk I/O off the TUI thread`,
-			`Synchronous sample  ${refreshCost.toFixed(2)} ms latest  ·  ${refreshPeak.toFixed(2)} ms peak`,
-			"Read-only aggregates. Source file paths and provider payloads stay private.",
+			`Synchronous sample  ${refreshCost.toFixed(2)} ms latest · ${refreshPeak.toFixed(2)} ms peak dispatch · ${projectionPeak.toFixed(2)} ms peak projection`,
+			`Index ${sourceState(requests.value)} · ledger ${sourceState(ledger.value)} · memory ${sourceState(memory.value)} · Lab ${sourceState(lab.value)}`,
 		])];
 	}
 
@@ -336,7 +405,7 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 		const occupied = cap === undefined ? undefined : nonnegative(context?.tokens);
 		const share = cap !== undefined && occupied !== undefined ? occupied / cap : undefined;
 		const boundaries = owner && cap ? getSessionCompactionBoundaries(owner.settings, cap, model) : null;
-		const last = branch.value.latest;
+		const last = branch.value?.events.findLast(event => event.label === "Compaction");
 		const advisors = owner?.getAdvisorStatusOverview()?.advisors;
 		const jobs = ctx.getAsyncJobSnapshot();
 		const live = usage.snapshot(now);
@@ -350,20 +419,20 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 			`Window headroom ${cell(cap !== undefined && occupied !== undefined ? Math.max(0, cap - occupied) : undefined)} tokens`,
 			`Compaction  ${owner?.isCompacting ? "running" : owner?.compactionSpeculation ?? UNKNOWN}`
 				+ (boundaries ? `  ·  trigger at ${boundaries.thresholdPercent.toFixed(0)}%` : ""),
-			last ? `Latest ${known(last.method, reductionMethods)}  ·  ${cell(last.tokensBefore)} → ${cell(last.tokensAfter)} tokens`
-				: `${branch.value.compactions} recorded compactions in the active branch`,
+			last ? `Latest ${last.state} · ${last.details[0]}` : `${branch.value?.compactions ?? UNKNOWN} compactions recorded in sampled branch`,
 		]), section("Collaboration", [
 			`Advisor  ${advisors?.length ?? UNKNOWN} configured runtime(s)  ·  ${advisors?.reduce((sum, row) => sum + row.backlog, 0) ?? UNKNOWN} queued reviews`,
 			`Main-session background jobs  ${jobs?.running.length ?? UNKNOWN} running`,
 			"Team shows the active tree. Work shows jobs and host resources.",
 		]), section("Evidence", [
-			"Usage  ·  token read share, timing, historical index and billing export",
-			"Project  ·  research receipts, memory and Harness² development results",
+			`Project index: ${sourceState(requests.value)} · project records, not provider attempt totals`,
+			"Context · Timeline · Memory · Harness · Hardware",
 		])];
 	}
 
 	function read(page: Page, selected?: string): Frame {
 		const now = Date.now();
+		const started = performance.now();
 		let sections: Section[];
 		if (page === "Work") {
 			const [jobs, host] = workSections(now);
@@ -371,9 +440,17 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 			sections = [jobs, queue, gpuSection(gpu.value, now), ...details, host];
 		} else {
 			sections = page === "Team" ? teamSections(now) : page === "Usage" ? usageSections(now)
-				: page === "Project" ? projectSections(now) : page === "Health" ? healthSections() : overview(now);
+				: page === "Project" ? projectSections(now) : page === "Context" ? contextSections(now) : page === "Memory" ? memorySections()
+					: page === "Harness" ? harnessSections() : page === "Hardware" ? hardware.sections(gpu.value, now)
+						: page === "Timeline" ? [] : page === "Health" ? healthSections() : overview(now);
 		}
-		return { note: `LOCAL · ${new Date(sampledAt).toLocaleTimeString("en-GB", { hour12: false })}`, sections };
+		const events = page === "Timeline" ? timeline(now) : undefined;
+		const capped = Boolean(branch.value?.capped || (requests.value?.state === "ready" && requests.value.value.capped)
+			|| (ledger.value?.state === "ready" && ledger.value.value.capped) || (lab.value?.state === "ready" && lab.value.value.capped)
+			|| (project.value?.state === "ready" && project.value.value.capped) || (memory.value?.state === "ready" && memory.value.value.capped));
+		projectionPeak = Math.max(projectionPeak, performance.now() - started);
+		return { note: `LOCAL · ${new Date(sampledAt).toLocaleTimeString("en-GB", { hour12: false })}`, sections, events,
+			coverage: events ? `${capped ? "Bounded / partial" : "Recorded evidence"} · Index ${sourceState(requests.value)} · Ledger ${sourceState(ledger.value)} · Lab ${sourceState(lab.value)} · Bank ${sourceState(memory.value)}` : undefined };
 	}
 	return { read, refresh };
 }
@@ -383,6 +460,15 @@ export default function controlCenter(pi: ExtensionAPI) {
 	if (!configuredRelease || !/^\d+\.\d+\.\d+$/.test(configuredRelease)) return;
 	const release = configuredRelease;
 	let usage = new UsageLog();
+	const live: Observation[] = [];
+	let serial = 0;
+	function observe(ctx: ExtensionContext, kind: "context" | "agent" | "science", label: string, state: string, details: string[]) {
+		if (!runContext(ctx)) return;
+		const file = ctx.sessionManager.getSessionFile();
+		live.push({ id: `live:${++serial}`, at: Date.now(), current: true, kind, source: "live", label, state,
+			session: file ? sessionAlias(file) : alias("s", ctx.sessionManager.getSessionId()), agent: "main", details });
+		if (live.length > 128) live.shift();
+	}
 	let session: { command: (name: string) => void; dispose: () => void } | undefined;
 
 	function start(ctx: ExtensionContext) {
@@ -413,7 +499,7 @@ export default function controlCenter(pi: ExtensionAPI) {
 				ctx.ui.notify("Research Ultra control center is unavailable.", "warning");
 			};
 			try {
-				const reader = createReader(ctx, pi, usage, release, view.signal, shortcutConflict, tasks, worker.read);
+				const reader = createReader(ctx, pi, usage, release, view.signal, shortcutConflict, tasks, worker.read, live);
 				lastDisk = 0;
 				tick();
 				await ctx.ui.custom<void>((host, _theme, _keymap, done) => {
@@ -466,7 +552,9 @@ export default function controlCenter(pi: ExtensionAPI) {
 				if (!exists || lifetime.signal.aborted) { pending = false; if (!exists) tasks.set(undefined); return; }
 				worker.read("tasks", path, now, value => {
 					pending = false;
-					if (!lifetime.signal.aborted && value.state === "ready") tasks.set(value.value as TaskSnapshot);
+					if (lifetime.signal.aborted) return;
+					if (value.state === "ready") tasks.set(value.value as TaskSnapshot);
+					else if (value.state !== "same") tasks.set(undefined);
 				});
 			}).catch(() => { pending = false; });
 			const view = tasks();
@@ -486,7 +574,7 @@ export default function controlCenter(pi: ExtensionAPI) {
 			if (name === "run" || name.startsWith("run ")) { launchWave(ctx, name.split(/\s+/).slice(1)); return; }
 			const page = PAGES.find(value => value.toLowerCase() === name);
 			if (page) void open(page);
-			else ctx.ui.notify("/research [overview|team|usage|work|project|health|help|close|run]", "info");
+			else ctx.ui.notify(`/research [${PAGES.map(item => item.toLowerCase()).join("|")}|help|close|run]`, "info");
 		};
 		session = { command, dispose: () => {
 			lifetime.abort(); overlay?.abort(); worker.stop(); clearInterval(timer);
@@ -501,8 +589,27 @@ export default function controlCenter(pi: ExtensionAPI) {
 		session?.command(args.trim().toLowerCase());
 	} });
 	pi.on("session_start", (_event, ctx) => start(ctx));
+	pi.on("auto_compaction_start", ({ reason, action }, ctx) => {
+		observe(ctx, "context", "Automatic compaction", reason, [`Method ${action} · live native decision`]);
+	});
+	pi.on("auto_compaction_end", ({ aborted, skipped, willRetry, action, result }, ctx) => {
+		observe(ctx, "context", "Automatic compaction result", aborted ? "aborted" : skipped ? "skipped" : result ? "completed" : "no result", [
+			`Method ${action} · ${willRetry ? "retry scheduled" : "no retry announced"}`]);
+	});
+	pi.on("cache_warming_decision", ({ action, method, warmCost, missCost }, ctx) => {
+		observe(ctx, "context", "Cache warmer decision", typeof action === "string" ? action : "evaluated", [
+			`Proposed mode ${method ?? "none"} · estimated refresh ${currency(nonnegative(warmCost))} · estimated miss ${currency(nonnegative(missCost))}`,
+			"Recommendation before other hooks; not a sent request.",
+		]);
+	});
+	pi.on("auto_retry_start", ({ attempt, maxAttempts, delayMs }, ctx) => {
+		observe(ctx, "agent", "Provider retry", "scheduled", [`Attempt ${attempt}/${maxAttempts} · wait ${delayMs} ms`]);
+	});
+	pi.on("agent_end", ({ awaitingAsyncWork, willContinue }, ctx) => {
+		if (awaitingAsyncWork || willContinue) observe(ctx, "agent", "Native continuation", awaitingAsyncWork ? "awaiting background work" : "scheduled", []);
+	});
 	pi.on("message_end", ({ message }, ctx) => {
-		if (!runContext(ctx) || message.role !== "assistant") return;
+		if (!runContext(ctx) || message.role !== "assistant" || !message.usage) return;
 		const model = modelName(message.provider, message.model);
 		if (!model) return;
 		usage.add({ at: Date.now(), model, input: nonnegative(message.usage.input), read: nonnegative(message.usage.cacheRead),
@@ -510,7 +617,7 @@ export default function controlCenter(pi: ExtensionAPI) {
 			estimate: nonnegative(message.usage.cost.total), ttft: nonnegative(message.ttft), duration: nonnegative(message.duration),
 			failed: message.stopReason === "error" || message.stopReason === "aborted" });
 	});
-	pi.on("session_switch", (_event, ctx) => { usage = new UsageLog(); start(ctx); });
-	pi.on("session_clear", (_event, ctx) => { usage = new UsageLog(); start(ctx); });
+	pi.on("session_switch", (_event, ctx) => { live.length = 0; usage = new UsageLog(); start(ctx); });
+	pi.on("session_clear", (_event, ctx) => { live.length = 0; usage = new UsageLog(); start(ctx); });
 	pi.on("session_shutdown", () => { session?.dispose(); session = undefined; });
 }

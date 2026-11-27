@@ -102,7 +102,11 @@ export default function (pi: ExtensionAPI) {
 				owner.messages === prior && prior.length === count && !owner.isCompacting && !owner.isBackgroundCompacting &&
 				!owner.hasWakeAfterTurn() && !ctx.getAsyncJobSnapshot()?.running.length;
 			let admitted = false;
-			const fallback = (reason: string) => owner.emitNotice("info", `Research carry: ${reason}; native prompt unchanged.`, "research-ultra");
+			let outcome: { state: "not reached" | "declined" | "admitted"; reason?: string; bytes?: number } = { state: "not reached" };
+			const fallback = (reason: string) => {
+				outcome = { state: "declined", reason };
+				return owner.emitNotice("info", `Research carry: ${reason}; native prompt unchanged.`, "research-ultra");
+			};
 			// After native pending-prompt compaction and archive rendering, before provider conversion
 			// and before this user message is emitted/persisted. Never decorate an input before it can queue.
 			const detach = owner.agent.addBeforeModelCallHook(async (signal, context) => {
@@ -167,6 +171,7 @@ export default function (pi: ExtensionAPI) {
 					// Both the loop's live context and turnMessages hold this same not-yet-emitted object.
 					user.content = [{ type: "text", text: prompt + tail }];
 					invalidateMessageCache(user);
+					outcome = { state: "admitted", bytes };
 				} catch {
 					fallback("exact evidence or authorization unverified");
 				}
@@ -178,6 +183,10 @@ export default function (pi: ExtensionAPI) {
 			} finally {
 				detach();
 				submitted = false;
+				// Custom metadata is outside the transcript projection and is recorded only after this explicit operation.
+				try {
+					if (journal.getSessionId() === sessionId && !journal.isOwnedElsewhere()) journal.appendCustomEntry("research-ultra:carry:v1", outcome);
+				} catch { /* Observability cannot fail an admitted prompt. */ }
 			}
 		},
 	});

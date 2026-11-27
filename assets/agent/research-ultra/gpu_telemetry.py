@@ -302,6 +302,23 @@ def cache_scope(exe, env):
     return hashlib.sha256(json.dumps(context).encode()).hexdigest()
 
 
+def direct_cache_path(path):
+    target = path.resolve()
+    if os.name != "nt" or target == path:
+        return target == path
+
+    def legacy_name(value):
+        name = str(value)
+        if name.upper().startswith("\\\\?\\UNC\\"):
+            return Path("\\\\" + name[8:])
+        if name.startswith("\\\\?\\") and re.match(r"^[A-Za-z]:\\", name[4:]):
+            return Path(name[4:])
+        return value
+
+    # A file created during resolve() can acquire a Win32 extended-length prefix.
+    return legacy_name(target) == legacy_name(path)
+
+
 def collect_gpu(*, trace=None, fresh=False):
     env = nvidia_env()
     exe = nvidia_smi(env)
@@ -315,7 +332,7 @@ def collect_gpu(*, trace=None, fresh=False):
         key = cache_scope(exe, env)
         root = Path.home().resolve() / ".research-ultra-workstation"
         db_path = root / "gpu-v1.sqlite"
-        if not key or root.resolve() != root or db_path.resolve() != db_path:
+        if not key or not direct_cache_path(root) or not direct_cache_path(db_path):
             return probe(source)
         root.mkdir(mode=0o700, exist_ok=True)
         with closing(sqlite3.connect(db_path, timeout=1.2, isolation_level=None)) as db:
@@ -335,12 +352,73 @@ def collect_gpu(*, trace=None, fresh=False):
         return frame if frame is not None else probe(source)
 
 
+def clock_sample(smi):
+    """Display-only clocks, independent of the shared scheduler admission sample."""
+    fields = ("uuid", "clocks.current.graphics", "clocks.current.memory")
+    text, err, query = smi.query("gpu", fields, time.monotonic() + QUERY_TIMEOUT)
+    sample = {"at": query["started_at"], "state": query["state"], "devices": {}}
+    if query["state"] != "ok":
+        return sample
+    data, complete = rows(text)
+    devices = sample["devices"]
+    duplicate = set()
+    for row in data:
+        if len(row) != 3 or not GPU_ID.fullmatch(row[0]):
+            complete = False
+            continue
+        uuid = row[0].lower()
+        if uuid in devices or uuid in duplicate:
+            devices.pop(uuid, None)
+            duplicate.add(uuid)
+            complete = False
+            continue
+        devices[uuid] = {"graphics_mhz": value(row[1], "number")[0], "memory_mhz": value(row[2], "number")[0]}
+    if not complete or err.strip():
+        sample["state"] = "partial"
+    return sample
+
+
+def cpu_clock_sample():
+    sample = {"at": time.time(), "state": "unsupported", "current_mhz": None, "max_mhz": None}
+    if os.name != "nt":
+        return sample
+    import ctypes as ct
+
+    class PowerInfo(ct.Structure):
+        _fields_ = [(name, ct.c_uint32) for name in ("number", "max", "current", "limit", "idle_max", "idle_current")]
+
+    try:
+        count = os.cpu_count() or 0
+        if not 1 <= count <= 1024:
+            return {**sample, "state": "unavailable"}
+        data = (PowerInfo * count)()
+        query = ct.WinDLL("powrprof").CallNtPowerInformation
+        query.argtypes = (ct.c_int, ct.c_void_p, ct.c_uint32, ct.c_void_p, ct.c_uint32)
+        query.restype = ct.c_long
+        if query(11, None, 0, data, ct.sizeof(data)) != 0:
+            return {**sample, "state": "unavailable"}
+        current = [row.current for row in data if 0 < row.current < 20_000]
+        maximum = [row.max for row in data if 0 < row.max < 20_000]
+        return {**sample, "state": "ok" if current else "unavailable", "count": len(current),
+                "current_mhz": round(sum(current) / len(current)) if current else None,
+                "max_mhz": max(maximum) if maximum else None}
+    except (OSError, AttributeError):
+        return {**sample, "state": "unavailable"}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--diagnose", action="store_true", help="bypass the shared cache and include raw vendor stdout/stderr locally")
+    parser.add_argument("--clocks", action="store_true", help="include independent display-only NVIDIA clock readings")
     args = parser.parse_args()
     trace = [] if args.diagnose else None
     result = public(collect_gpu(trace=trace))
+    if args.clocks:
+        result["cpu_clock"] = cpu_clock_sample()
+        env = nvidia_env()
+        exe = nvidia_smi(env)
+        result["clock_sample"] = (clock_sample(Smi(exe, env, trace)) if exe else
+                                  {"state": "not_found", "at": time.time(), "devices": {}})
     if trace is not None:
         result["commands"] = trace
     print(json.dumps(result, ensure_ascii=True))

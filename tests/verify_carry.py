@@ -150,8 +150,11 @@ def verify(root):
         if case == "pending-capacity":
             companion = "Pending fixture companion" + " detail" * 6_000
             assert sum(text(row) == companion for row in request["input"] if row.get("role") == "user") == 1
-    saved = [entry["message"] for entry in map(json.loads, journal.read_text(encoding="utf-8").splitlines())
-             if entry.get("type") == "message" and entry["message"].get("role") == "user"]
+    entries = list(map(json.loads, journal.read_text(encoding="utf-8").splitlines()))
+    saved = [entry["message"] for entry in entries if entry.get("type") == "message" and entry["message"].get("role") == "user"]
+    decisions = [entry["data"] for entry in entries if entry.get("customType") == "research-ultra:carry:v1"]
+    assert sum(event["state"] == "admitted" for event in decisions) == 2, decisions
+    assert any(event.get("reason") == "insufficient native headroom" for event in decisions), decisions
     carried = [block["text"] for message in saved if isinstance(message["content"], list) for block in message["content"]
                if block.get("type") == "text" and OPEN in block.get("text", "")]
     assert len(carried) == 2, len(carried)

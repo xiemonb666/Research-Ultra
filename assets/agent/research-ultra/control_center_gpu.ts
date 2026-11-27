@@ -34,20 +34,25 @@ interface Device {
 	processes: { pid: number; used_mib: number | null; memory_state: string }[] | null;
 }
 
-export interface GpuView { gpus: Record<string, Device>; gpu_sample: GpuSample }
+export interface GpuView {
+	gpus: Record<string, Device>;
+	gpu_sample: GpuSample;
+	clock_sample?: { at: number; state: string; devices: Record<string, { graphics_mhz: number | null; memory_mhz: number | null }> };
+	cpu_clock?: { at: number; state: string; count?: number; current_mhz: number | null; max_mhz: number | null };
+}
 export type GpuRead = { state: "ready"; value: GpuView } | { state: "unset" | "unavailable"; exit?: number };
 
 // Transport only: the Python collector owns the vendor environment, schema and cache.
 const PASSTHROUGH = /^(?:PATH|PATHEXT|SYSTEMROOT|WINDIR|SYSTEMDRIVE|PROGRAMFILES(?:\(X86\))?|PROGRAMW6432|PROGRAMDATA|TEMP|TMP|TMPDIR|HOME|USERPROFILE|HOMEDRIVE|HOMEPATH)$/i;
 
-export async function readGpu(): Promise<GpuRead> {
+export async function readGpu(clocks: boolean, lifetime: AbortSignal): Promise<GpuRead> {
 	const python = process.env.OMP_RU_TASK_PYTHON;
 	const driver = process.env.OMP_RU_TASK_DRIVER;
 	if (!python || !driver || !isAbsolute(python) || !isAbsolute(driver)) return { state: "unset" };
 	try {
 		const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => PASSTHROUGH.test(name)));
-		const child = Bun.spawn([python, "-I", "-B", join(dirname(driver), "gpu_telemetry.py")], {
-			stdin: "ignore", stdout: "pipe", stderr: "ignore", env, signal: AbortSignal.timeout(6500),
+		const child = Bun.spawn([python, "-I", "-B", join(dirname(driver), "gpu_telemetry.py"), ...(clocks ? ["--clocks"] : [])], {
+			stdin: "ignore", stdout: "pipe", stderr: "ignore", env, signal: AbortSignal.any([lifetime, AbortSignal.timeout(clocks ? 8000 : 6500)]),
 		});
 		const [exit, text] = await Promise.all([child.exited, new Response(child.stdout).text()]);
 		if (exit !== 0 || text.length > 1024 * 1024) return { state: "unavailable", exit };

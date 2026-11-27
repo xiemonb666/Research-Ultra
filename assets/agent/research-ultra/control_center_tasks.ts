@@ -73,7 +73,7 @@ function trend(values: number[]) {
 }
 
 export function taskBadge(view: TaskSnapshot | undefined) {
-	if (!view) return "No project tasks yet";
+	if (!view) return "Task snapshot unavailable";
 	const c = view.counts;
 	const running = (c.running ?? 0) + (c.external ?? 0);
 	const other = view.tasks.length - running - (c.queued ?? 0) - (c.succeeded ?? 0);

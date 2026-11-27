@@ -1,7 +1,6 @@
 import { Database } from "bun:sqlite";
-import { cpus, freemem, totalmem } from "node:os";
-import { lstat, readdir, readFile } from "node:fs/promises";
-import { isAbsolute, join } from "node:path";
+import { lstat, readFile } from "node:fs/promises";
+import { isAbsolute } from "node:path";
 
 export const MODELS = ["Sol", "Astra"] as const;
 export type ModelName = (typeof MODELS)[number];
@@ -146,16 +145,17 @@ export interface DailyRow {
 	unpriced: number;
 }
 
-function withReadOnlyDb<T>(path: string | undefined, query: (db: Database) => T): Source<T> {
+export function withReadOnlyDb<T>(path: string | undefined, query: (db: Database) => T): Source<T> {
 	if (!path) return unset;
 	if (!isAbsolute(path)) return unavailable;
 	try {
-		const db = new Database(path, { readonly: true });
+		const db = new Database(path, { readonly: true, create: false });
 		try {
-			db.exec("PRAGMA query_only=ON; PRAGMA busy_timeout=0");
+			db.exec("PRAGMA query_only=ON; PRAGMA busy_timeout=0; PRAGMA trusted_schema=OFF");
+			db.exec("BEGIN");
 			return ready(query(db));
 		} finally {
-			db.close();
+			db.close(true);
 		}
 	} catch {
 		return unavailable;
@@ -179,24 +179,6 @@ export function indexedHistory(path: string | undefined, now: number) {
 			       coalesce(sum(cost_total),0) AS estimate, coalesce(sum(cost_unpriced),0) AS unpriced
 			FROM latest GROUP BY day,model ORDER BY day,model`).all((endDay - 6) * DAY, now, HISTORY_LIMIT);
 		return { rows, endDay, capped: rows.reduce((total, row) => total + row.records, 0) >= HISTORY_LIMIT };
-	});
-}
-
-export function labProgress(path: string | undefined) {
-	return withReadOnlyDb(path, db => {
-		if (db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version !== 1) {
-			throw new Error("unsupported Lab schema");
-		}
-		const counts = db.query<{ status: string; n: number }, []>(`
-			SELECT c.status,count(*) AS n FROM contrasts c JOIN suites s ON s.id=c.suite
-			WHERE s.split='dev' GROUP BY c.status`).all();
-		const lessons = db.query<{ n: number }, []>(`
-			SELECT count(*) AS n FROM experience e JOIN contrasts c ON c.id=e.contrast
-			JOIN suites s ON s.id=c.suite WHERE s.split='dev' AND c.status='complete'`).get()?.n ?? 0;
-		const stable = db.query<{ model: string; revision: number }, []>("SELECT model,revision FROM stable ORDER BY model").all();
-		return { complete: counts.find(row => row.status === "complete")?.n ?? 0,
-			incomplete: counts.find(row => row.status === "incomplete")?.n ?? 0,
-			running: counts.find(row => row.status === "running")?.n ?? 0, lessons, stable };
 	});
 }
 
@@ -229,56 +211,6 @@ export async function recordedBilling(path: string | undefined): Promise<Source<
 		return ready({ rows, modified: (await lstat(path)).mtimeMs });
 	} catch {
 		return unavailable;
-	}
-}
-
-export interface ProjectReceipts { stateModified?: number; sampled: number; succeeded: number; failed: number; skipped: number; unavailable?: boolean }
-
-export async function projectReceipts(cwd: string): Promise<ProjectReceipts> {
-	const root = join(cwd, "research");
-	let stateModified: number | undefined;
-	try {
-		if (!(await lstat(root)).isDirectory()) return { stateModified, sampled: 0, succeeded: 0, failed: 0, skipped: 0 };
-		const handoff = await lstat(join(root, "STATE.md")).catch(() => undefined);
-		stateModified = handoff?.isFile() ? handoff.mtimeMs : undefined;
-		const entries = (await readdir(root, { withFileTypes: true })).filter(entry => entry.isDirectory() && /^e\d/i.test(entry.name));
-		const receiptFiles: string[] = [];
-		for (const entry of entries.slice(0, 12)) {
-			const runs = join(root, entry.name, "runs");
-			if (!(await lstat(runs).catch(() => undefined))?.isDirectory()) continue;
-			for (const run of (await readdir(runs, { withFileTypes: true })).filter(item => item.isDirectory()).slice(0, 12)) {
-				receiptFiles.push(join(runs, run.name, "result.json"));
-			}
-		}
-		let succeeded = 0, failed = 0, skipped = 0;
-		for (let start = 0; start < receiptFiles.length; start += 12) {
-			await Promise.all(receiptFiles.slice(start, start + 12).map(async file => {
-				const value = await smallJson(file, 65_536).catch(() => undefined) as { status?: unknown; exit_code?: unknown } | undefined;
-				if (value?.status === "succeeded" && value.exit_code === 0) succeeded++;
-				else if (typeof value?.status === "string") failed++;
-				else skipped++;
-			}));
-		}
-		return { stateModified, sampled: receiptFiles.length, succeeded, failed, skipped };
-	} catch {
-		return { stateModified, sampled: 0, succeeded: 0, failed: 0, skipped: 0, unavailable: true };
-	}
-}
-
-export class HostSampler {
-	#previous: { total: number; idle: number } | undefined;
-	sample() {
-		const cores = cpus();
-		let idle = 0, total = 0;
-		for (const { times } of cores) {
-			idle += times.idle;
-			total += times.user + times.nice + times.sys + times.idle + times.irq;
-		}
-		const before = this.#previous;
-		this.#previous = { total, idle };
-		const delta = before ? total - before.total : 0;
-		const busy = before && delta > 0 ? Math.max(0, Math.min(1, 1 - (idle - before.idle) / delta)) : undefined;
-		return { cores: cores.length, busy, totalMemory: totalmem(), freeMemory: freemem(), rss: process.memoryUsage.rss() };
 	}
 }
 

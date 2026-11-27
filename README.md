@@ -1,26 +1,50 @@
 # Research Ultra
 
-0.1.21 基于原生 OMP 19.2.0。`Alt+X` 打开独立的全屏控制中心，`←` / `→` 切页，`4` 直接打开 Work 查看后台作业和项目队列。安装、迁移和回滚见[中文手册](MANUAL.zh-CN.md)。[控制中心](CONTROL-CENTER.zh-CN.md) · [本机作业编排](TASKS.zh-CN.md) · [GPU 遥测](GPU-TELEMETRY.zh-CN.md)
+Research Ultra 在原生 OMP 19.2.0 上提供独立研究配置、任务编排和全屏控制中心。**0.1.22** 新增科研事件时间线、上下文与记忆诊断、Harness² 评估，以及 CPU、RAM、GPU 与显存监控。
+
+[0.1.22 正式发行](https://github.com/xiemonb666/Research-Ultra/releases/tag/v0.1.22) · [安装包](https://github.com/xiemonb666/Research-Ultra/releases/download/v0.1.22/Research-Ultra-0.1.22.zip) · [SHA-256](https://github.com/xiemonb666/Research-Ultra/releases/download/v0.1.22/Research-Ultra-0.1.22.zip.sha256)
 
 ## 安装和使用
 
-需要 Python 3.12+、PATH 上的原生 `omp` 19.2.0（Windows 为 `omp.exe`）和 Git（隔离 worktree、实验收据）。先将已审计的项目源或 ZIP 解压到可长期保留的位置。在该目录执行：
+需要 Python 3.12+、PATH 上的原生 `omp` 19.2.0（Windows 为 `omp.exe`）和 Git。下载 Release 中的 `Research-Ultra-0.1.22.zip` 和同名 `.sha256` 文件。核对散列后再解压安装：
 
 ```powershell
+$zip = 'Research-Ultra-0.1.22.zip'
+$expected = (Get-Content "$zip.sha256" -Raw).Trim().Split(' ')[0]
+if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $expected) {
+    throw 'Release ZIP checksum mismatch'
+}
+Expand-Archive -LiteralPath $zip -DestinationPath 'Research-Ultra-0.1.22'
+Set-Location 'Research-Ultra-0.1.22'
 python -B research_ultra.py install
 python -B research_ultra.py doctor
+python -B research_ultra.py status
 ```
 
 `doctor` 启动本机 OMP，不送提示，不使用你的真实 Pixel key。它验证发行版默认模型角色、Advisor、Skills、缓存和隔离设置；个性化改动有意不符合默认值时可使用 `status` 查文件完整性。为实际科研会话用你的终端凭据管理机制设置 `PIXEL_API_KEY`，不把 key 放进命令行、清单或共享目录。到研究项目目录运行：
 
 ```powershell
-$ru = '<解压位置>\research_ultra.py'
+$ru = "$HOME\.research-ultra\versions\0.1.22\research_ultra.py"
 python -B $ru launch
 # 仅重开已授权的本发行会话，不恢复执行历史作业：
 python -B $ru launch -- --resume '<session-id>'
 ```
 
 `launch` 只影响此子进程。它使用 `~/.research-ultra/omp/agent` 而不是原来的 `~/.omp/agent`。用户自己的模型目录由 `models.yml`/`models.yaml` 在新 profile 中管理；首次缺失时只播种 env 引用。要改供应商，在私有 `models.yml` 和 `overrides.yml` 配置模型与 `modelRoles`，用命令观察实际路由和 MAX，不默认把未验证的供应商等同于 Pixel。OMP 工作项目仍能配置自己的 `.omp`，不是权限沙箱；不要在不信任的 checkout 中加载扩展或环境变量。
+
+## 控制中心
+
+在 OMP 按 `Alt+X` 或输入 `/research` 打开；`Esc` 或 `q` 返回聊天，保留原草稿。
+
+| 键 | 查看 |
+| --- | --- |
+| `2` / `3` | Agent 协作和 Advisor；按主 Agent、子 Agent、Advisor 及辅助请求拆分的索引统计 |
+| `4` / `t` | Work 页的作业、资源和队列；选中任务后按 `t` 追踪等待、准入、执行、交付和验收 |
+| `e` | 事件时间线。`/` 筛选（如 `task:train` 或 `kind:model agent:advisor`），`Enter` 展开详情，`l` 看关联记录 |
+| `c` / `m` / `h` | 上下文预算、压缩和 CLM/Carry 结果；项目记忆记录；开发 Lab、经验及已保存的配对评估 |
+| `g` | CPU、RAM、GPU 利用率和趋势，频率、显存、GPU 温度与功率。没有可靠传感器数据时显示未知 |
+
+浏览不会启动模型请求或后台任务。索引不是完整账单，记忆被检索不等于被使用，开发对照不代表生产收益。Lab 只读取已授权的开发来源，详情见[控制中心手册](CONTROL-CENTER.zh-CN.md)、[作业编排](TASKS.zh-CN.md)和 [GPU 遥测](GPU-TELEMETRY.zh-CN.md)。
 
 ## 分发、更新、回滚
 
@@ -32,10 +56,10 @@ python -B $ru launch -- --resume '<session-id>'
 | `~/.research-ultra/overrides.yml` | 可选的个人最高发行层；不会被安装、升级或卸载覆盖。项目与显式附加 CLI 仍需注意优先级。 |
 | 研究项目与 evaluator | 私有数据、原文、预算、`research/STATE.md`、Lab DB、留出题和完整账单都留在各自项目／evaluator。共享规则和脱敏证据指纹，不共享凭据。 |
 
-- **更新**：先退出运行中的 Research Ultra，从新的可信发布目录运行同一条 `install`，再运行 `doctor`。不会联网安装或替换 OMP。保留上一发行副本以便回滚；切换有原子状态记录，可从已经写入的旧／新文件恢复。不要并发运行安装器。
-- **回滚**：`python -B research_ultra.py rollback` 切回前一快照。若手动修改了管理文件，会拒绝写入并提示文件；另存个人差异，恢复发行原件，再重做。`config.yml`、`models.yml`、`overrides.yml` 不是受管理资源。
+- **更新**：从新的可信发布目录运行 `install`、`doctor` 和 `status`。安装器不会替换 OMP 或重启会话；新版从下次启动生效。保留前一个发行快照，不要并发运行安装器。
+- **回滚**：使用从新发行包解压的 `research_ultra.py` 执行 `python -B research_ultra.py rollback`，再用 `status` 确认。若管理文件已被手动修改，先另存差异并恢复发行原件。`config.yml`、`models.yml`、`overrides.yml` 不是受管理资源。
 - **卸载**：`python -B research_ultra.py uninstall` 仅移除校验一致的发布资源，停止激活；保留个人数据和快照，不删除 Python、OMP、原有 profile 或项目。该操作可回滚。
-- 用 `python -B research_ultra.py pack Research-Ultra-0.1.21.zip` 打包发行清单。不会覆盖已有 ZIP；通过可信渠道分发并核对散列。Windows 的 `--root` 需位于 home 所在卷。升级后的 `rollback` 和 `audit` 由新版本管理器执行。
+- 用 `python -B research_ultra.py pack Research-Ultra-0.1.22.zip` 打包发行清单。不会覆盖已有 ZIP；通过可信渠道分发并核对散列。Windows 的 `--root` 需位于 home 所在卷。升级后的 `rollback` 和 `audit` 由新版本管理器执行。
 
 ## 科研与改进流程
 
@@ -70,6 +94,8 @@ Windows 原生 OMP 是首要验收平台。管理器使用标准库和原生 OMP
 证据安全：不要用 0.1.0／0.1.1 的 `tests/verify_clm.ts` 验证科研原件。0.1.2 起，验证器只读外部输入；过期负对照只修改独立临时副本。
 
 ```powershell
+bun test ./tests/test_control_center.ts
+python -B tests/test_gpu_telemetry.py
 python -B -m unittest discover -s tests -p test_release.py
 python -B tests/verify_carry.py
 python -B tests/verify_live_views.py

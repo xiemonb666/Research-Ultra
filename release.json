@@ -1,5 +1,5 @@
 {
-  "id": "0.1.21",
+  "id": "0.1.22",
   "omp": "19.2.0",
   "extras": ["CONTEXT-BUDGET.md", "READINESS.md", "MANUAL.zh-CN.md", "tests/verify_rollover.ts",
              "CONTROL-CENTER.zh-CN.md", "TASKS.zh-CN.md", "tests/verify_control_center.py", "tests/control_center_probe.ts",
@@ -44,6 +44,11 @@
     "research-ultra/control_center_worker.ts",
     "research-ultra/control_center_wave.ts",
     "research-ultra/control_center_gpu.ts",
+    "research-ultra/control_center_observation.ts",
+    "research-ultra/control_center_evidence.ts",
+    "research-ultra/control_center_journal.ts",
+    "research-ultra/control_center_hardware.ts",
+    "research-ultra/control_center_sections.ts",
     "research-ultra/gpu_telemetry.py",
     "research-ultra/tasks.py",
     "research-ultra/task_protocol.py",

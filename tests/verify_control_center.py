@@ -13,7 +13,7 @@ import subprocess
 import sys
 import tempfile
 from threading import Thread
-from time import monotonic
+from time import monotonic, time_ns
 
 import pyte
 from winpty import PtyProcess
@@ -152,7 +152,15 @@ def capture(terminal, path):
             left, top = margin + x * cell_x, margin + y * cell_y
             if bg:
                 draw.rectangle((left, top, left + cell_x - 1, top + cell_y - 1), fill=bg)
-            draw.text((left, top + 1), cell.data, font=font, fill=fg)
+            if cell.data in "▁▂▃▄▅▆▇█":
+                height = round(cell_y * ("▁▂▃▄▅▆▇█".index(cell.data) + 1) / 8)
+                draw.rectangle((left, top + cell_y - height, left + cell_x - 1, top + cell_y - 1), fill=fg)
+            elif cell.data == "░":
+                for dy in range(1, cell_y, 3):
+                    for dx in range(1 + dy % 2, cell_x, 3):
+                        draw.point((left + dx, top + dy), fill=fg)
+            else:
+                draw.text((left, top + 1), cell.data, font=font, fill=fg)
     image.save(path)
 
 
@@ -249,13 +257,15 @@ def main():
         with sqlite3.connect(lab) as conn:
             conn.executescript("""
                 PRAGMA user_version=1;
-                CREATE TABLE suites(id,split); INSERT INTO suites VALUES(1,'dev');
-                CREATE VIEW contrasts AS WITH RECURSIVE rows(n) AS (
-                    VALUES(1) UNION ALL SELECT n+1 FROM rows WHERE n<2500000)
-                SELECT n AS id,1 AS suite,'complete' AS status FROM rows;
-                CREATE TABLE experience(contrast);
-                CREATE TABLE stable(model,revision);
+                CREATE TABLE suites(id,split,size); INSERT INTO suites VALUES(1,'dev',2);
+                CREATE TABLE contrasts(id,suite,holdout,model,baseline,candidates,status,repeats,revision,created_ns,report);
+                CREATE TABLE experience(id,contrast,candidate,created_ns);
+                CREATE TABLE stable(model,revision); INSERT INTO stable VALUES('sol',1);
+                CREATE TABLE revisions(id,model,kind,created_ns);
+                CREATE TABLE observations(contrast,repeat,slot,receipt);
             """)
+            conn.execute("INSERT INTO contrasts VALUES(?,1,NULL,'sol',?,'[]','incomplete',2,1,?,NULL)",
+                         ("a" * 32, "b" * 64, time_ns()))
         conn.close()
         env["OMP_RU_LAB_STATE"] = str(lab)
         workspace.mkdir()
@@ -364,7 +374,7 @@ def main():
             terminal.see("Context budget")
             open_ms = (monotonic() - opening) * 1000
             terminal.type("\x1b[120;3:2u\x1b[D")
-            terminal.see("Panel diagnostics")
+            terminal.see("CPU · host")
             terminal.type("\x1b[C")
             terminal.see("Context budget")
             terminal.type("\x1b[C")
@@ -379,12 +389,12 @@ def main():
             terminal.see("TTFT p50/p95")
             if args.screens:
                 capture(terminal, args.screens / "control-center-usage.png")
-            terminal.type("5")
-            terminal.see("Harness²")
+            terminal.type("h")
+            terminal.see("Dev contrast · sol")
             start_close = monotonic()
             terminal.type("\x1b[120;3u")
             terminal.wait(lambda: not terminal.screen.alternate and "unsent draft" in terminal.visible,
-                          "CSI-u Alt+X returns to the original draft during SQLite read", timeout=1.5)
+                          "CSI-u Alt+X returns to the original draft after evidence reads", timeout=1.5)
             close_ms = (monotonic() - start_close) * 1000
             terminal.type("\x1b[D!")
             terminal.see("unsent draf!t")
@@ -399,6 +409,33 @@ def main():
                 compare_live_gpu(terminal, manager, workspace, env, home, agent / "research-ultra", args.gpu_pid, args.screens)
             if args.screens:
                 capture(terminal, args.screens / "control-center-work.png")
+            terminal.type("t")
+            terminal.see("Filter: task:train")
+            terminal.see("approved")
+            terminal.type("\r")
+            terminal.see("source: ledger")
+            terminal.see("Ledger sequence")
+            if args.screens:
+                capture(terminal, args.screens / "control-center-timeline.png")
+            terminal.type("g")
+            terminal.see("CPU · host")
+            terminal.see("RAM · host")
+            terminal.wait(lambda: any(left.strip().startswith("Load history") and sum(c in "▁▂▃▄▅▆▇█" for c in left) >= 2
+                                      for left in (row.split("│", 1)[0] for row in terminal.screen.display)),
+                          "two native Windows CPU measurements in the CPU column")
+            terminal.wait(lambda: any((left := row.split("│", 1)[0]).strip().startswith("CPU busy") and "%" in left
+                                      for row in terminal.screen.display), "CPU utilization displays a measured percentage")
+            terminal.wait(lambda: "Windows Power API" in terminal.visible or "Current clock unavailable" in terminal.visible
+                          or "Sampler unavailable" in terminal.visible, "settled CPU clock source")
+            terminal.wait(lambda: ("GPU clock" in terminal.visible and "clocks pending" not in terminal.visible)
+                          or "no readings" in terminal.visible or "Sampler unavailable" in terminal.visible, "settled GPU clock source")
+            if args.screens:
+                capture(terminal, args.screens / "control-center-hardware.png")
+            terminal.type("c")
+            terminal.see("Context composition")
+            terminal.see("Evidence admission")
+            terminal.type("m")
+            terminal.see("Mnemopi · current project")
             terminal.type("6")
             terminal.see("Panel diagnostics")
             health = next(line.strip() for line in terminal.visible.splitlines() if "Synchronous sample" in line)
@@ -453,8 +490,8 @@ def main():
                 assert control_fingerprint[field] == snapshot[field], field
             assert fingerprint(private) == before
             print(health)
-            print(f"ConPTY fullscreen open={open_ms:.1f} ms, Alt+X close while SQLite reads={close_ms:.1f} ms")
-            print("PASS: fullscreen Alt+X, arrows, six tabs, wide and narrow Work, native confirmation restoration, and draft editing.")
+            print(f"ConPTY fullscreen open={open_ms:.1f} ms, Alt+X close after source reads={close_ms:.1f} ms")
+            print("PASS: fullscreen Alt+X, arrows, Work, timeline drilldown, evidence pages, hardware, native confirmation, and draft editing.")
             print("PASS: no provider requests or turns from UI; prompt, journal, tool fingerprints and profile files match.")
             terminal.type("/research run train\r")
             terminal.see("registered with OMP")
@@ -471,6 +508,10 @@ def main():
             terminal.see("100%")
             assert len(OfflineModel.hits) == 1, OfflineModel.hits
             assert float((workspace / "fit.txt").read_text()) == 2.8125
+            terminal.type("e")
+            terminal.see("Native async result")
+            terminal.type("4")
+            terminal.see("Project queue")
             if args.screens:
                 capture(terminal, args.screens / "control-center-training.png")
             print("PASS: owned native completion produced one deliberate loopback wake; no real provider requests.")

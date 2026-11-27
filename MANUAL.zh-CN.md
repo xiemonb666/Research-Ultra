@@ -2,7 +2,7 @@
 
 ## 1. 选择发行包、验证、启动
 
-0.1.21 面向 Windows 原生 OMP 19.2.0。需要 Python **3.12+**、`omp.exe` 和 Git 在 PATH。Python 3.12 用户请用 0.1.19 或更新版运行任务编排：旧版可能在探测 CPU 容量时退出。解压已核查散列的 ZIP 到长期保留的工具目录，不覆盖旧包。GPU 遥测诊断见[指南](GPU-TELEMETRY.zh-CN.md)。避免使用已撤回的 0.1.16。首次安装从解压目录运行：
+0.1.22 面向 Windows 原生 OMP 19.2.0。需要 Python **3.12+**、`omp.exe` 和 Git 在 PATH。Python 3.12 用户请用 0.1.19 或更新版运行任务编排：旧版可能在探测 CPU 容量时退出。解压已核查散列的 ZIP 到长期保留的工具目录，不覆盖旧包。GPU 遥测诊断见[指南](GPU-TELEMETRY.zh-CN.md)。避免使用已撤回的 0.1.16。首次安装从解压目录运行：
 
 ```powershell
 python -B research_ultra.py install

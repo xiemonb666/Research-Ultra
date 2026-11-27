@@ -1,5 +1,10 @@
-import { lstat, open } from "node:fs/promises";
-import { indexedHistory, labProgress } from "./control_center_data";
+import { lstat, open, realpath } from "node:fs/promises";
+import { indexedHistory } from "./control_center_data";
+import { indexedRequests, taskEvents } from "./control_center_observation";
+import { labEvidence, memoryEvidence, projectEvidence } from "./control_center_evidence";
+
+export type DiskKind = "history" | "requests" | "lab" | "project" | "memory" | "ledger" | "tasks";
+export interface DiskRequest { id: number; kind: DiskKind; path: string; now: number; scope?: string; rootFile?: string }
 
 const MAX_VIEW = 4 * 1024 * 1024;
 let previous: { path: string; fingerprint: string } | undefined;
@@ -24,12 +29,21 @@ async function tasks(path: string) {
 	return { state: "ready", value: snapshot };
 }
 
-self.onmessage = async ({ data }: MessageEvent<{ id: number; kind: "history" | "lab" | "tasks"; path: string; now: number }>) => {
+self.onmessage = async ({ data }: MessageEvent<DiskRequest>) => {
+	const { id, kind, path, now, scope, rootFile } = data;
 	try {
-		const value = data.kind === "history" ? indexedHistory(data.path, data.now)
-			: data.kind === "lab" ? labProgress(data.path) : await tasks(data.path);
-		self.postMessage({ id: data.id, value });
-	} catch {
-		self.postMessage({ id: data.id, value: { state: "unavailable" } });
+		let value;
+		switch (kind) {
+			case "history": value = indexedHistory(path, now); break;
+			case "requests": value = indexedRequests(path, scope, rootFile, now); break;
+			case "lab": value = await labEvidence(path, scope); break;
+			case "project": value = await projectEvidence(path); break;
+			case "memory": value = memoryEvidence(path, now); break;
+			case "ledger": value = await realpath(path) === path ? taskEvents(path) : { state: "unavailable" }; break;
+			case "tasks": value = await realpath(path) === path ? await tasks(path) : { state: "unavailable" }; break;
+		}
+		self.postMessage({ id, value });
+	} catch (error) {
+		self.postMessage({ id, value: { state: (error as NodeJS.ErrnoException).code === "ENOENT" ? "unset" : "unavailable" } });
 	}
 };

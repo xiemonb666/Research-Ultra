@@ -1,5 +1,13 @@
 # Research Ultra releases
 
+## 0.1.22 — Research observability and hardware
+
+- Add Context, Timeline, Memory, Harness and Hardware views. Reuse native journal, usage, task and development evidence with scoped filters, linked details and explicit coverage limits.
+- Add CPU, RAM, GPU engine, VRAM and thermal trends, NVIDIA clocks and Windows-reported processor frequencies. Keep clock reporting out of scheduler admission.
+- Keep shared NVIDIA samples when Windows resolves an identical cache path with its extended-length prefix during concurrent startup.
+- Record only observed mechanism decisions and model accounting sources. Preserve the fullscreen controls and avoid new background services or provider requests.
+- Recheck saved Lab Pareto results against paired grades and observed axes. Do not compare per-deliverable costs when an arm has no accepted deliverable.
+
 ## 0.1.21 — Fullscreen Control Center
 
 - Restore an independent fullscreen dashboard with arrow keys, number shortcuts and Esc/q. Make Alt+X available outside the composer when the key is free.

@@ -340,7 +340,8 @@ class Scheduler:
                 if changed != 1:
                     return "approval or queue state changed"
                 store.event(name, "admitted", {"policy": self.policy, "allocation": allocation,
-                                               "wait_s": round(wall() - row["ready"], 4)})
+                                               "wait_s": round(wall() - row["ready"], 4),
+                                               "native_job": clean_label(os.environ.get("OMP_RU_NATIVE_JOB")) or None})
             self.leases.update(leases)
             leases.clear()
             for ongoing, _ in self.active.values():
@@ -478,7 +479,7 @@ class Scheduler:
         native = clean_label(os.environ.get("OMP_RU_NATIVE_JOB")) or None
         with store.tx():
             store.set("supervisor", {"state": "running", "at": wall(), "policy": self.policy, "native_job": native})
-            store.event(None, "supervisor_started", {"policy": self.policy, "targets": self.targets})
+            store.event(None, "supervisor_started", {"policy": self.policy, "targets": self.targets, "native_job": native})
         cpu = min(self.caps["limits"]["cpu"], self.host["cpu"], 512)
         quiet_since = time.monotonic()
         chain = None
@@ -527,7 +528,7 @@ class Scheduler:
                 store.set("supervisor", {"state": status, "at": wall(), "policy": self.policy, "native_job": native})
                 store.set("last_run", self.audit)
                 store.set("observation", {"at": wall(), "host": self.host, **gpu_public(self.gpu_frame), "critical_path": chain})
-                store.event(None, "supervisor_stopped", {"state": status, **self.audit})
+                store.event(None, "supervisor_stopped", {"state": status, "native_job": native, **self.audit})
             if self.armed and not uncertain:
                 self.marker.unlink()
             for lease in self.leases.values():

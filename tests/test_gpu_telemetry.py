@@ -144,6 +144,34 @@ class Telemetry(unittest.TestCase):
             self.assertEqual(a["gpus"], b["gpus"])
             self.assertEqual(len(native.call_args_list), 2)
 
+    @unittest.skipUnless(os.name == "nt", "Win32 extended paths")
+    def test_win32_extended_path_spelling_does_not_disable_sample_reuse(self):
+        with (tempfile.TemporaryDirectory() as td, patch.dict(os.environ, HOME=td, USERPROFILE=td),
+              patch("gpu_telemetry.nvidia_smi", return_value=sys.executable),
+              patch("gpu_telemetry.subprocess.run", side_effect=vendor_result) as native):
+            first = gpu.collect_gpu()
+            path = Path(td).resolve() / ".research-ultra-workstation" / "gpu-v1.sqlite"
+            resolve = Path.resolve
+
+            def extended(value, *args, **kwargs):
+                return Path("\\\\?\\" + str(path)) if value == path else resolve(value, *args, **kwargs)
+
+            with patch.object(Path, "resolve", extended):
+                second = gpu.collect_gpu()
+            self.assertEqual(first["id"], second["id"])
+            self.assertEqual(len(native.call_args_list), 2)
+            with patch.object(Path, "resolve", return_value=Path("\\\\?\\" + str(path.with_name("other.sqlite")))):
+                self.assertFalse(gpu.direct_cache_path(path))
+
+    def test_display_clocks_keep_unsupported_memory_and_reject_duplicate_uuid(self):
+        trace = []
+        output = f"{WDDM}, 2580, [N/A]\n{TCC}, 2100, 9000\n{TCC}, 2190, 9100\n".encode()
+        with patch("gpu_telemetry.subprocess.run", return_value=subprocess.CompletedProcess([], 0, output, b"")):
+            sample = gpu.clock_sample(gpu.Smi("nvidia-smi.exe", {}, trace))
+        self.assertEqual(sample["state"], "partial")
+        self.assertEqual(sample["devices"], {WDDM: {"graphics_mhz": 2580.0, "memory_mhz": None}})
+        self.assertIn("clocks.current.graphics", trace[0]["argv"][1])
+
 
 if __name__ == "__main__":
     unittest.main()
