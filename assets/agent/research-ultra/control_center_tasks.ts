@@ -17,6 +17,9 @@ export interface TaskRow {
 	finisher?: string | null;
 	blocked?: string | null;
 	review?: string;
+	creator_root?: string;
+	owner_root?: string;
+	assignee_root?: string;
 	cancelled?: boolean;
 	parent: string | null;
 	reason: string | null;
@@ -65,7 +68,6 @@ export interface TaskSnapshot {
 			evidence?: readonly (readonly [id: string, version: number])[] }[];
 		evidence: { id: string; version: number; category: string; subject: string; acquisition: string; unit: string }[];
 		checkpoints: { task: string; revision: number; action: string }[];
-		recentMail?: { id: number; root: string; topic?: string | null; task?: string | null; at: number }[];
 	};
 	trials?: { id: string; state: string; source: string | null; parent: string | null;
 		arms: Record<string, { task: string; state: string; independently_accepted: boolean }> }[];

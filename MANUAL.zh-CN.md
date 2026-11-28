@@ -2,7 +2,7 @@
 
 ## 1. 选择发行包、验证、启动
 
-0.3.2 使用 Windows 原生 OMP 19.2.0。安装需要 Python **3.12+**、PATH 上的 `omp.exe` 和 Git。解压已核查散列的 ZIP 到长期保留的工具目录，保留旧包和快照。GPU 遥测见 [GPU 指南](GPU-TELEMETRY.zh-CN.md)。首次安装从解压目录运行以下命令。
+0.3.4 已在 Windows 上核验。安装需要 Python **3.12+**、PATH 上的原生 OMP **19.2.0**（`omp.exe`）和 Git。解压已核查散列的 ZIP 到长期保留的工具目录，保留旧包和快照。 [下载与校验](README.md#快速开始) · [GPU 指南](GPU-TELEMETRY.zh-CN.md)
 
 ```powershell
 python -B research_ultra.py install
@@ -28,13 +28,16 @@ python -B $ru launch -- --max-time 20m --warn-cost 2 --max-cost 3
 
 在可信科研项目目录使用 `launch`。交互会话默认加载 `research_project` 与 `research_lookup`。复杂任务由主 Agent 按可拆分的研究问题和反证需要组队，首次加入时创建项目账本。简单任务可由主 Agent 直接完成。需要管理本机作业时，使用 `tasks submit <plan.json>` 登记资源，然后按作业审批。`launch --no-project-tools` 可停用项目协作。
 
+同一安装根中的不同项目可按名称联系。向 Agent 说出目标项目和要核对的问题即可发起，接收端只对缺少的权限弹出确认。 [跨会话协作](COLLABORATION-IMPACT.zh-CN.md)
+
 | 操作 | 输入与效果 |
 | --- | --- |
 | `join`、`board` | `join` 建立或加入当前项目账本。`board {}` 提供有界概览，`board {task}` 读取原文、任务规范、当前修订、所有者、依赖和证据。`board {task,revision}` 读取旧版，`before` 按序号续读修改记录。 |
-| `define` | 共享 `work` 支持最多 16,384 个 Unicode 字符及多行 Markdown。可选 `title`、`parent`、`phase`、`group`、`deps`、`evidence`、`replication`。`spec` 可写 `context`、`goal`、`constraints`、`deliverables`、`acceptance`。`group:true` 是阶段节点。为独立复现填写明确的 `replication`。 |
+| `define` | 每项须有 `id` 和 `work`。`work` 保存最多 16,384 个 Unicode 字符的完整 Markdown 任务。`spec.goal` 等字段用于补充结构。可选 `title`、`parent`、`phase`、`group`、`deps`、`evidence`、`spec` 和 `replication`。`parent` 组织树，执行或验收约束写在 `deps`，证据使用 `[[id,version]]`。`group:true` 声明不可认领的阶段。 |
 | `assign`、`revise`、`reopen` | 分配给其他 Agent 时提交当前修订 `expected`、认领 `fence` 和 `to`。修订提交 `expected`、`reason` 和 `changes`，改动已认领任务还需现行 `fence`。`reopen` 保留旧交付和审核记录，受冻结的非盲科学任务以明确的 `successor` 和新 `science` 登记继续。 |
 | `claim`、`finish`、`transfer` | 用 `task` 认领并取得 `fence`。认领尝试携带已发布的完整证据，容量按活动窗口和原生维护阈值计算。`reserve` 预留输出与审查额度，省略时用模型输出上限。`carry:false` 仅认领。通过 `carry.status` 核对接纳结果，否则精确回取。子任务需要同一 Agent 槽时，先保存工作态并释放或完成父任务，再委派。交付和转交使用当前 `task` 与 `fence`。 |
-| `send`、`inbox`、`ack` | `send` 通过 `to`、幂等 `key` 和 `text` 投递，可附 `task`、`replyTo`、`priority` 和 `topic`。同根直投使用 `visibility:"operator"` 才向所属主会话的操作员显示原文。团队消息用 `to:"team"` 并指定任务。用 `subscribe` / `unsubscribe` 管理订阅，收件人从 `inbox` 取得数字 ID 后用 `ack {messages:[…]}` 确认。 |
+| `send`、`inbox`、`ack` | `send` 使用 `to`、幂等 `key` 和 `text`。可附 `task`、`replyTo`、`topic`、`priority` 和 `evidence:[[id,version]]`，也可通过 `science` 引用科学问题和冻结协议。用 `to:"subscribers"` 向任务订阅者发送。回复沿用任务及原受众。同根直投用 `visibility:"operator"` 显式授权面板显示原文。`inbox {task,replyTo?,mode:"summary"}` 浏览摘要，`inbox {message:id}` 精确读取已投递原文，确认后仍可回查。`ack` 接受 `messages` 或 `notices` ID。 |
+| `subscribe`、`wait` | 先订阅需要后续动作的任务。`research_lookup wait {task,kind?,replyTo?,after?,seconds?}` 等当前收件人可处理的已提交事件。`after` 是排他的账本事件序号，`kind` 可选 `message`、`notice` 或具体通知类型。`ready` 返回事件和对应的消息／通知 ID，随后取证、判断并确认。`seconds:0` 仅核对当前快照。默认等 60 秒，同一会话同时只允许一次等待。 |
 | `checkpoint`、`restore` | 所有者提供 `task`、`fence`、上一个修订号 `expected`、`action`、`focus`、`next`、`obligations`。恢复工具读取当前版本的已有义务和原件引用。`action` 记录模型的上下文决策。 |
 | `park` | 使用 `checkpoint` 的参数，在同一事务中保存工作态并释放认领。用原生 `wait` 收到子任务结果后，重新认领并记录新 `fence`。恢复时默认尝试携带现行证据闭包。`{task,carry:false}` 只返回已核验的检查点。闭包变化时，两种模式均以 `checkpoint_evidence_changed` 标识旧义务已经失效。默认模式尝试在同一结果带回现行正文。 |
 | `packet`、`knowledge` | `packet` 按任务或 `[[id,version]]` 完整取证，`reserve` 为预留的头寸估计。`knowledge` 用 `query` 查已发布元数据，收到命中后用精确包核对。 |
@@ -43,7 +46,11 @@ python -B $ru launch -- --max-time 20m --warn-cost 2 --max-cost 3
 | `advance` | 主 Agent 提供 `{"kind":"science","data":{"question":"known-question","remaining":{"seconds":10,"quota":0,"gpu_seconds":0}}}` 或 `{"kind":"harness","data":{"episode":"dev-case","seconds":10}}`。返回原生作业 ID。以完成、产物及审查记录为准，再确认剩余授权。 |
 | `offload` | 从 `launch --context-offload` 启动。主 Agent 用当前认领保存 `action:offload` 检查点，再提交 `task`、`fence` 和 1–8 个早期 `packet` 调用 ID。每次投影核对当前认领、检查点修订、必需证据和在途工作。释放、改存检查点或原生维护边界结束投影，原文可从 journal 恢复。 |
 
-已加入项目的会话在下一次原生提示中收到未读消息定位。收件方通过 `inbox` 打开正文，处理后用 `ack` 和 `{"messages":[消息数字 ID]}` 确认。用 `replyTo` 回复时沿用原消息的 `task`。
+`define` 每次原子提交 1–12 项。已确认拒绝的批次按返回的 `data.tasks[n]` 或字段位置修正，再用同一批任务 ID 提交。调用结果未确认时，先用 `research_lookup board {task}` 核对任务是否已登记及其内容。
+
+原生提示边界会用简短指针提醒已加入的 Agent 有未读消息或工作通知。同根紧急直投可尝试原生唤醒。信箱保留其它线程、暂离、关闭或代次变化期间的投递。普通消息和回复可以满足对方显式等待的任务或回复条件。任务转交、依赖释放、证据撤回、已订阅实验或外部作业完成及实际独立拒绝可生成按任务和受众限定的通知。投递、接收工具返回、确认和后续科研行动分别留痕。
+
+平常浏览摘要，按 ID 取原文，再用 `packet` 加载需要的精确证据。已处理的回复可继续按原 ID 引用。等待失效或会话退出时，重开同一 transcript 后查询当前信箱。完成状态以账本、产物和验收记录为准。
 
 协作子 Agent 需要拆分新的独立问题时，先 `define`，再用原生 `task` 派遣。递归深度默认最多 3，主会话为第 0 层。使用共享 Todo 中的任务代次从 `park` 继续。严格盲审使用隔离的 `research-falsifier` 或封存首判入口。
 

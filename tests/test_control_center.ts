@@ -12,7 +12,8 @@ import type { SessionEntry } from "@oh-my-pi/pi-coding-agent";
 import { gpuSection, type GpuView } from "../assets/agent/research-ultra/control_center_gpu";
 import { eventText, readLanguage, saveLanguage, setLanguage, term, tr } from "../assets/agent/research-ultra/control_center_i18n";
 import { linkedProjects, projectScope } from "../assets/agent/research-ultra/control_center_scope";
-import { intelligenceSections } from "../assets/agent/research-ultra/control_center_intelligence";
+import { mechanismBrowser } from "../assets/agent/research-ultra/control_center_mechanisms";
+import type { PanelBrowser } from "../assets/agent/research-ultra/control_center_panels";
 
 const now = Date.UTC(2026, 0, 8, 0, 0, 30);
 const dirs: string[] = [];
@@ -201,18 +202,47 @@ test("scientific activity excludes startup and scheduler metadata, preserving co
 		{ ...base, id: "job", kind: "job", source: "journal", label: "Native async result", state: "completed" },
 	];
 	const source = { native: "ready", journal: "ready", capped: false, enabled: [true], applicable: [] };
-	const activity = () => intelligenceSections("Intelligence", source, events, now);
-	const trend = (sections: ReturnType<typeof activity>) => sections.find(section => section.title === "7 UTC days · sampled actions")?.rows[0]?.text;
-	const before = activity();
-	expect(before[0]?.rows[0]?.text).toEndWith("Unobserved");
-	expect(before[0]?.rows.find(row => row.text.startsWith("CLM and context"))?.text).toEndWith("Unobserved");
-	expect(trend(before)).toBe("—  /  —  /  —  /  —  /  —  /  —  /  —");
+	const browser = () => mechanismBrowser(source, events, now);
+	const trend = (view: PanelBrowser) => view.sections.find(section => section.title === "7 UTC days · sampled action records");
+	const before = browser();
+	expect(before.rows.find(row => row.id === "team")?.subtitle).toBe("Unobserved");
+	expect(before.rows.find(row => row.id === "context")?.subtitle).toBe("Unobserved");
+	expect(before.rows.find(row => row.id === "team")?.detail?.find(section => section.title === "Coverage")?.rows[0]?.text)
+		.toBe("Observed sources unknown · no matching records in this sample.");
+	expect(before.rows.find(row => row.id === "context")?.detail?.find(section => section.title === "Coverage")?.rows[0]?.text)
+		.toBe("Captured records 1 · journal 1");
+	expect(trend(before)?.rows[1]?.text).toEndWith("2026-01-08  0");
 	events.push({ ...base, id: "child", kind: "agent", source: "registry", label: "Child registered", agent: "subagent", state: "running" },
 		{ ...base, id: "dispatch", kind: "agent", source: "journal", label: "Native task dispatch", state: "dispatch recorded" },
 		{ ...base, id: "claim", kind: "task", source: "ledger", label: "rank", task: "rank", state: "research_task_claimed" });
-	const after = activity();
-	expect(after[0]?.rows[0]?.text).toEndWith("executed 3");
-	expect(trend(after)).toEndWith(" /  3");
+	const after = browser();
+	const team = after.rows.find(row => row.id === "team");
+	expect(team?.subtitle).toBe("3 sampled action records");
+	expect(team?.detail?.find(section => section.title === "Observed stages")?.rows.map(row => row.text)).toContain("Committed operations · 1 record");
+	expect(team?.detail?.find(section => section.title === "Coverage")?.rows[0]?.text).toContain("Captured records 3");
+	expect(trend(after)?.rows[1]?.text).toEndWith("2026-01-08  3");
+	expect(after.rows.find(row => row.timeline === "id:claim")).toMatchObject({ task: "rank" });
+});
+
+test("mechanism details attribute decisions, preserve units and report bounded coverage", () => {
+	const source = { scope: { state: "ready", value: { id: "project-local", origin: "checkout", root: "unused" } },
+		native: "unavailable", journal: "ready", capped: true, enabled: [], applicable: [] } as const;
+	const carry: Observation = { id: "carry-1", at: now - 1, kind: "context", source: "journal", label: "Evidence Carry",
+		state: "admitted", level: "decision", project: "project-local", details: ["12 admitted bytes · not billed tokens"], raw: ["PRIVATE BODY"] };
+	const view = mechanismBrowser(source, [carry, carry, { ...carry, id: "carry-future", at: now + 1, state: "declined" },
+		{ ...carry, id: "carry-other", project: "project-other" }], now);
+	const subtree = view.rows.find(row => row.id === "context-carry");
+	expect(subtree?.detail?.find(section => section.title === "Observed stages")?.rows.map(row => row.text)).toContain("Decisions · 2 records");
+	expect(subtree?.detail?.find(section => section.title === "Coverage")?.rows.map(row => row.text)).toContain("Invalid or future timestamps 1 · excluded from time comparisons");
+	expect(subtree?.detail?.find(section => section.title === "Coverage")?.rows.map(row => row.text)).toContain("Source caps reached. Coverage outside the sample is unknown.");
+	expect(view.rows.find(row => row.timeline === "id:carry-1")?.detail?.[0]?.rows.map(row => row.text)).toContain("12 admitted bytes · not billed tokens");
+	expect(view.rows.find(row => row.timeline === "id:carry-future")?.tone).toBe("warning");
+	expect(view.rows.find(row => row.timeline === "id:carry-other")).toBeUndefined();
+	expect(JSON.stringify(view)).not.toContain("PRIVATE BODY");
+	setLanguage("zh-CN");
+	const chinese = mechanismBrowser(source, [carry], now);
+	expect(chinese.rows.find(row => row.id === "context-carry")?.label).toBe("证据携带与取回");
+	expect(chinese.rows.find(row => row.timeline === "id:carry-1")).toBeDefined();
 });
 
 test("project discovery requires a declared dev Lab and ignores outside evidence", async () => {

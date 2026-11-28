@@ -33,9 +33,17 @@ NEAR = "RU_NEAR_AUTO_LIMIT_F812"
 RECOVER = "RU_POST_MAINTENANCE_893B"
 ADVANCE = "RU_ADAPTIVE_WAVE_581C"
 MAIL = "RU_IDLE_MAIL_4E2A"
+MAIL_NOTICE = "RU_IDLE_NOTICE_C7E1"
+MAIL_NEXT = "RU_IDLE_NEW_MAIL_A4D0"
 MAIL_FOLLOW = "RU_IDLE_MAIL_FOLLOW_9B13"
 MAIL_TEXT = "Read the independent note on another turn."
 MAIL_TIP = "Research Ultra has unread project mail."
+NEXT_MAIL_TEXT = "Check the follow-up calibration note."
+NOTICE_TIP = "Research Ultra has an actionable project notice."
+IDLE_SEND = "RU_ACTIONABLE_IDLE_MAIL_8F25"
+IDLE_BODY = "Review the updated calibration before using it."
+COALESCED_BODY = "The second urgent update has a separate durable receipt."
+URGENT_POINTER = "Research Ultra urgent project mail #"
 LIMIT = 50_000
 HANDOFF_TEXT = "## Goal\nRecover the exact current 193 mm control before judging the 200 mm limit.\n\n## Next Actions\nRefetch reserve-check from the project ledger."
 OLD_TEXT = "Old exploratory control, not part of current acceptance."
@@ -149,13 +157,15 @@ def verify(directory):
             return [
                 ("research_project", {"operation": "join"}),
                 ("research_project", {"operation": "claim", "data": {"task": "leaf", "reserve": 9000}}),
-                ("research_project", {"operation": "send", "data": {"to": parent, "key": "direct-control", "task": "leaf", "text": DIRECT_MAIL}}),
+                ("research_project", {"operation": "send", "data": {"to": parent, "key": "direct-control", "task": "leaf",
+                    "text": DIRECT_MAIL, "priority": 2, "evidence": [["control", 1]]}}),
+                ("research_project", {"operation": "send", "data": {"to": parent, "key": "coalesced-control", "task": "leaf",
+                    "text": COALESCED_BODY, "priority": 2}}),
                 ("research_project", {"operation": "send", "data": {"to": "team", "key": "team-control", "task": "leaf", "text": TEAM_MAIL}}),
                 ("research_project", {"operation": "finish", "data": {"task": "leaf", "fence": 1, "result": LEAF_RESULT}}),
             ]
         if nested:
-            ids = [message["id"] for message in json.loads(replies[7]["output"])["messages"]] if len(replies) > 7 else []
-            return [
+            calls = [
                 ("research_project", {"operation": "join"}),
                 ("research_project", {"operation": "claim", "data": {"task": "replica"}}),
                 ("research_lookup", {"operation": "deliverable", "data": {"task": "compare"}}),
@@ -167,7 +177,17 @@ def verify(directory):
                     "obligations": ["keep the independent measurement"]}}),
                 ("task", {"name": "control", "agent": "research-collaborator", "task": LEAF, "solutionSpace": "independent negative control"}),
                 ("wait", {}),
+                ("wait", {}),
                 ("research_lookup", {"operation": "inbox"}),
+            ]
+            if len(replies) <= 8:
+                return calls
+            messages = json.loads(replies[8]["output"])["messages"]
+            direct = next(message for message in messages if message["body"] == DIRECT_MAIL)
+            ids = [message["id"] for message in messages]
+            return [*calls,
+                ("research_project", {"operation": "send", "data": {"to": direct["sender"], "key": "reply-control", "task": "leaf",
+                    "text": "I will use the matched deletion.", "priority": 2, "replyTo": direct["id"]}}),
                 ("research_project", {"operation": "ack", "data": {"messages": ids}}),
                 ("research_lookup", {"operation": "board", "data": {"task": "leaf"}}),
                 ("research_project", {"operation": "claim", "data": {"task": "replica", "carry": False}}),
@@ -241,15 +261,19 @@ def verify(directory):
             ("research_project", {"operation": "advance", "data": {"kind": "science", "data": {
                 "question": "native-selection", "remaining": {"seconds": 5, "quota": 0, "gpu_seconds": 0}}}}),
         ],
-        MAIL: [], MAIL_FOLLOW: [],
+        MAIL: [], MAIL_NOTICE: [], MAIL_NEXT: [], MAIL_FOLLOW: [],
     }
     finished_phases = {STALE: "Withdrawal check finished.", NEAR: "Boundary checkpoint saved.", RECOVER: "Control decision recorded."}
     finished_phases[ADVANCE] = "Adaptive request acknowledged."
     finished_phases[MAIL] = "First mailbox turn finished."
+    finished_phases[MAIL_NOTICE] = "Mailbox notice turn finished."
+    finished_phases[MAIL_NEXT] = "Next mailbox turn finished."
     finished_phases[MAIL_FOLLOW] = "Second mailbox turn finished."
+    finished_phases[IDLE_SEND] = "Idle mailbox send finished."
     phase_inputs = {}
     handoffs = []
     wait_started = Event()
+    recovery_wait_started = Event()
 
     class Endpoint(BaseHTTPRequestHandler):
         def log_message(self, *_args):
@@ -291,6 +315,9 @@ def verify(directory):
                     frame = completion(index, body["model"], 3100).replace(b"Fixture acknowledged.", b"Reclaim check finished.")
                 else:
                     frame = tool_response(index, body["model"], "research_project", {"operation": "claim", "data": {"task": "archive", "carry": False}})
+            elif child and URGENT_POINTER in json.dumps(inputs):
+                phase_inputs["idle_wake"] = inputs
+                frame = completion(index, body["model"], 3100).replace(b"Fixture acknowledged.", b"Idle mailbox turn finished.")
             elif marker == OFFLOAD:
                 stage = phase_step(messages, inputs, OFFLOAD)
                 if stage == 7:
@@ -326,9 +353,17 @@ def verify(directory):
             elif len(replies) < len(calls):
                 name, arguments = calls[len(replies)]
                 if name == "wait" and nested:
-                    wait_started.set()
-                if leaf and name == "research_project" and arguments["operation"] == "finish":
-                    assert wait_started.wait(timeout=6), "nested owner never entered native wait"
+                    if not wait_started.is_set():
+                        wait_started.set()
+                    else:
+                        assert replies[-1]["output"] == "Wait interrupted by message.", replies[-1]
+                        phase_inputs["interrupted_wait"] = inputs
+                        recovery_wait_started.set()
+                if leaf and name == "research_project":
+                    if arguments.get("data", {}).get("key") == "direct-control":
+                        assert wait_started.wait(timeout=6), "nested owner never entered native wait"
+                    elif arguments["operation"] == "finish":
+                        assert recovery_wait_started.wait(timeout=6), "nested owner did not resume wait after the mailbox pointer"
                 frame = tool_response(index, body["model"], name, arguments)
             else:
                 frame = completion(index, body["model"], 3100)
@@ -439,7 +474,14 @@ def verify(directory):
                     raise AssertionError(f"{error}\nLocal request shapes: {observed!r}") from None
                 term.type("/research language en\r")
                 term.see("Control Center language: English")
-                term.type("/research work\r")
+                with closing(sqlite3.connect(work / ".ru-tasks" / "state.sqlite")) as db:
+                    idle_actor, = db.execute("SELECT id FROM ru_participants WHERE depth=1").fetchone()
+                phases[IDLE_SEND] = [("research_project", {"operation": "send", "data": {"to": idle_actor, "key": "idle-control",
+                    "text": IDLE_BODY, "priority": 2}})]
+                term.type(IDLE_SEND + "\r")
+                term.see(finished_phases[IDLE_SEND], timeout=10)
+                term.wait(lambda: "idle_wake" in phase_inputs, "idle subagent receives the native mailbox pointer", timeout=8)
+                term.type("/research todo native-probe\r")
                 try:
                     term.see("native-probe  [queued]", timeout=7)
                 except AssertionError as error:
@@ -449,8 +491,10 @@ def verify(directory):
                 term.type("q")
                 term.wait(lambda: not term.screen.alternate, "closing Work returns to the composer")
                 term.type("/research team\r")
-                term.see("Research actors and task branches")
-                term.see("measure.replicate.control")
+                term.see("Agent tree")
+                term.type("/measure.replicate.control\r")
+                term.wait(lambda: any(line.strip().startswith(("›", "▾", "▸", "└")) and "measure.replicate.control" in line
+                                      for line in term.screen.display), "exact nested Agent in the recursive tree")
                 term.type("m")
                 term.see("Task evidence and knowledge transfer")
                 term.type("q")
@@ -483,20 +527,47 @@ def verify(directory):
                     recipient, = db.execute("SELECT id FROM ru_participants WHERE depth=0").fetchone()
                     session, root, native, parent = db.execute("""SELECT c.session,c.root,c.native,p.native
                         FROM ru_participants c JOIN ru_participants p ON p.id=c.parent WHERE c.depth=1""").fetchone()
-                before_mail = len(hits)
-                sent = subprocess.run([*ru, "tasks", "collaborate"], cwd=work, env=env,
-                    input=json.dumps({"origin": {"session": session, "root": root, "native": native, "parent": parent,
-                                                  "depth": 1, "role": "research-collaborator"}, "action": "send",
-                                      "data": {"to": recipient, "key": "late-control", "text": MAIL_TEXT}}),
-                    capture_output=True, encoding="utf-8", timeout=6)
-                assert sent.returncode == 0 and len(hits) == before_mail, sent.stderr
-                for marker in (MAIL, MAIL_FOLLOW):
+                origin = {"session": session, "root": root, "native": native, "parent": parent,
+                          "depth": 1, "role": "research-collaborator"}
+
+                def collaborator(action, **data):
+                    sent = subprocess.run([*ru, "tasks", "collaborate"], cwd=work, env=env,
+                        input=json.dumps({"origin": origin, "action": action, "data": data}),
+                        capture_output=True, encoding="utf-8", timeout=6)
+                    assert sent.returncode == 0, sent.stderr
+                    return json.loads(sent.stdout)
+
+                def mailbox_prompt(marker):
+                    start = len(hits)
                     term.type(marker + "\r")
                     term.see(finished_phases[marker], timeout=10)
-                mail_requests = [json.dumps(request["input"]) for request in hits[before_mail:]]
-                assert len(mail_requests) == 2 and all(MAIL_TEXT not in view for view in mail_requests)
-                assert mail_requests[0].count(MAIL_TIP) >= 1
-                assert mail_requests[1].count(MAIL_TIP) == mail_requests[0].count(MAIL_TIP)
+                    request, = hits[start:]
+                    return json.dumps(request["input"])
+
+                before_mail = len(hits)
+                collaborator("send", to=recipient, key="late-control", text=MAIL_TEXT)
+                assert len(hits) == before_mail
+                first_mail = mailbox_prompt(MAIL)
+
+                before_notice = len(hits)
+                task = "notice-fixture"
+                collaborator("define", tasks=[{"id": task, "work": "Inspect the transferred reference tuple."}])
+                fence = collaborator("claim", task=task)["fence"]
+                collaborator("transfer", task=task, fence=fence, to=recipient)
+                assert len(hits) == before_notice
+                notice = mailbox_prompt(MAIL_NOTICE)
+
+                collaborator("send", to=recipient, key="next-control", text=NEXT_MAIL_TEXT)
+                assert len(hits) == before_notice + 1
+                next_mail = mailbox_prompt(MAIL_NEXT)
+                follow = mailbox_prompt(MAIL_FOLLOW)
+                mail_requests = [first_mail, notice, next_mail, follow]
+                mail_count = first_mail.count(MAIL_TIP)
+                notice_count = first_mail.count(NOTICE_TIP)
+                assert mail_count >= 1
+                assert [view.count(MAIL_TIP) for view in mail_requests] == [mail_count, mail_count, mail_count + 1, mail_count + 1]
+                assert [view.count(NOTICE_TIP) for view in mail_requests] == [notice_count, notice_count + 1, notice_count + 1, notice_count + 1]
+                assert all(MAIL_TEXT not in view and NEXT_MAIL_TEXT not in view and task not in view for view in mail_requests)
                 term.type("/quit\r")
             finally:
                 term.close()
@@ -543,8 +614,23 @@ def verify(directory):
             assert next(task["work"] for task in peer_board["tasks"] if task["id"] == "compare") == "compare instrument"
             inbox = results("inbox")[0]
             assert {(m["sender"], m["body"]) for m in inbox["messages"]} == {
-                (leaf_member["id"], DIRECT_MAIL), (leaf_member["id"], TEAM_MAIL)}
+                (leaf_member["id"], DIRECT_MAIL), (leaf_member["id"], COALESCED_BODY), (leaf_member["id"], TEAM_MAIL)}
             assert set(results("ack")[0]["acked"]) == {m["id"] for m in inbox["messages"]}
+            urgent = results("send", key="direct-control")[0]
+            coalesced = results("send", key="coalesced-control")[0]
+            reply = results("send", key="reply-control")[0]
+            idle = results("send", key="idle-control")[0]
+            assert urgent["live"] is True and urgent["wake"] == "injected", urgent
+            assert coalesced["live"] is False and coalesced["wake"] == "coalesced", coalesced
+            assert reply["live"] is False and reply["wake"] == "durable_only", reply
+            assert idle["live"] is True and idle["wake"] == "woken", idle
+            wait_wire = json.dumps(phase_inputs["interrupted_wait"])
+            idle_wire = json.dumps(phase_inputs["idle_wake"])
+            assert f"{URGENT_POINTER}{urgent['message']}." in wait_wire
+            assert f"{URGENT_POINTER}{coalesced['message']}." not in wait_wire
+            assert DIRECT_MAIL not in wait_wire and COALESCED_BODY not in wait_wire
+            assert f"{URGENT_POINTER}{idle['message']}." in idle_wire and IDLE_BODY not in idle_wire
+            assert next(message for message in inbox["messages"] if message["id"] == urgent["message"])["evidence"] == [["control", 1]]
             leaf_view = results("board", task="leaf")[0]
             assert [(t["id"], t["parent"], t["state"], t["evidence"]) for t in leaf_view["tasks"]] == [
                 ("leaf", "replica", "succeeded", [["control", 1]])]
@@ -647,6 +733,9 @@ def verify(directory):
                               "original_packet_restored_on_new_claim": True,
                               "restored_packet_on_new_checkpoint": True, "native_handoff_requests": len(handoffs),
                               "idle_mail_pointer_appended_once": True,
+                              "idle_mail_and_notice_cursors_coalesced_independently": True,
+                              "urgent_mail_interrupts_wait": True, "urgent_mail_wakes_idle_subagent": True,
+                              "urgent_mail_coalesces_and_exact_reply_is_durable": True,
                               "default_simple_turn_has_no_team": True, "shared_todo_updated_by_child": True,
                               "native_peer_and_team_delivery": True, "astra_challenger_joined": True,
                               "native_adaptive_task": actual["task"], "checkpoint_carry_used_after_handoff": True,

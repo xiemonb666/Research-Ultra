@@ -21,6 +21,8 @@ PUBLIC_EXTRAS = ("CONTEXT-BUDGET.md", "READINESS.md", "MANUAL.zh-CN.md", "tests/
                  "CONTROL-CENTER.zh-CN.md", "TASKS.zh-CN.md", "tests/verify_control_center.py", "tests/control_center_probe.ts",
                  "tests/test_control_center.ts", "tests/test_tasks.py", "tests/task_payload.py",
                  "tests/test_control_center_journal.ts", "tests/test_control_center_research.ts", "tests/test_control_center_todo.ts",
+                 "tests/verify_unified_todo.py", "tests/test_control_center_organization.ts", "tests/test_research_mail.py",
+                 "tests/verify_native_todo_gate.py", "tests/verify_research_coordination.py",
                  "GPU-TELEMETRY.zh-CN.md", "tests/test_gpu_telemetry.py",
                  "tests/verify_context_view.ts", "tests/verify_context_view.py", "tests/verify_revision_refetch.ts",
                  "tests/verify_revision_refetch.py", "studies/revision-refetch/PLAN.md", "studies/revision-refetch/RESULTS.json",
@@ -43,6 +45,8 @@ PUBLIC_EXTRAS += ("ARCHITECTURE.zh-CN.md", "HISTORY.zh-CN.md", "RELEASE-VALIDATI
                   "tests/verify_research_project.py", "tests/verify_knowledge_science.py", "SCIENTIFIC-DISCOVERY.zh-CN.md", "RU-SKB.zh-CN.md", "LICENSE")
 PUBLIC_EXTRAS += ("studies/core-mechanisms/influence_worker.py", "studies/core-mechanisms/influence_study.py",
                   "studies/core-mechanisms/transfer_study.py")
+PUBLIC_EXTRAS += ("COLLABORATION-IMPACT.zh-CN.md", "tests/test_research_network.py", "tests/test_research_impact.py",
+                  "tests/verify_cross_session.py", "tests/verify_network_depth.py", "assets/docs/control-center-network.png")
 
 
 class ReleaseError(Exception):
@@ -256,8 +260,13 @@ def project_root(cwd):
     return current
 
 
+def impact_file(root, project):
+    scope = digest(os.path.normcase(str(project)).encode("utf-8"))[:32]
+    return regular(root, f"impact-{scope}.sqlite")
+
+
 def invocation(root, state, args, clm_manifest=None, *, carry_plan=None, control_center=True, project_tools=True,
-               context_offload=False, knowledge=True):
+               context_offload=False, knowledge=True, network=True, observatory=True):
     ident = state["active"]
     if ident is None:
         raise ReleaseError("No active release; run install first")
@@ -271,7 +280,9 @@ def invocation(root, state, args, clm_manifest=None, *, carry_plan=None, control
         call += ["--config", str(overrides)]
     env = environment(root)
     env.pop("OMP_RU_RELEASE", None)
-    for key in ("OMP_RU_TASK_DRIVER", "OMP_RU_TASK_PYTHON", "OMP_RU_NATIVE_JOB", "OMP_RU_PROJECT_ROOT", "OMP_RU_PROJECT_CWD", "OMP_RU_CENTER_ROOT", "OMP_RU_CONTEXT_OFFLOAD"):
+    for key in ("OMP_RU_TASK_DRIVER", "OMP_RU_TASK_PYTHON", "OMP_RU_NATIVE_JOB", "OMP_RU_PROJECT_ROOT",
+                "OMP_RU_PROJECT_CWD", "OMP_RU_CENTER_ROOT", "OMP_RU_CONTEXT_OFFLOAD", "OMP_RU_NETWORK_DB",
+                "OMP_RU_NETWORK_STATUS", "OMP_RU_IMPACT_DB"):
         env.pop(key, None)
     env.pop("OMP_RU_KNOWLEDGE_DB", None)
     assets = base / "assets" / "agent" / "research-ultra"
@@ -280,24 +291,41 @@ def invocation(root, state, args, clm_manifest=None, *, carry_plan=None, control
                                  or a.startswith(("--trusted-extension=", "--mode=")) for a in args)
     cwd = Path.cwd().resolve()
     project = project_root(cwd) if not native_extensions_only else cwd
-    if control_center and not native_extensions_only and center in release(base)["assets"]:
+    inventory = release(base)["assets"]
+    if control_center and not native_extensions_only and center in inventory:
         env["OMP_RU_RELEASE"] = ident
         env["OMP_RU_CENTER_ROOT"] = str(project)
-        call += ["-e", str(assets / "control_center.ts")]
+        call += ["-e", str(assets / "control_center.ts"), "--ru-shared-todo-dock"]
         driver = "research-ultra/tasks.py"
-        if driver in release(base)["assets"]:
+        if driver in inventory:
             env.update(OMP_RU_TASK_PYTHON=sys.executable, OMP_RU_TASK_DRIVER=str(assets / "tasks.py"))
     cooperation = "research-ultra/research_collaboration.ts"
-    if project_tools and not native_extensions_only and cooperation in release(base)["assets"]:
+    if project_tools and not native_extensions_only and cooperation in inventory:
         if knowledge and (assets / "research_knowledge.py").is_file():
             env["OMP_RU_KNOWLEDGE_DB"] = str(regular(root, "knowledge.sqlite"))
         call += ["-e", str(base / "assets" / "agent" / cooperation)]
         env.update(OMP_RU_PROJECT_ROOT=str(project), OMP_RU_PROJECT_CWD=str(cwd), OMP_RU_TASK_PYTHON=sys.executable,
                    OMP_RU_TASK_DRIVER=str(assets / "tasks.py"))
+        if network and "research-ultra/research_network.py" in inventory:
+            try:
+                db = regular(root, "collaboration.sqlite")
+                subprocess.run([sys.executable, "-B", str(assets / "research_network.py"), "--db", str(db),
+                                "--project", str(project), "prepare-local"], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4, check=True)
+                env["OMP_RU_NETWORK_DB"] = str(db)
+            except (ReleaseError, subprocess.SubprocessError, OSError):
+                env["OMP_RU_NETWORK_STATUS"] = "unavailable"
+                print("Research Ultra: local collaboration initialization unavailable.", file=sys.stderr)
         if context_offload:
             env["OMP_RU_CONTEXT_OFFLOAD"] = "1"
     elif context_offload:
         raise ReleaseError("Context offload requires the interactive project tools")
+    if observatory and not native_extensions_only and "research-ultra/research_impact_runtime.ts" in inventory:
+        env.update(OMP_RU_IMPACT_DB=str(impact_file(root, project)), OMP_RU_TASK_PYTHON=sys.executable,
+                   OMP_RU_TASK_DRIVER=str(assets / "tasks.py"), OMP_RU_RELEASE=ident)
+        env.setdefault("OMP_RU_CENTER_ROOT", str(project))
+        env.setdefault("OMP_RU_PROJECT_CWD", str(cwd))
+        call += ["-e", str(assets / "research_impact_runtime.ts")]
     if clm_manifest is not None:
         env["OMP_CLM_MANIFEST"] = str(clm_manifest.resolve(strict=True))
         call += ["-e", str(profile(root) / "research-ultra" / "clm_workset.ts")]
@@ -343,12 +371,18 @@ def main(argv=None):
     launch.add_argument("--no-project-tools", action="store_true", help="launch without the project collaboration tools")
     launch.add_argument("--context-offload", action="store_true", help="enable model-directed offload of earlier evidence packets")
     launch.add_argument("--no-knowledge", action="store_true", help="launch without shared RU-SKB access")
+    launch.add_argument("--no-network", action="store_true", help="omit cross-session collaboration in this launch")
+    observation = launch.add_mutually_exclusive_group()
+    observation.add_argument("--observatory", action="store_true", default=True, help="index local project impact (enabled by default)")
+    observation.add_argument("--no-observatory", dest="observatory", action="store_false", help="omit the observatory in this launch")
     launch.add_argument("omp_args", nargs=argparse.REMAINDER)
     sub.add_parser("pack").add_argument("file", type=Path)
     audit = sub.add_parser("audit", help="run cache_audit.py against the selected profile (read-only)")
     audit.add_argument("audit_args", nargs=argparse.REMAINDER)
     sub.add_parser("budget", help="run the selected release's offline context cost estimate").add_argument("plan", type=Path)
     sub.add_parser("tasks", help="operate the selected release's local task ledger").add_argument("task_args", nargs=argparse.REMAINDER)
+    sub.add_parser("network", help="authorize and inspect the local research network").add_argument("network_args", nargs=argparse.REMAINDER)
+    sub.add_parser("impact", help="query or export this project's observatory").add_argument("impact_args", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
     root = args.root.expanduser().resolve()
     try:
@@ -360,11 +394,32 @@ def main(argv=None):
             result = {"files": len(files)}
         elif args.action == "install":
             result = install(root, SOURCE)
-        elif args.action in ("audit", "budget", "tasks"):
+        elif args.action in ("audit", "budget", "tasks", "network", "impact"):
             selected = state_at(root, recover=False)["active"]
             if selected is None:
                 raise ReleaseError("No active release; install a verified release first")
             snapshot, manifest = verified_release(root, selected)
+            if args.action in ("network", "impact"):
+                project = project_root(Path.cwd())
+                command = args.action
+                entry = f"assets/agent/research-ultra/research_{command}.py"
+                if entry not in manifest:
+                    raise ReleaseError(f"The active release does not provide {command}")
+                db = regular(root, "collaboration.sqlite") if command == "network" else impact_file(root, project)
+                options = (["--knowledge", str(regular(root, "knowledge.sqlite"))] if command == "network"
+                           else ["--release", selected])
+                forwarded = getattr(args, f"{command}_args")
+                if forwarded[:1] == ["--"]:
+                    forwarded = forwarded[1:]
+                env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+                if command == "impact":
+                    env.pop("OMP_RU_NETWORK_DB", None)
+                    network_db = regular(root, "collaboration.sqlite")
+                    if network_db.is_file():
+                        env["OMP_RU_NETWORK_DB"] = str(network_db)
+                    env["OMP_RU_KNOWLEDGE_DB"] = str(regular(root, "knowledge.sqlite"))
+                return subprocess.call([sys.executable, "-B", str(snapshot / entry), "--db", str(db),
+                                        "--project", str(project), *options, *forwarded], env=env)
             if args.action == "tasks":
                 script = "research-ultra/tasks.py"
                 if "assets/agent/" + script not in manifest:
@@ -374,8 +429,13 @@ def main(argv=None):
                 script_root = snapshot / "assets" / "agent" if "assets/agent/research-ultra/research_collaboration.ts" in manifest else profile(root)
                 env = dict(os.environ)
                 env.pop("OMP_RU_KNOWLEDGE_DB", None)
+                env.pop("OMP_RU_NETWORK_DB", None)
                 if "assets/agent/research-ultra/research_knowledge.py" in manifest:
                     env["OMP_RU_KNOWLEDGE_DB"] = str(regular(root, "knowledge.sqlite"))
+                if "assets/agent/research-ultra/research_network.py" in manifest:
+                    network_db = regular(root, "collaboration.sqlite")
+                    if network_db.is_file():
+                        env["OMP_RU_NETWORK_DB"] = str(network_db)
                 return subprocess.call([sys.executable, "-B", str(script_root / script), *forwarded], env=env)
             if args.action == "budget":
                 entry = "assets/agent/research-ultra/context_budget.py"
@@ -399,7 +459,8 @@ def main(argv=None):
                 forwarded = args.omp_args[1:] if args.omp_args[:1] == ["--"] else args.omp_args
                 call, env = invocation(root, state, forwarded, args.clm_manifest, carry_plan=args.carry_plan,
                                        control_center=not args.no_control_center, project_tools=not args.no_project_tools,
-                                       context_offload=args.context_offload, knowledge=not args.no_knowledge)
+                                       context_offload=args.context_offload, knowledge=not args.no_knowledge,
+                                       network=not args.no_network, observatory=args.observatory)
                 return subprocess.call(call, env=env)
             if args.action == "rollback":
                 if state["previous"] is None:

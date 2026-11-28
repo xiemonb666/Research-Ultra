@@ -1,4 +1,5 @@
 export const centerWords: Readonly<Record<string, string>> = {
+	"Contrast": "对照", "Metric": "测量指标", "Unit": "单位", "Pairs": "配对数", "Mean difference": "平均差值",
 	"Custom model": "自定义模型", "Session": "会话", "Idle": "空闲", "Working": "工作中", "on": "启用", "off": "关闭", "auto": "自动",
 	"  ·  follow-up queued": "  ·  后续输入排队中", "Project tasks: {0}": "项目任务 {0}",
 	"Sol {0} · Astra {1} settled model observations": "已记录模型结果 · Sol {0} · Astra {1}",
@@ -63,7 +64,8 @@ export const centerWords: Readonly<Record<string, string>> = {
 	"Index {0} · ledger {1} · memory {2} · Lab {3}": "索引 {0} · 账本 {1} · 记忆 {2} · Lab {3}",
 	"LOCAL · {0}": "本地 · {0}", "Bounded / partial": "覆盖有限", "Recorded evidence": "已记录的证据",
 	"{0} · Index {1} · Ledger {2} · Harness {3} · Lab {4} · Bank {5}": "{0} · 索引 {1} · 账本 {2} · Harness² {3} · Lab {4} · 记忆库 {5}",
-	"No project tasks yet": "尚无项目任务", "{0} open · /jobs · RU {1} · {2}": "{0} 打开 · /jobs · RU {1} · {2}", "Last recorded: ": "最近记录 ",
+	"{0} open · /jobs · RU {1}": "{0} 打开 · /jobs · RU {1}",
+	"Task communication · {0} messages · p": "任务通信 · {0} 条消息 · 按 p 查看",
 	"Research Ultra control center is unavailable.": "Research Ultra 控制中心不可用。", "Language preference could not be saved.": "无法保存语言偏好。",
 	"Control Center language: {0}": "控制中心语言 {0}", "Use /research language [zh-CN|en].": "请使用 /research language [zh-CN|en]。",
 	"Use /research [{0}|help|close|run|language]": "请使用 /research [{0}|help|close|run|language]",
@@ -131,6 +133,7 @@ export const terms: Readonly<Record<string, string>> = {
 	assigned: "已分配", delivered: "已交付", awaiting_review: "待验收", conflicting_reviews: "评审冲突", superseded: "已被后续版本替代", group: "阶段分组", read: "已读取", sent: "已发送", empty: "空", duplicate: "重复请求", acknowledged: "已确认", defined: "已定义", "already defined": "已存在", split: "已拆分", restored: "已恢复", transferred: "已移交", "review pending": "待评审", projected: "已投影",
 	"no new acknowledgments": "无新增确认", "delivery journaled": "交付已写入会话记录", "no items listed": "未列出条目", "method unknown": "方式未知", "cache read": "缓存命中", "no cache read": "未读缓存",
 	coordination: "协调", disagreement: "科研分歧", falsification: "反证", correction: "纠错", dependency: "依赖", handoff: "Handoff", review: "评审", "operator": "用户可见", "private": "限发件人与收件人",
+	evidence_request: "证据请求", experiment_result: "实验结果",
 	research_task_assigned: "已分配研究任务", research_task_revised: "研究任务已修订", research_task_reopened: "研究任务已重新开启",
 	"binding mismatch": "绑定不匹配", "seal mismatch": "封印不匹配", "superseded (current)": "当前已替代", "expired (current)": "当前已过期", stored: "已存储", "retrieval recorded": "已记录检索",
 	acceptance_recorded: "已记录验收", awaiting_scientific_review: "待科学评审", rejection_recorded: "已记录拒绝", "not graded": "未评分", "all cases correct": "所有案例正确", "invalid format": "格式无效",

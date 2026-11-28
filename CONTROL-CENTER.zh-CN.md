@@ -11,32 +11,38 @@
 | `1` | 概览 `overview` | 主会话模型、推理强度、上下文与作业 |
 | `2` | 协作 `team` | 原生 Agent 树、项目责任、Advisor 与封存评审对。按 `y` 回查 Advisor 意见，再按 `Enter` 展开 |
 | `3` | 用量 `usage` | 主会话消息、主 Agent、子 Agent、Advisor、Handoff 与其他侧调用的用量、缓存、首 Token 延迟和参考估价 |
-| `4` | 作业 `work` | 共享 Todo 树、原生作业、调度与资源。`7` / `8` 选择任务，`t` 看历史，`f` 聚焦，`x` 折叠，`b` 切换分组，`d` 切换详情优先 |
+| `4` | 作业 `work` | 统一 Todo、后台作业及资源。`7` / `8` 跳转任务，`d` 查看原文，`l` 定位时间线 |
 | `5` | 项目 `project` | 问题、竞争性假设、实验谱系、证据和验收 |
 | `6` | 运行状况 `health` | OMP/Bun、数据源、策略和前台耗时 |
 | `c` | 上下文 `context` | 原生窗口、维护阈值、CLM、Carry、卸载和恢复 |
 | `m` | 记忆 `memory` | Mnemopi 条目元数据、主动写入与检索、RU-SKB 版本和任务绑定 |
 | `h` | Harness² `harness` | 日常门禁诊断、项目 Probe 与 Compose、跨任务复用和显式 Development Lab |
 | `e` | 时间线 `timeline` | 按事件来源和精确关联键回查 |
-| `i` | 科研行为 `intelligence` | 核心机制证据阶段、覆盖范围、活动趋势与研究分支 |
-| `a` | 通信 `communication` | 项目邮件、原生收件工具回执、回复与任务关联 |
+| `i` | 科研行为 `intelligence` | 科研机制树、证据阶段、观测范围和七日记录趋势 |
+| `a` | 通信 `communication` | 按真实参与者或科研任务组织的对话、正文和消息记录 |
 | `g` | 硬件 `hardware` | CPU/RAM、GPU/显存、温度、功率、频率与短时曲线 |
+| `n` | 协作网络 `network` | 已授权会话、跨项目消息、委托和团队 |
+| `f` | 科研影响 `impact` | 观测覆盖、科研贡献等级及来源链。`/` 筛选，`l` 打开事件或溯源 |
 
-`←` / `→` 或 `Tab` 切页，`↑` / `↓`、`PgUp` / `PgDn`、`Home` / `End` 滚动，`?` 帮助，`r` 刷新，`Space` 暂停显示。宽屏双列，窄屏单列。聊天中 `/research <页名>` 直达各页，`/jobs` 查看原生输出。`/research run [任务ID …]` 与主 Agent 的 `research_project run` 可执行获准作业。
+`←` / `→` 或 `Tab` 切页。结构化页面用 `↑` / `↓` 或 `j` / `k` 选择，`Enter` 展开，`d` 查看详情，`/` 搜索。`t` 跳转任务，`o` 跳转 Agent，`p` 按 Agent 打开对话，`l` 跳转关联时间线。`PgUp` / `PgDn` 滚动详情，`?` 帮助，`r` 刷新，`Space` 暂停显示。聊天中 `/research <页名>` 直达各页，`/jobs` 查看原生输出。`/research run [任务ID …]` 与主 Agent 的 `research_project run` 可执行获准作业。
 
 ## 正常对话中的共享 Todo
 
-原生 `todo` 继续管理当前会话的计划，由 OMP 保存到会话分支。RU 共享 Todo 以项目 SQLite 为权威，`board`、作业页和对话中的共享任务树读取同一任务。两者沿各自的恢复合同运行，不相互写入。原生单 active 状态和分支回放来自 [OMP 19.2.0 的 Todo 实现](https://github.com/can1357/oh-my-pi/blob/5c5ecb16fa4903c09a57a84983e482d9c9c2232e/packages/coding-agent/src/tools/todo.ts)。共享认领和直投参考 [Claude Code Agent Teams](https://code.claude.com/docs/en/agent-teams)，父子委派与团队账本采用各自的关系，参见 [Codex 子 Agent](https://developers.openai.com/codex/subagents)。
+统一任务树使用 OMP 原生 Todo 位置。模型的 `todo init`、`todo append` 和界面的 `/todo append` 直接登记共享任务。它们返回稳定的任务 ID。会话分支保留计划引用和历史本地清单。当前负责人、认领代次、交付、依赖及验收均从 SQLite 读取。`todo view`、`/todo export` 和 `/todo copy` 使用同一份当前计划。
 
-`/research todo <任务ID>` 打开全文、依赖与历史。`/research todo compact|standard|hidden` 调整正常对话的密度，`phase|agent` 切换分组，`mail` 切换最近的团队消息摘要。折叠及模式保存在 `research-ultra-todo-ui.json`。阶段统计分别显示交付数量和验收数量，按当前任务 ID 各计一次。纯分组和取消任务不进入完成分母。研究进展以交付、验收及证据为准。
+`/todo focus <共享任务ID>` 选择当前计划。`/todo focus auto` 恢复自动选择。历史本地清单可用 `/todo bind <共享任务ID> [阶段序号] [清单项序号]` 换成共享任务引用。序号从 1 开始。`/todo unbind <共享任务ID>` 可以移除分支引用。`/todo history` 打开历史和并行任务。`/todo expand` 和 `/todo collapse` 调节展开程度。
+
+模型用 `todo start` 按 `@ID` 认领，再用 `todo done` 提交同一 ID、`fence` 和 `result`。界面提供 `/todo start @<共享任务ID>`、`/todo release @<共享任务ID>`、`/todo finish @<共享任务ID> <交付>`。验收者按照项目已有流程签署独立验收。导出在同一条任务上显示交付或验收状态。`/research todo <共享任务ID>` 可查看原文、依赖和历史。
 
 ## 追踪和筛选
 
-时间线与通信页支持 `w` 切换 1 小时、24 小时、7 天，`s` 切换当前会话树、当前项目历史及已授权项目。用 `/` 输入筛选，`Enter` 应用。字段包括 `actor`、`recipient`、`task`、`route`、`topic`、`session`、`kind`、`origin`、`level`、`project`。`j` / `k` 选择，`Enter` 展开，`l` 按精确关联键回查，`t` 可跳到任务记录。筛选键与语言无关。
+时间线用 `w` 切换 1 小时、24 小时、7 天，`s` 切换当前会话树、项目历史及已授权项目。`/` 应用 `actor`、`recipient`、`task`、`route`、`topic`、`session`、`kind`、`origin`、`level`、`project` 等字段。通信页默认显示对话，按 `d` 查看所选消息的正文、明确回复、来源和投递记录。通信诊断保留未匹配的记录。收件工具返回和确认分别显示。模型理解与人工阅读的状态为未知。
+
+消息详情可回查同一接收会话中能够配对的精确收件、证据版本、决策请求及其用量和已提交的回复或子任务。有匹配记录时，按 `l` 直达该请求。关联依据包括会话、工具调用和账本身份。历史记录缺少配对时保留现有消息视图。
 
 只读索引是派生记录，可能滞后、去重 fork，并遗漏物理重试；历史项目视图的边界是此会话的 OMP 存储桶，同名路径编码碰撞不是精确项目归属。当前树依赖 transcript 路径；跨会话或缺文件不可证明归属。原生作业快照不读取可能触发模型的 widget/caption。领用资源、进程启动、执行完成及结果进入会话分开显示。按作业键关联的是同一个原生 ID；同一 ID 被重用时，需结合时间和会话判断波次。旧账本缺少该键时不按时间猜测。
 
-科研行为矩阵、七日趋势与近期行动只统计有记录阶段的行为。原生委派、子 Agent 登记、项目账本提交的共享任务动作及通信各按其记录阶段计数。主 Agent 注册、模型选择、服务商提示锚点、原生会话规划与普通作业调度仍可在各自页面或时间线查看。阶段计数的单位是证据记录，同一次委派可以留下多个不同阶段的证据。
+科研机制树和七日趋势统计已观察到的记录。委派、项目任务、通讯和科学审查可能各有多条生命周期记录。统计明确标注单位，主 Agent 注册与模型选择可在时间线回查。展开机制可以定位原始事件和关联任务。
 
 | 证据 | 关联及范围 | 覆盖边界 |
 | --- | --- | --- |
@@ -87,4 +93,4 @@ Windows 的 CPU 利用率来自 [GetSystemTimes](https://learn.microsoft.com/win
 
 设计参考：[OpenTelemetry 日志模型](https://opentelemetry.io/docs/specs/otel/logs/data-model/) 区分来源和关联键；[Grafana Explore](https://grafana.com/docs/grafana/latest/explore/logs-integration/) 的列表、筛选和详情。没有引入遥测后端。
 
-检查使用 `bun test ./tests/test_control_center.ts ./tests/test_control_center_journal.ts ./tests/test_control_center_research.ts ./tests/test_control_center_todo.ts` 和 `python -B tests/test_gpu_telemetry.py`。在 Windows 安装 `pywinpty`、`pyte==0.8.2` 和可选 `Pillow` 后，运行 `python -B tests/verify_control_center.py --upgrade-from <上一版快照目录> --screens <目录>` 验证升级、回滚、项目 Harness 时间线、空项目、键位、宽窄布局和零外部模型调用。显式 native job 验收只调用本机回环。
+Windows 终端对照使用 `python -B tests/verify_unified_todo.py --previous <已校验的0.3.1解包目录> --artifacts <新输出目录>`。使用 `pywinpty`、`pyte==0.8.2` 和 `Pillow`。验收生成原生 OMP、0.3.1 和候选版的截取图、可检索的完整终端画面及请求计数。`verify_control_center.py` 另验证原生对话框、作业和隔离升级回滚。

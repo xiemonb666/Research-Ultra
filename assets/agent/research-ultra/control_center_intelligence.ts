@@ -1,30 +1,13 @@
 import type { Source } from "./control_center_data";
-import { term, tr } from "./control_center_i18n";
-import { DAY, type EventKind, type Observation } from "./control_center_observation";
+import { language, term, tr } from "./control_center_i18n";
+import type { Observation } from "./control_center_observation";
+import type { PanelBrowser, PanelItem } from "./control_center_panels";
 import type { ResearchEvidence } from "./control_center_research";
 import type { LinkedProjects, ProjectScope } from "./control_center_scope";
-import { block, observedRows, sourceState } from "./control_center_sections";
+import { block, observedRows } from "./control_center_sections";
 import type { Page, Section } from "./control_center_view";
 
 const missing = "—";
-const levels = ["considered", "invoked", "executed", "integrity", "decision", "verified", "benefit"] as const;
-const engines: readonly [string, readonly EventKind[]][] = [
-	["Agent collaboration", ["agent", "task", "communication"]], ["Harness²", ["harness"]], ["RU-SKB", ["knowledge"]],
-	["CLM and context", ["context"]], ["Long-term memory", ["memory"]], ["Scientific Discovery", ["science"]],
-	["Advisor", ["advisor"]],
-];
-
-function researchAction(event: Observation): event is Observation & { level: NonNullable<Observation["level"]> } {
-	if (!event.level || event.kind === "model" || event.kind === "job") return false;
-	if (event.kind === "agent") {
-		if (event.source === "registry" || event.source === "ledger") return event.agent === "subagent";
-		return event.level === "invoked" || event.state === "dispatch recorded";
-	}
-	if (event.kind === "task") {
-		return event.source === "ledger" && event.task !== undefined && event.state.startsWith("research_task_");
-	}
-	return true;
-}
 
 export function taskResearchSections(research: ResearchEvidence | undefined, selected: string | undefined): Section[] {
 	const task = selected ? research?.tasks.find(row => row.id === selected) : research?.tasks.find(row => row.kind === "research-agent");
@@ -40,50 +23,66 @@ export function taskResearchSections(research: ResearchEvidence | undefined, sel
 		tr`Dependencies ${task.deps.map(dep => `${dep.task} (${term(dep.require)})`).join(" · ") || missing}`,
 		tr`Pinned evidence ${task.evidence.map(ref => `${ref.id}@${ref.version}${ref.shared ? ` → ${ref.shared.id}@${ref.shared.version}` : ""}`).join(" · ") || missing}`,
 		tr`Review marks ${review || missing}`,
+		...((research?.messages.some(message => message.task === task.id)) ? [tr`Task communication · ${research.messages.filter(message => message.task === task.id).length} messages · p`] : []),
 	]), block(tr("Exact task history"), [
 		...observedRows(task.history, 14),
 		...(task.historyCapped ? [tr("Bounded capture · some records aged out")] : []),
 	])];
 }
 
-function projectTeam(research: ResearchEvidence) {
-	const names = new Map(research.members.map(member => [member.id, member.name]));
-	return block(tr("Research actors and task branches"), [
-		tr`Maximum recorded project depth ${research.team.maxDepth ?? missing} · branch edges ${research.team.maxDepth === undefined ? missing : research.team.branches.length}`,
-		...research.members.slice(0, 32).map(member =>
-			tr`${"  ".repeat(Math.min(member.depth, 6))}${member.name} · depth ${member.depth} · ${term(member.role)}`
-			+ `${member.parent ? ` ← ${names.get(member.parent) ?? member.parent}` : ""}${member.task ? ` · ${member.task}` : ""}`
-			+ (member.outcomes.length ? ` · ${member.outcomes.map(row => `${row.task} [${term(row.state)}]`).join(" · ")}` : "")),
-	]);
-}
-
 function pageEvidence(page: Page, research: ResearchEvidence | undefined, events: readonly Observation[]): Section[] {
-	if (page === "Team") return [...(research?.members.length ? [projectTeam(research)] : []), block(tr("Mailbox lifecycle"), [
-		tr("Direct routes identify sender and recipient. A delivered mailbox item is distinct from an observed read."),
-		...observedRows(events.filter(event => event.kind === "communication" || event.kind === "agent"), 14),
-	])];
-	if (page === "Harness") return [...(research?.harness ?? []).slice(0, 8).map(episode => block(tr`Harness² episode ${episode.id}`, [
-		tr`${term(episode.state)} · family ${episode.family} · cue ${episode.cue}`,
-		...(episode.parent ? [tr`Previous round ${episode.parent}`] : []),
-		...(episode.source ? [tr`Experience source ${episode.source}`] : []),
-		...episode.arms.map(arm => `${term(arm.lane)} · ${arm.task} · ${term(arm.state)} · ${arm.component}`),
-		...(episode.transfer ? [tr`Transfer registration ${episode.transfer.source} · ledger event ${episode.transfer.event}`] : []),
-	])), block(tr("Journal effects and recorded decisions"), observedRows(events.filter(event => event.kind === "harness"), 14))];
 	if (page === "Memory") return [block(tr("Task evidence and knowledge transfer"), [
 		...(research?.knowledge ?? []).slice(0, 12).map(link => `${link.id}@${link.version} ← ${link.item}@${link.sourceVersion} · ${link.tasks.map(task => `${task.id} [${term(task.state)}]`).join(" · ") || missing}`),
 		...observedRows(events.filter(event => event.kind === "knowledge" || event.kind === "memory"), 18),
 	])];
-	if (page === "Project") return [...(research?.questions ?? []).slice(0, 6).map(question => block(tr`Current experimental hypotheses · ${question.id}`, [
-		...(question.parent ? [tr`Earlier question ${question.parent}`] : []),
-		...(question.prompt ? [question.prompt] : []),
-		...question.hypotheses.slice(0, 12).flatMap(h => [h.id, ...[h.mechanism, h.conditions, h.falsifier].filter((text): text is string => Boolean(text))]),
-	])), block(tr("Experimental decisions and reviews"), [
-		...(research?.experiments ?? []).slice(0, 12).map(exp => `${exp.question} → ${exp.id} → ${exp.task} · ${term(exp.state)} · ${term(exp.assessment)}`
-			+ (exp.design ? ` · ${tr`Shared design preregistered ${exp.design.id}@${exp.design.version}`}` : "")),
-		...observedRows(events.filter(event => event.kind === "science"), 14),
-	])];
 	if (page === "Context") return [block(tr("Journal effects and recorded decisions"), observedRows(events.filter(event => event.kind === "context"), 16))];
 	return [];
+}
+
+export function researchBrowser(page: "Harness" | "Project", research: ResearchEvidence, sections: Section[]): PanelBrowser {
+	const rows: PanelItem[] = [];
+	if (page === "Harness") {
+		const ids = new Set(research.harness.map(episode => episode.id));
+		for (const episode of research.harness) {
+			const key = `harness:${episode.id}`;
+			rows.push({ id: key, parent: episode.parent && episode.parent !== episode.id && ids.has(episode.parent) ? `harness:${episode.parent}` : undefined,
+				label: episode.id, subtitle: `${term(episode.state)} · ${episode.family} · ${episode.cue}`,
+				initialOpen: !episode.parent, timeline: episode.transfer ? `id:${episode.transfer.event}` : `link:${episode.id}`,
+				detail: [block(tr`Harness² episode ${episode.id}`, [
+					...(episode.parent ? [tr`Previous round ${episode.parent}`] : []),
+					...(episode.source ? [tr`Experience source ${episode.source}`] : []),
+					...(episode.transfer ? [tr`Transfer registration ${episode.transfer.source} · ledger event ${episode.transfer.event}`] : []),
+					...episode.acquisitions.map(ref => `${ref.id}@${ref.version}`),
+				])] });
+			for (const arm of episode.arms) rows.push({ id: `${key}:${arm.lane}`, parent: key, task: arm.task,
+				label: `${term(arm.lane)} · ${arm.component}`, subtitle: `${arm.task} · ${term(arm.state)}`, timeline: `task:${arm.task}`,
+				detail: [block(arm.task, arm.reviews.map(review => `${term(review.kind)} · #${review.revision ?? missing}`))] });
+		}
+	} else {
+		const questions = new Set(research.questions.map(question => question.id));
+		for (const question of research.questions) {
+			const key = `question:${question.id}`;
+			rows.push({ id: key, parent: question.parent && question.parent !== question.id && questions.has(question.parent) ? `question:${question.parent}` : undefined,
+				label: question.id, subtitle: question.prompt, initialOpen: !question.parent,
+				detail: [block(question.id, [question.prompt ?? missing, question.scope ?? missing,
+					...(question.parent ? [tr`Earlier question ${question.parent}`] : [])])] });
+			for (const item of question.hypotheses) rows.push({ id: `${key}:hypothesis:${item.id}`, parent: key, label: item.id, subtitle: item.mechanism,
+				detail: [block(item.id, [item.mechanism, item.conditions, item.falsifier].filter((text): text is string => Boolean(text)))] });
+		}
+		const experiments = new Map(research.experiments.map(experiment => [experiment.id, experiment]));
+		for (const experiment of research.experiments) {
+			const prior = experiment.parent ? experiments.get(experiment.parent) : undefined;
+			const parent = prior && prior !== experiment && prior.question === experiment.question ? `experiment:${prior.id}`
+				: questions.has(experiment.question) ? `question:${experiment.question}` : undefined;
+			rows.push({ id: `experiment:${experiment.id}`, parent, label: experiment.id,
+				subtitle: `${term(experiment.state)} · ${term(experiment.assessment)}`, task: experiment.task, timeline: `task:${experiment.task}`,
+				detail: [block(experiment.id, [experiment.task, term(experiment.assessment),
+					...(experiment.design ? [tr`Shared design preregistered ${experiment.design.id}@${experiment.design.version}`] : []),
+					...experiment.reviews.map(review => `${term(review.kind)} · #${review.revision ?? missing}`)])] });
+		}
+	}
+	return { sections, rows, empty: language() === "en" ? "No scoped research records" : "当前范围内暂无科研记录",
+		hint: page === "Harness" ? "Harness²" : tr("Scientific Discovery"), stacked: true };
 }
 
 export interface IntelligenceSources {
@@ -99,42 +98,7 @@ export interface IntelligenceSources {
 	applicable: readonly (boolean | undefined)[];
 }
 
-export function intelligenceSections(page: Page, sources: IntelligenceSources, events: readonly Observation[], now: number): Section[] {
+export function intelligenceSections(page: Page, sources: IntelligenceSources, events: readonly Observation[], _now: number): Section[] {
 	const research = sources.research?.state === "ready" ? sources.research.value : undefined;
-	if (page !== "Intelligence") return pageEvidence(page, research, events);
-	const scope = sources.scope?.state === "ready" ? sources.scope.value : undefined;
-	const linked = sources.linked?.state === "ready" ? sources.linked.value : undefined;
-	const counts = new Map<EventKind, Map<string, number>>();
-	const daily = Array(7).fill(0) as number[];
-	const end = Math.floor(now / DAY);
-	for (const event of events) {
-		if (!researchAction(event)) continue;
-		let byLevel = counts.get(event.kind);
-		if (!byLevel) counts.set(event.kind, byLevel = new Map());
-		byLevel.set(event.level, (byLevel.get(event.level) ?? 0) + 1);
-		const day = Math.floor(event.at / DAY) - end + 6;
-		if (Number.isInteger(day) && day >= 0 && day < 7) daily[day]++;
-	}
-	const activity = block(tr("Scientific activity"), engines.map(([name, kinds], index) => {
-		const stages = levels.map(level => [...kinds].reduce((sum, kind) => sum + (counts.get(kind)?.get(level) ?? 0), 0));
-		const policy = [tr("Installed"), sources.enabled[index] === true ? tr("Enabled") : sources.enabled[index] === false ? tr("Disabled") : undefined,
-			sources.applicable[index] === true ? tr("Applicable") : undefined].filter(Boolean).join(" · ");
-		const witness = levels.flatMap((level, i) => stages[i] ? [tr`${term(level)} ${stages[i]}`] : []).join(" · ");
-		return `${tr(name)} · ${policy} · ${witness || tr("Unobserved")}`;
-	}));
-	const origins = events.filter(event => event.kind === "task" || event.kind === "agent");
-	return [activity, block(tr("Project scope"), [
-		scope ? tr`${scope.id} · ${tr(scope.origin === "checkout" ? "Enclosing checkout" : scope.origin === "launcher" ? "Bound directory" : "Session directory")}` : tr("Project scope unavailable."),
-		tr`Journal ${sources.journal} · native tree ${sources.native} · research ledger ${term(sourceState(sources.research))}`,
-		...(sources.nativeJournals !== undefined ? [tr`${sources.nativeJournals} native journals sampled`] : []),
-		...(linked ? [tr`Authorized project scopes ${linked.projects.length} · unavailable ${linked.unavailable}`] : []),
-		...(sources.capped ? [tr("Bounded capture · some records aged out")] : []),
-		tr("Only recorded stages are counted. Missing attribution and earlier records remain unknown."),
-		tr("Panel observations add no model requests or prompt tokens."),
-	]), ...(research?.members.length ? [projectTeam(research)] : []), block(tr("Native OMP and RU task origins"), [
-		tr`Concurrent agents in the native registry ${sources.concurrent ?? missing}`,
-		...observedRows(origins, 10),
-	]), block(tr("7 UTC days · sampled actions"), [daily.map(value => value || missing).join("  /  "),
-		tr("Follow t to Timeline. Filter by actor, task, origin or evidence stage.")]),
-		block(tr("Recent observed actions"), observedRows(events.filter(researchAction), 16))];
+	return pageEvidence(page, research, events);
 }

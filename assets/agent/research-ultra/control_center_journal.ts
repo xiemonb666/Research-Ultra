@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent";
 import { modelName, nonnegative } from "./control_center_data";
 import { alias, dateMs, object, requestObservation, type EventKind, type IndexedRequest, type Lane, type Observation } from "./control_center_observation";
@@ -9,6 +10,7 @@ const toolStates = ["ready", "catalog", "pointers_only", "unchanged_pointer", "u
 	"unknown_view", "publication_unavailable", "unavailable", "unauthorized_role", "branch_advanced_retry_if_needed",
 	"unverified_or_insufficient_headroom", "branch_or_capacity_changed", "checkpoint_evidence_changed", "offload_staged", "offload_disabled", "pending_context_work",
 	"updated", "deleted", "invalidated", "not_found", "not_editable", "checkpoint_task_revised"];
+const waitStates = ["ready", "waiting", "timeout", "watch_unavailable", "already_waiting", "session_changed"];
 const toolKinds: Readonly<Record<string, EventKind>> = {
 	task: "agent", todo: "task", advise: "advisor", clm_packet: "context", research_view: "context",
 	research_project: "task", research_lookup: "task", retain: "memory", recall: "memory", memory_edit: "memory", reflect: "memory", write: "communication",
@@ -16,12 +18,13 @@ const toolKinds: Readonly<Record<string, EventKind>> = {
 const projectOperations: Readonly<Record<string, EventKind>> = {
 	board: "task", join: "task", define: "task", revise: "task", reopen: "task", assign: "task", claim: "task", finish: "task", release: "task", cancel: "task", transfer: "task", deliverable: "task",
 	checkpoint: "context", park: "task", restore: "context", packet: "context", offload: "context", run: "job", advance: "harness",
-	inbox: "communication", send: "communication", ack: "communication", subscribe: "communication", unsubscribe: "communication",
+	inbox: "communication", wait: "communication", send: "communication", ack: "communication", subscribe: "communication", unsubscribe: "communication",
 	knowledge: "knowledge", knowledge_search: "knowledge", knowledge_open: "knowledge", knowledge_link: "knowledge",
 	discovery: "science", science_question: "science", science_experiment: "science",
 	harness_enroll: "harness", harness_stage: "harness", harness_transfer: "harness", harness_inspect: "harness",
 };
 const deliveries = ["completed", "failed", "cancelled"];
+const mailWakes = ["durable_only", "ineligible", "coalesced", "injected", "woken", "failed"] as const;
 const stopReasons = ["stop", "length", "toolUse", "error", "aborted", "content_filter", "pause", "cancelled"];
 const purposes = ["job-caption", "job-widget", "task-completion-probe", "task-label", "title", "title-fork", "discarded-turn", "recap",
 	"compaction", "cache-warm", "commit", "judgment", "mnemopi", "memory-extraction", "memory-consolidation", "prewalk"];
@@ -33,6 +36,7 @@ const viewActions = ["inspect", "focus", "recall"];
 const RESULT_LIMIT = 128 * 1024;
 const REF_LIMIT = 24;
 const TASK_ID = /^[a-z0-9][a-z0-9_-]{0,71}$/;
+const ACTOR_ID = /^[a-f0-9]{24}$/;
 const COMMAND = /^(?:python(?:3|\.exe)?(?:[ \t]+-B)?[ \t]+(?:\$ru|[^\s;]+[/\\]research_ultra\.py|research_ultra\.py)[ \t]+tasks|(?:ru|research-ultra)[ \t]+tasks)[ \t]+(submit|approve|unapprove|run|attest|revoke|adopt|finish-external|harness-enroll|harness-stage|harness-transfer|science-question|science-experiment|knowledge-link)(?=\s|$)/i;
 const fallbackTriggers = ["request-error", "agent-loop", "usage-preflight", "missing-credential"];
 
@@ -41,7 +45,30 @@ const carryReasons = ["branch or pending work changed", "unsupported active mode
 	"current authorization changed", "capacity unverified", "insufficient native headroom", "exact evidence or authorization unverified"];
 
 type Fields = Record<string, unknown>;
-type Evidence = Pick<Observation, "state" | "level" | "task" | "details" | "related" | "route" | "recipients">;
+type Evidence = Pick<Observation, "state" | "level" | "task" | "details" | "related" | "route" | "recipients" | "wake">;
+
+interface InboxItem {
+	id: number;
+	sender: string;
+	task?: string;
+	commit?: number;
+	bodyDigest?: string;
+}
+
+type ResearchReceipt =
+	| { operation: "inbox"; mode: "exact" | "full" | "summary"; items: InboxItem[] }
+	| { operation: "packet"; records: string[]; task?: string }
+	| { operation: "send"; message: number; replyTo: number; task?: string; recipients: string[]; bodyDigest: string }
+	| { operation: "define"; children: { task: string; parent: string }[] };
+
+/** Bounded receipt metadata for Communication. It carries no tool payload or body text. */
+export type ResearchJournalEvent = Observation & {
+	research?: ResearchReceipt & { invocation: string; previous?: string };
+};
+
+export function mailBodyDigest(text: string) {
+	return createHash("sha256").update(text).digest("hex");
+}
 
 interface ToolAction {
 	kind: EventKind;
@@ -55,6 +82,7 @@ interface Call {
 	entry: string;
 	model: Observation["model"];
 	action: ToolAction;
+	trace?: { invocation: string; previous?: string; segment: number };
 }
 
 function member<T extends string>(value: unknown, choices: readonly T[]): T | undefined {
@@ -67,6 +95,10 @@ function taskId(value: unknown): string | undefined {
 
 function opaqueRef(prefix: string, value: unknown): string | undefined {
 	return typeof value === "string" && value.length > 0 && value.length <= 512 ? alias(prefix, value) : undefined;
+}
+
+function actorId(value: unknown): string | undefined {
+	return typeof value === "string" && ACTOR_ID.test(value) ? value : undefined;
 }
 
 function counter(value: unknown, min = 0): number | undefined {
@@ -116,6 +148,107 @@ function messageId(value: unknown): string | undefined {
 	return id === undefined ? undefined : `#${id}`;
 }
 
+function researchReceipt(action: ToolAction, body: Fields | undefined, callId: string): ResearchReceipt | undefined {
+	if (!body || Object.hasOwn(body, "error")) return;
+	const data = action.data;
+	const task = taskId(data?.task);
+	if (data?.task != null && !task) return;
+	switch (action.operation) {
+		case "inbox": {
+			if (data?.notice !== undefined || (data?.mode !== undefined && data.mode !== "full" && data.mode !== "summary")) return;
+			const exact = counter(data?.message, 1);
+			if (data?.message !== undefined && (exact === undefined || data.mode === "summary")) return;
+			const mode = exact !== undefined ? "exact" : data?.mode === "summary" ? "summary" : "full";
+			const rows = mode === "exact" ? body.messages === undefined && [body.message] : body.message === undefined && body.messages;
+			if (!Array.isArray(rows) || !rows.length || rows.length > 12) return;
+			const items: InboxItem[] = [];
+			for (const raw of rows) {
+				const row = object(raw), id = counter(row?.id, 1), sender = actorId(row?.sender);
+				const thread = taskId(row?.task), commit = counter(row?.event, 1);
+				if (!row || id === undefined || !sender || (exact !== undefined && id !== exact) || (mode !== "full" && commit === undefined) ||
+					(task !== undefined && task !== thread) || (row.task !== null && !thread) ||
+					(row.event !== undefined && commit === undefined) || items.some(item => item.id === id)) return;
+				if (mode === "summary") {
+					if (typeof row.preview !== "string" || row.body !== undefined) return;
+					items.push({ id, sender, task: thread, commit });
+				} else {
+					if (typeof row.body !== "string" || !row.body.length || row.body.length > 4000) return;
+					items.push({ id, sender, task: thread, commit, bodyDigest: mailBodyDigest(row.body) });
+				}
+			}
+			return { operation: "inbox", mode, items };
+		}
+		case "packet": {
+			if (body.status !== "ready" || body.call !== callId || !Array.isArray(body.records) || !body.records.length || body.records.length > 64) return;
+			const records: string[] = [];
+			for (const raw of body.records) {
+				const row = object(raw), ref = row && revisionRef(row);
+				if (!ref || typeof row?.text !== "string" || records.includes(ref)) return;
+				records.push(ref);
+			}
+			const requested = data?.evidence ?? [];
+			if (!Array.isArray(requested) || requested.length > 12 || (!task && !requested.length) ||
+				requested.some(raw => { const ref = revisionRef(raw); return !ref || !records.includes(ref); })) return;
+			return { operation: "packet", records, task };
+		}
+		case "send": {
+			const message = counter(body.message, 1), replyTo = counter(data?.replyTo, 1);
+			if (message === undefined || replyTo === undefined || message <= replyTo || body.duplicate !== false ||
+				!Array.isArray(body.recipients) || !body.recipients.length || body.recipients.length > 64 ||
+				typeof data?.text !== "string" || !data.text.length || data.text.length > 4000) return;
+			const recipients: string[] = [];
+			for (const value of body.recipients) {
+				const actor = actorId(value);
+				if (!actor || recipients.includes(actor)) return;
+				recipients.push(actor);
+			}
+			const direct = actorId(data?.to);
+			if (direct ? recipients.length !== 1 || recipients[0] !== direct : !member(data?.to, ["team", "project", "subscribers"])) return;
+			return { operation: "send", message, replyTo, task, recipients, bodyDigest: mailBodyDigest(data.text) };
+		}
+		case "define": {
+			if (!Array.isArray(body.registered) || !body.registered.length || !Array.isArray(data?.tasks) ||
+				data.tasks.length > 12 || body.registered.length > data.tasks.length) return;
+			const declared = new Map<string, string | undefined>();
+			for (const raw of data.tasks) {
+				const row = object(raw), id = taskId(row?.id);
+				if (!id || declared.has(id)) return;
+				declared.set(id, taskId(row?.parent));
+			}
+			const registered = new Set<string>(), children: { task: string; parent: string }[] = [];
+			for (const raw of body.registered) {
+				const task = taskId(raw);
+				if (!task || !declared.has(task) || registered.has(task)) return;
+				registered.add(task);
+				const parent = declared.get(task);
+				if (parent && parent !== task) children.push({ task, parent });
+			}
+			if (children.length) return { operation: "define", children };
+		}
+	}
+}
+
+function reusedToolIds(branch: readonly SessionEntry[], start: number) {
+	const invocations = new Set<string>(), results = new Set<string>(), reused = new Set<string>();
+	const note = (ids: Set<string>, id: unknown) => {
+		if (typeof id !== "string" || !id || id.length > 512) return;
+		if (ids.has(id)) reused.add(id); else ids.add(id);
+	};
+	for (let i = start; i < branch.length; i++) {
+		const entry = branch[i]!;
+		if (entry.type !== "message") continue;
+		const message = object(entry.message);
+		if (message?.role === "toolResult") note(results, message.toolCallId);
+		else if (message?.role === "assistant" && Array.isArray(message.content)) {
+			for (let j = 0; j < Math.min(message.content.length, 128); j++) {
+				const row = object(message.content[j]);
+				if (row?.type === "toolCall") note(invocations, row.id);
+			}
+		}
+	}
+	return reused;
+}
+
 function toolAction(name: string, args?: Fields): ToolAction | undefined {
 	if (!Object.hasOwn(toolKinds, name)) return undefined;
 	const kind = toolKinds[name]!;
@@ -127,6 +260,8 @@ function toolAction(name: string, args?: Fields): ToolAction | undefined {
 	if (name === "research_project" || name === "research_lookup") {
 		const operation = args?.operation;
 		if (typeof operation !== "string" || !Object.hasOwn(projectOperations, operation)) return { kind, label: name };
+		if (((operation === "inbox" || operation === "packet") && name !== "research_lookup") ||
+			((operation === "send" || operation === "define") && name !== "research_project")) return { kind, label: name };
 		const data = object(args?.data);
 		const domain = operation === "advance" && data?.kind === "science" ? "science" : projectOperations[operation]!;
 		const label = domain === "knowledge" && operation !== "knowledge" ? "RU-SKB" : "RU project";
@@ -162,6 +297,7 @@ function projectReceipt(action: ToolAction, body: Fields | undefined, details: F
 	let state = status ?? "result recorded";
 	let level: Evidence["level"] = "executed";
 	let related: string[] = [];
+	let wake: Observation["wake"];
 	const facts: string[] = [];
 	const admission = object(details?.admission);
 	if (admission) {
@@ -216,27 +352,54 @@ function projectReceipt(action: ToolAction, body: Fields | undefined, details: F
 			}
 			break;
 		}
-		case "inbox":
-			if (Array.isArray(body?.messages)) {
+		case "wait": {
+			state = member(body?.status, waitStates) ?? state;
+			const event = counter(body?.event, 1);
+			if (state === "ready" && event !== undefined) {
+				related = references(body?.messages, messageId, 12);
+				facts.push(`Ledger event: ${event}`);
+			}
+			break;
+		}
+		case "inbox": {
+			const exact = object(body?.message);
+			const id = messageId(exact?.id);
+			if (id && id === messageId(action.data?.message) && action.data?.mode !== "summary" && body?.messages === undefined) {
+				related = [id];
+				state = "read";
+				facts.push("Exact mailbox message returned.");
+				break;
+			}
+			if (Array.isArray(body?.messages) && body.message === undefined && action.data?.message === undefined && action.data?.notice === undefined) {
 				related = references(body.messages, item => messageId(object(item)?.id), 12);
 				state = body.messages.length ? "read" : "empty";
 				if (typeof body.more === "boolean") facts.push(body.more ? "More messages available." : "End of returned inbox page.");
 			}
 			break;
+		}
 		case "send": {
 			const id = messageId(body?.message);
 			if (id) {
 				related = [id];
 				state = body?.duplicate === true ? "duplicate" : "sent";
 				if (Array.isArray(body?.recipients)) facts.push(`Recipients: ${body.recipients.length}`);
-				if (body?.live === true) facts.push("Urgent turn notification accepted.");
+				if (body?.duplicate === false) {
+					const mode = member(body?.wake, mailWakes);
+					if (mode && body?.live === (mode === "injected" || mode === "woken")) wake = mode;
+					else if (body?.wake === undefined && body?.live === true) wake = "accepted";
+					if (wake === "accepted") facts.push("Native mailbox pointer accepted.");
+					else if (wake === "injected" || wake === "woken") facts.push(`Native mailbox pointer accepted · ${wake}`);
+					else if (wake) facts.push(`Native mailbox pointer outcome · ${wake}`);
+				}
 			}
 			break;
 		}
 		case "ack":
 			if (Array.isArray(body?.acked)) {
 				related = references(body.acked, messageId);
-				state = related.length ? "acknowledged" : "no new acknowledgments";
+				const notices = Array.isArray(body?.notices_acked) ? body.notices_acked.length : 0;
+				state = related.length || notices ? "acknowledged" : "no new acknowledgments";
+				if (notices) facts.push(`Notices: ${notices}`);
 			}
 			break;
 		case "packet":
@@ -298,7 +461,7 @@ function projectReceipt(action: ToolAction, body: Fields | undefined, details: F
 	}
 	if (task) facts.unshift(`Task: ${task}`);
 	if (related.length) facts.push(`${action.kind === "communication" ? "Message IDs" : "References"}: ${related.join(", ")}`);
-	return { state, level, task, related, details: facts };
+	return { state, level, task, related, details: facts, ...(wake ? { wake } : {}) };
 }
 
 function toolReceipt(name: string, action: ToolAction, result: Fields, body: Fields | undefined): Evidence {
@@ -447,26 +610,39 @@ export interface JournalProjection {
 }
 
 export function journalProjection(branch: readonly SessionEntry[], session: string, options: { agent?: Lane; current?: boolean; actor?: string; actorSession?: string } = {}): JournalProjection {
-	const events: Observation[] = [];
+	const events: ResearchJournalEvent[] = [];
 	let priorPrompt: { model: string; epoch: number; total: number } | undefined;
 	const notes = { nit: 0, concern: 0, blocker: 0 };
 	let compactions = 0, recallChanges = 0, capped = branch.length > LIMIT;
 	const agent = options.agent ?? "main";
 	const current = options.current ?? true;
 	const actor = options.actor && /^[a-z0-9_.:-]{1,96}$/i.test(options.actor) ? options.actor : undefined;
-	const calls = new Map<string, Call | undefined>();
-	const settled = new Set<string>();
-	for (let i = Math.max(0, branch.length - LIMIT); i < branch.length; i++) {
+	const calls = new Map<string, Call>();
+	const start = Math.max(0, branch.length - LIMIT);
+	const reused = reusedToolIds(branch, start);
+	let previousEntry: string | undefined, previousAssistant: string | undefined, segment = 0;
+	for (let i = start; i < branch.length; i++) {
 		if (events.length > EVENT_LIMIT + 256) { events.splice(0, 256); capped = true; }
 		const entry = branch[i]!;
 		const at = dateMs(entry.timestamp);
 		if (!at) continue;
 		if (typeof entry.id !== "string" || !entry.id || entry.id.length > 128) continue;
+		// Late side-call usage may be interleaved but never supplies the input to an assistant decision.
+		if (!(entry.type === "model_usage" && entry.activeLeafId !== undefined && entry.activeLeafId !== entry.id)) {
+			if (previousEntry !== undefined && entry.parentId !== previousEntry) {
+				previousAssistant = undefined;
+				segment++;
+			}
+			previousEntry = entry.id;
+		}
 		const entryRef = alias("e", entry.id);
 		const id = `${session}:${entryRef}`;
 		const base = { id, at, current, session, source: "journal", agent, actor, actorSession: options.actorSession, origin: "native", level: "executed" } as const;
 		if (entry.type === "compaction") {
 			compactions++;
+			calls.clear();
+			previousAssistant = undefined;
+			segment++;
 			priorPrompt = undefined;
 			events.push({ ...base, kind: "context", label: "Compaction", state: methods.includes(entry.method ?? "") ? entry.method! : "method unknown",
 				origin: entry.fromExtension ? "unknown" : "native",
@@ -492,11 +668,14 @@ export function journalProjection(branch: readonly SessionEntry[], session: stri
 		} else if (entry.type === "reset_boundary" || entry.type === "branch_summary") {
 			priorPrompt = undefined;
 			calls.clear();
-			settled.clear();
+			previousAssistant = undefined;
+			segment++;
 			const reset = entry.type === "reset_boundary";
 			events.push({ ...base, kind: "context", label: reset ? "Context reset" : "Branch summary", state: "recorded",
 				origin: reset && agent === "main" ? "user" : "native", actor: reset && agent === "main" ? "User" : actor, details: [] });
 		} else if (entry.type === "custom" && entry.customType === "research-ultra:offload-applied:v1") {
+			previousAssistant = undefined;
+			segment++;
 			const audit = object(entry.data);
 			const packets = counter(audit?.packets);
 			const intent = opaqueRef("e", audit?.intent);
@@ -580,11 +759,20 @@ export function journalProjection(branch: readonly SessionEntry[], session: stri
 				level: total ? "executed" : undefined, link: id, details, raw: raw.length ? raw : undefined });
 		} else if (entry.type === "message") {
 			const message = object(entry.message);
+			if (message?.role === "user" || message?.role === "developer" || message?.role === "bashExecution" || message?.role === "pythonExecution") {
+				calls.clear();
+				previousAssistant = undefined;
+				segment++;
+			}
 			if (message?.role === "assistant") {
+				calls.clear();
+				const previous = previousAssistant;
+				previousAssistant = id;
 				const row = usageRow(message, { at, entry: entryRef, session, current, lane: agent });
 				const model = row?.model ?? modelName(typeof message.provider === "string" ? message.provider : undefined,
 					typeof message.model === "string" ? message.model : undefined);
-				if (row) events.push({ ...requestObservation(row, "journal"), actor, origin: agent === "advisor" ? "native" : "agent", level: "executed" });
+				if (row) events.push({ ...requestObservation(row, "journal"), actor, actorSession: options.actorSession,
+					origin: agent === "advisor" ? "native" : "agent", level: "executed" });
 				const anchor = object(message.contextSnapshot);
 				const total = nonnegative(anchor?.promptTokens);
 				const epoch = counter(anchor?.compactionEpoch);
@@ -605,18 +793,21 @@ export function journalProjection(branch: readonly SessionEntry[], session: stri
 					const callId = block.id;
 					if (!callId || callId.length > 512) continue;
 					const action = toolAction(block.name, object(block.arguments));
-					if (calls.has(callId) || settled.has(callId)) calls.set(callId, undefined);
-					else if (action) calls.set(callId, { name: block.name, entry: id, model, action });
 					if (!action) continue;
 					const link = alias("call", callId);
-					events.push({ ...base, id: `${id}:${link}:${j}`, kind: action.kind, label: action.label, state: "invoked",
+					const invocation = `${id}:${link}:${j}`;
+					if (!reused.has(callId)) {
+						const trace = options.actorSession && message.content.length <= 128 ? { invocation, previous, segment } : undefined;
+						calls.set(callId, { name: block.name, entry: id, model, action, trace });
+					}
+					events.push({ ...base, id: invocation, kind: action.kind, label: action.label, state: "invoked",
 						origin: "agent", level: "invoked", model, link, related: [id], details: action.operation && !action.label.includes(" · ") ? [`Operation: ${action.operation}`] : [] });
 				}
 			} else if (message?.role === "toolResult" && typeof message.toolName === "string" && typeof message.toolCallId === "string") {
 				const name = message.toolName, callId = message.toolCallId;
 				if (!Object.hasOwn(toolKinds, name)) continue;
 				const link = opaqueRef("call", callId);
-				if (!link || settled.has(callId)) continue;
+				if (!link || reused.has(callId)) continue;
 				const candidate = calls.get(callId);
 				const call = candidate?.name === name ? candidate : undefined;
 				const details = object(message.details);
@@ -632,7 +823,6 @@ export function journalProjection(branch: readonly SessionEntry[], session: stri
 					}
 					continue;
 				}
-				settled.add(callId);
 				calls.delete(callId);
 				const project = name === "research_project" || name === "research_lookup";
 				const payload = project || name === "research_view" || name === "clm_packet" ? resultText(message.content) : undefined;
@@ -640,8 +830,12 @@ export function journalProjection(branch: readonly SessionEntry[], session: stri
 				const receipt = toolReceipt(name, action, message, body);
 				const origin = direct ? "user" : "agent";
 				const attribution = { origin, actor: direct ? "User" : actor, model: call?.model } as const;
+				const trace = call?.trace;
+				const research = trace?.segment === segment && message.isError === false && message.attribution !== "user"
+					? researchReceipt(action, body, callId) : undefined;
 				events.push({ ...base, ...attribution, ...receipt, kind: action.kind, label: action.label, link: call?.entry ?? link,
-					related: [link, ...(receipt.related ?? [])] });
+					related: [link, ...(receipt.related ?? [])],
+					...(research && trace ? { research: { ...research, invocation: trace.invocation, previous: trace.previous } } : {}) });
 				if (call && message.isError === false && (action.operation === "claim" || action.operation === "restore")) {
 					const carry = taskCarry(body, payload);
 					if (carry) events.push({ ...base, ...attribution, ...carry, id: `${id}:carry`, kind: "context", label: "Task evidence Carry",

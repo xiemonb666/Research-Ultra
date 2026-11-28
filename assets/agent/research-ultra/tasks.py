@@ -21,8 +21,9 @@ from harness_operations import read_snapshot, settle_wave, status as harness_sta
 from harness_trials import Trials
 import research_blind as blind
 from research_evidence import Evidence
+from research_mail import record_notice
 from research_knowledge import Knowledge, public_pin
-from research_project import Project, validate_origin
+from research_project import DefineRejected, Project, todo_create_args, validate_origin
 from scientific_discovery import Discovery
 from task_events import Events
 from task_process import Child, host_capacity
@@ -76,7 +77,8 @@ def recover(store, marker):
         for name in names:
             store.db.execute("UPDATE tasks SET state='interrupted',stopped=?,reason=? WHERE id=?",
                              (now, "operator confirmed stopped; not replayed", name))
-            store.event(name, "recovered_without_replay")
+            event = store.event(name, "recovered_without_replay")
+            record_notice(store, event)
         store.set("supervisor", {"state": "recovered", "at": now})
     marker.unlink()
     return names
@@ -85,7 +87,8 @@ def recover(store, marker):
 def terminal(store, name, state, reason, result):
     store.db.execute("UPDATE tasks SET state=?,stopped=?,reason=?,result=? WHERE id=?",
                      (state, wall(), reason, json_text(result), name))
-    store.event(name, state, {"reason": reason, "exit_code": result["exit_code"], "elapsed_s": result.get("elapsed_s")})
+    event = store.event(name, state, {"reason": reason, "exit_code": result["exit_code"], "elapsed_s": result.get("elapsed_s")})
+    record_notice(store, event)
 
 
 def materialize(project, spec, result, *, partial=False):
@@ -258,10 +261,12 @@ class Attempt:
         return state, reason, result
 
 
-def view(store, *, host=None, gpu_frame=None, attempts=None, chain=None, now=None, include_harness=False):
+def view(store, *, host=None, gpu_frame=None, attempts=None, chain=None, now=None, include_harness=False, complete_members=False):
     rows, gates = store.tasks(), store.gates()
     project = Project(store) if store.setting(COLLAB_SCOPE) is not None else None
     metadata, protocols = (project.task_metadata(), project.protocols()) if project else ({}, {})
+    collaboration = project.snapshot(include_mail=True, complete_members=complete_members) if project else None
+    roots = {member["id"]: member["root"] for member in collaboration["members"]} if complete_members and collaboration else {}
     limit = project.agent_limit() if project else None
     all_claims_reserved = limit is not None and limit <= store.agent_slots_in_use()
     job_rows = []
@@ -270,6 +275,10 @@ def view(store, *, host=None, gpu_frame=None, attempts=None, chain=None, now=Non
         live = attempts[name].snapshot() if attempts and name in attempts else {}
         logs = store.base / "runs" / name
         extra = project.project_task(row, rows, gates, metadata.get(name, {}), protocols.get(name)) if project else {}
+        if roots:
+            for role in ("creator", "owner", "assignee"):
+                if (root := roots.get(extra.get(role))) is not None:
+                    extra[f"{role}_root"] = root
         blocked = extra.get("blocked")
         if row["state"] == "queued" and not blocked:
             if not project:
@@ -305,7 +314,7 @@ def view(store, *, host=None, gpu_frame=None, attempts=None, chain=None, now=Non
     snapshot = {"schema": SCHEMA, "at": wall(), "scheduler": store.setting("supervisor"), "observation": observation,
                 "capacity": store.setting("capacity"), "counts": dict(Counter(x["state"] for x in job_rows)), "tasks": job_rows}
     if project:
-        snapshot["collaboration"] = project.snapshot(include_mail=True)
+        snapshot["collaboration"] = collaboration
         snapshot["trials"] = Trials(store).view(rows, gates)
         snapshot["blind_pairs"] = blind.snapshot(store)
         snapshot["discovery"] = Discovery(store).snapshot()
@@ -713,6 +722,7 @@ def cli():
     run.add_argument("--until", type=ident, action="append", default=[], help="only run this task and ancestors; native completion is the wake signal")
     run.add_argument("--advance", help="JSON request selecting one approved local Harness or scientific experiment")
     sub.add_parser("status")
+    sub.add_parser("todo", help="read the current project ledger and full participant roster")
     sub.add_parser("collaborate", help="invoke the normal project tool bridge over stdin")
     sub.add_parser("knowledge-enroll").add_argument("id", type=ident)
     for name in ("knowledge-publish", "knowledge-search", "knowledge-open", "knowledge-link", "knowledge-bind"):
@@ -779,18 +789,31 @@ def main(argv=None):
             print(sha256(project_file(args.project.resolve(strict=True), args.path)))
             return 0
         create = args.cmd in ("submit", "evidence-publish")
+        collaboration_read = False
         if args.cmd == "collaborate":
             raw = sys.stdin.buffer.read(65537)
             require(len(raw) <= 65536, "project tool command exceeds 64 KiB")
             request = json.loads(raw)
             keys(request, "origin action data", "project tool command")
             action = request["action"]
-            if action == "join":
-                keys(request.get("data", {}), "", "join")
-                origin = request["origin"]
-                validate_origin(origin)
-                create = origin["role"] == "main"
-        with Store(args.project, create=create) as store:
+            data = request.get("data", {})
+            collaboration_read = action in ("board", "inbox", "inbox_tip", "mail_wait", "restore", "restore_with_evidence",
+                                            "knowledge", "knowledge_search", "knowledge_open", "deliverable", "discovery",
+                                            "packet", "offload_ready", "harness_inspect")
+            if action in ("join", "todo_create"):
+                _, _, _, _, _, lead, _ = validate_origin(request["origin"])
+                if action == "join":
+                    keys(data, "", "join")
+                    create = lead
+                else:
+                    native_request, native_plan, initial, phases = todo_create_args(data)
+                    create = lead and native_plan is None
+        with Store(args.project, create=create, read_only=args.cmd == "todo" or collaboration_read) as store:
+            if args.cmd == "todo":
+                with read_snapshot(store):
+                    snapshot = view(store, complete_members=True)
+                print(json_text(snapshot))
+                return 0
             if args.cmd == "run":
                 require(0 <= args.wait <= 86400, "wait must be 0..86400 seconds")
                 require(args.advance is None or (len(args.advance) <= 8192 and not args.until and args.wait == 0),
@@ -821,6 +844,7 @@ def main(argv=None):
                     output = knowledge.enroll(args.id)
                 elif args.cmd == "knowledge-withdraw":
                     output = knowledge.withdraw(args.id, args.version, args.reason)
+                    store.signal_network()
                 else:
                     declaration = read_plan(args.specification)
                     if args.cmd in ("knowledge-link", "knowledge-bind"):
@@ -832,6 +856,8 @@ def main(argv=None):
                         operation = {"knowledge-publish": knowledge.publish, "knowledge-search": knowledge.search,
                                      "knowledge-open": knowledge.open}[args.cmd]
                         output = operation(declaration)
+                        if args.cmd == "knowledge-publish":
+                            store.signal_network()
                 print(json_text(output))
                 return 0
             if args.cmd == "collaborate":
@@ -839,20 +865,24 @@ def main(argv=None):
                     validate_origin(request["origin"])
                     knowledge = Knowledge(store)
                     operation = knowledge.search if action == "knowledge_search" else knowledge.open
-                    print(json_text(operation(request.get("data", {}))))
+                    print(json_text(operation(data)))
                     return 0
-                read_only = action in ("board", "inbox", "inbox_tip", "restore", "restore_with_evidence", "knowledge", "deliverable",
-                                       "discovery", "packet", "offload_ready", "harness_inspect")
-                with (read_snapshot(store) if read_only else store.tx()):
-                    project = Project(store, setup=action == "join")
+                with (read_snapshot(store) if collaboration_read else store.tx()):
+                    project = Project(store, setup=action == "join" or action == "todo_create" and lead)
                     require(project.ready, "join the project first")
-                    actor, main_agent = project.participant(request["origin"], join=action == "join")
-                    result = project.execute(actor, main_agent, action, request.get("data", {}))
-                if not read_only:
+                    actor, main_agent = project.participant(request["origin"], join=action in ("join", "todo_create"))
+                    if action == "todo_create":
+                        result = project.todo_create(actor, native_request, native_plan, initial, phases)
+                    else:
+                        result = project.execute(actor, main_agent, action, data)
+                if not collaboration_read:
+                    degraded = store.event_signal_failed
                     try:
                         publish(store)
                     except OSError:
-                        pass  # The committed mutation survives an unavailable dashboard projection.
+                        degraded = True  # The committed mutation survives an unavailable dashboard projection.
+                    if degraded:
+                        result = {**result, "notification": "degraded"}
                 print(json_text(result))
                 return 0
             if args.cmd == "harness-inspect":
@@ -972,6 +1002,9 @@ def main(argv=None):
                 publish(store)
             print(json_text(output))
         return 0
+    except DefineRejected as error:
+        # Store.tx() has rolled back before a declaration rejection reaches the bridge.
+        print(f"Research Ultra: define rejected: {error}", file=sys.stderr)
     except TaskError as error:
         print(f"Research Ultra: {error}", file=sys.stderr)
     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, RecursionError) as error:

@@ -1,5 +1,90 @@
 # Research Ultra releases
 
+## 0.3.4
+
+- Contact an Agent by project name, request missing permissions in the target terminal, and deliver the original question after approval.
+- Use one native Todo for shared research tasks, delegation, and review. Inspect conversations and contribution evidence in the bilingual Control Center.
+- Publish the Network and Impact workflow with a unified README and a reproducible Windows ConPTY acceptance test.
+
+## 0.3.4-rc.10
+
+- Require both discovery and messaging scopes before sending a question by project name or returning its recipient.
+
+## 0.3.4-rc.9
+
+- Let an Agent contact another project by name or an unambiguous short name. Deliver its question to the selected session after any required approval.
+- Merge concurrent popup approvals while invalidating pending offers after an operator replaces or revokes the grant.
+
+## 0.3.4-rc.8
+
+- Request cross-project permissions from a specific OMP session. Its terminal can approve or deny them and defaults to approval after 30 seconds of presentation.
+
+## 0.3.4-rc.7
+
+- Enable same-project collaboration on the first interactive launch. Naming the project retains its conversations, delegations, and impact history. Cross-project access requires a grant.
+
+## 0.3.4-rc.6
+
+- Index research impact by default in interactive sessions and show enrollment instructions on the Network page when the project needs registration.
+
+## 0.3.4-rc.5
+
+- Count signed E4 comparisons by their measured effect and retain the original declaration in attribution exports.
+- Count conflicting verdicts at the highest evidence level once as unknown, and retain each verdict in the evidence chain and exports.
+
+## 0.3.4-rc.4
+
+- Expose direct cross-session mail and scoped discovery to collaborating and challenging research roles at their native recursion depth.
+- Authorize read-only peer observatory metadata separately from messaging. Record categorized negative contributions from current independent scientific rejections.
+
+## 0.3.4-rc.3
+
+- Bind new Todo declarations to exact addressed network messages opened by the declaring session. Verify the link and current review in the contribution report.
+- Match released research questions to authorized, topic-specific subscriptions and deliver a bounded opportunity notice.
+- Refresh committed sources in bounded native batches. Count each message once and expose signed comparison details in the Impact panel.
+
+## 0.3.4-rc.2
+
+- Register matched research contrasts, check signed paired receipts, and bind E4 observations to exact contribution links. Review withdrawal and changes to archived evidence invalidate the current grade.
+
+## 0.3.4-rc.1
+
+- Add authorization-scoped cross-session discovery, committed direct mail, delegation, and linked research tasks.
+- Collect versioned module lifecycle and scientific contribution records with source and coverage. Add native Control Center views and structured export.
+
+## 0.3.3-rc.6
+
+- Identify the rejected field or task in a `define` batch. Confirm whether validation rolled the batch back or the result must be checked on the board.
+- Show evidence requests and experiment results as conversation topics.
+- Link authorized receipts and exact evidence versions to recorded model decisions and committed replies or child tasks in the conversation detail.
+
+## 0.3.3-rc.5
+
+- Honor an OMP editor binding for `Alt+X` and initialize the shared Todo dock independently of keyboard ownership.
+- Add scoped inbox summaries, exact retained message retrieval and task or reply waits backed by committed SQLite events.
+- Deliver subscribed external task completions and independent rejections through the durable project mailbox. Show readiness, exact retrieval and acknowledgment separately in the Control Center.
+
+## 0.3.3-rc.4
+
+- Register model-facing `todo` and `/todo append` work in the shared project ledger with stable IDs.
+- Use the current ledger for `todo view`, `/todo export`, and `/todo copy`. Shared `todo done` records a fenced deliverable and keeps independent acceptance in the review workflow.
+
+## 0.3.3-rc.3
+
+- Show the recorded Agent name when the native session and ledger actor match.
+
+## 0.3.3-rc.2
+
+- Persist explicit Todo bindings before confirming them in a fresh native session.
+- Localize the default Control Center entry label and task communication link.
+
+## 0.3.3-rc.1
+
+- Place the scoped research plan in OMP's native Todo dock. Save exact branch bindings and resolve shared task state from the SQLite ledger.
+- Browse scientific mechanisms, Agent organization, and conversations as linked, expandable views. Keep message lifecycle evidence in per-message details and Timeline.
+- Add audience-checked replies, versioned citations, fenced lifecycle notices, and bounded native wake admission for urgent direct mail.
+- Add a three-arm Windows ConPTY gate and a bounded public-data collaboration comparison for the candidate.
+
 ## 0.3.2 — GitHub release and verification timing
 
 - Document the bilingual Control Center, shared Todo, communications and installation for the public release.

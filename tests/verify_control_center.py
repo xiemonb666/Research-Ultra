@@ -548,6 +548,12 @@ def main():
             terminal.type("\x1bx")
             terminal.wait(lambda: not terminal.screen.alternate and "Release safety confirmation" in terminal.visible,
                           "Alt+X restores the native confirmation")
+            terminal.type("\x1b[120;3u")
+            terminal.wait(lambda: terminal.screen.alternate and "CONTROL CENTER" in terminal.visible,
+                          "CSI-u Alt+X opens from the restored native confirmation")
+            terminal.type("\x1b[120;3u")
+            terminal.wait(lambda: not terminal.screen.alternate and "Release safety confirmation" in terminal.visible,
+                          "CSI-u Alt+X restores the native confirmation")
             terminal.type("\x1b")
             answer = Path(str(receipt) + ".answer")
             terminal.wait(answer.is_file, "native confirmation settled")
@@ -624,25 +630,28 @@ def main():
                 {"id": "theory-proof", "title": "Shared Δ check", "work": work, "parent": "theory-phase"}])
             assert collaborate(nested, "board", task="theory-proof")["tasks"][0]["work"] == work
             claim = collaborate(peer, "claim", task="theory-proof")
-            message = collaborate(peer, "send", to=recipient, key="control-chat", task="theory-proof", topic="falsification",
+            message = collaborate(peer, "send", to=recipient, key="control-chat", task="theory-proof", topic="evidence_request",
                                   visibility="operator", text="反证：需保留 193 mm Δ control.")
             assert message["recipients"] == [recipient]
             assert collaborate(nested, "ack", messages=[message["message"]])["acked"] == [message["message"]]
-            terminal.see("RU shared Todo")
+            terminal.see("TODO · Current research plan")
             terminal.see("0-Calibrate")
-            terminal.type("/todo append Theory Shared Δ check\r")
-            terminal.see("Appended to Theory")
+            terminal.type('/todo append Theory "Check the control shelf"\r')
+            terminal.see("Created @todo-task-")
+            terminal.type("/todo focus theory-phase\r")
+            terminal.see("Selected plan theory-phase")
             terminal.type("/todo expand\r")
-            terminal.see("Shared Δ check")
+            terminal.wait(lambda: sum("TODO · Current research plan" in row for row in terminal.screen.display) == 1
+                          and any("Shared Δ check" in row and "0-Calibrate" in row for row in terminal.screen.display)
+                          and "RU shared Todo" not in terminal.visible, "one native dock with the shared owner row")
             if args.screens:
                 capture(terminal, args.screens / "control-center-shared-todo-native.png")
             terminal.type("/research communication\r")
-            terminal.see("Mailbox acknowledgment")
-            terminal.see("messages_acknowledged")
+            terminal.wait(lambda: "0-Calibrate" in terminal.visible and "0.0-Challenge" in terminal.visible
+                          and "193 mm Δ control" in terminal.visible
+                          and "evidence request" in terminal.visible.casefold().replace("_", " "),
+                          "conversation shows the route, topic, and excerpt")
             assert "message_read" not in terminal.visible
-            terminal.type("/state:message_committed route:direct\r\r")
-            terminal.see("反证：需保留 193 mm Δ control.")
-            terminal.see("Topic: falsification")
             if args.screens:
                 capture(terminal, args.screens / "control-center-communication.png")
             terminal.type("q")
@@ -652,7 +661,7 @@ def main():
             task = collaborate(nested, "board", task="theory-proof")["tasks"][0]
             assert (task["owner"], task["fence"], task["state"]) == (owner, claim["fence"], "claimed")
             assert len(OfflineModel.hits) == 1, OfflineModel.hits
-            print("PASS: the native phase plan and live shared tree coexist. An authorized peer message is visible and ack does not imply read.")
+            print("PASS: one Todo dock, exact recorded ownership, and authorized peer conversation with separate acknowledgment.")
             terminal.type("/quit\r")
         finally:
             terminal.close()
@@ -665,15 +674,22 @@ def main():
         collision = Terminal(command, empty, no_lab)
         try:
             collision.see("/research open", timeout=12)
+            # Restart the same installed Center and profile after OMP recorded its startup verdict.
+            collision.type("/todo focus auto\r")
+            collision.see("Selected plan auto")
             collision.type("reserved draft")
             collision.see("reserved draft")
             collision.type("\x1bx!")
             collision.see("reserved draf!t")
             assert not collision.screen.alternate
+            collision.type("\x1b[120;3u?")
+            collision.see("reserved draf?!t")
+            assert not collision.screen.alternate
             collision.type("\x1b[F\x15/research help\r")
             collision.see("Keyboard")
             collision.type("i")
-            collision.see("Agent collaboration · Installed · Enabled · Unobserved")
+            collision.wait(lambda: "Agent collaboration" in collision.visible and "Unobserved" in collision.visible,
+                           "a fresh session has no recorded scientific operation")
             if args.screens:
                 capture(collision, args.screens / "control-center-empty-activity.png")
             collision.type("h")
@@ -706,7 +722,7 @@ def main():
         finally:
             collision.close()
         assert keybindings.read_text(encoding="utf-8") == "tui.editor.cursorLeft: [left, alt+x]\n"
-        print("PASS: OMP's remapped Alt+X still edits the draft, and /research help opens the fullscreen dashboard.")
+        print("PASS: warm-start /todo interception, both remapped Alt+X encodings edit the draft, and /research help opens.")
         print("PASS: startup metadata stayed out of scientific activity. The current main branch exposed the delivered Advisor fixture without another request.")
 
         if previous is not None and tuple(map(int, previous.split("-", 1)[0].split("."))) >= (0, 2, 0):

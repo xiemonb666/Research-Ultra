@@ -2,10 +2,12 @@ import type { ExtensionUiHost } from "@oh-my-pi/pi-coding-agent";
 import { type KeyEvent, type PasteEvent, signal, UiNode } from "@oh-my-pi/pi-tui";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { replaceTabs, truncate, visibleWidth, wrap, wrapChars } from "@oh-my-pi/pi-tui/text/width";
-import { eventText, term, tr } from "./control_center_i18n";
+import { eventText, language, term, tr } from "./control_center_i18n";
+import { IMPACT_FIELDS, impactModuleQuery, type ObservatoryView } from "./control_center_observatory";
 import { DAY, EVENT_FACETS, filterEvents, HOUR, type Observation } from "./control_center_observation";
+import type { PanelBrowser, PanelItem } from "./control_center_panels";
 
-export const PAGES = ["Overview", "Team", "Usage", "Work", "Project", "Health", "Context", "Memory", "Harness", "Timeline", "Intelligence", "Communication", "Hardware"] as const;
+export const PAGES = ["Overview", "Team", "Usage", "Work", "Project", "Health", "Context", "Memory", "Harness", "Timeline", "Intelligence", "Communication", "Hardware", "Network", "Impact"] as const;
 export type Page = (typeof PAGES)[number];
 export type Tone = "accent" | "success" | "warning" | "error" | "dim";
 export interface Row { text: string; tone?: Tone; raw?: boolean }
@@ -14,6 +16,7 @@ export interface Frame {
 	note: string;
 	sections: Section[];
 	events?: readonly Observation[];
+	browser?: PanelBrowser;
 	coverage?: string;
 	/** The current project first, followed by explicitly authorized projects. */
 	scopes?: readonly { id: string; title: string }[];
@@ -42,8 +45,8 @@ function sectionRows(section: Section, width: number): Span[][] {
 	return rows;
 }
 
-function bodyRows(sections: Section[], width: number): Span[][] {
-	if (width < 96 || sections.length < 2) return sections.flatMap(section => sectionRows(section, width));
+function bodyRows(sections: Section[], width: number, stacked = false): Span[][] {
+	if (stacked || width < 96 || sections.length < 2) return sections.flatMap(section => sectionRows(section, width));
 	const leftWidth = Math.floor((width - 3) / 2);
 	const rightWidth = width - 3 - leftWidth;
 	const left = sectionRows(sections[0], leftWidth);
@@ -59,7 +62,7 @@ function bodyRows(sections: Section[], width: number): Span[][] {
 	});
 }
 
-const keysByPage = ["1", "2", "3", "4", "5", "6", "c", "m", "h", "e", "i", "a", "g"];
+const keysByPage = ["1", "2", "3", "4", "5", "6", "c", "m", "h", "e", "i", "a", "g", "n", "f"];
 const pageIds = PAGES.map(name => name.toLowerCase()).join(" ");
 const facetNames = EVENT_FACETS.join(" ");
 const ranges = [
@@ -76,10 +79,13 @@ function panelText(shortcut?: string) {
 	const helpSections: Section[] = [{ title: tr("Keyboard"), rows: [
 		{ text: tr("← / → or Tab  Change tabs · 1–6  Jump to original tabs") },
 		{ text: tr("c Context · m Memory · h Harness · e Timeline · g Hardware · i Intelligence · a Communication") },
+		{ text: tr("n Network · f Impact") },
 		{ text: tr("↑ / ↓  Scroll · PgUp / PgDn  Page · Home / End  First / last line") },
 		{ text: tr("7 / 8  Select a project task on Work") },
-		{ text: tr("Work: f focus · x collapse · b group by Agent or phase · d detail") },
+		{ text: language() === "zh-CN" ? "浏览树和对话：↑↓ 或 j/k 选择 · Enter 展开 · d 详情 · / 搜索 · t 任务 · l 时间线 · o Agent · p 对话"
+			: "Trees and conversations: ↑↓ or j/k select · Enter expand · d detail · / search · t task · l timeline · o agent · p conversation" },
 		{ text: tr("Timeline: / filter · s scope · w range · j/k select · Enter detail · l related · b back") },
+		{ text: tr("Impact: / filter · l events or provenance · b back") },
 		{ text: tr("s  Session tree · current project with history · authorized projects when available") },
 		{ text: tr`Filter fields: ${facetNames}` },
 		{ text: tr`Use recorded IDs, e.g. ${"kind:model agent:advisor model:astra"}. ${"field:*"} matches any recorded value.` },
@@ -110,15 +116,15 @@ interface PanelOptions {
 	shortcut?: string;
 	initial: Page;
 	initialTask?: string;
+	initialHistory?: boolean;
 	help: boolean;
 	signal: AbortSignal;
 	close: () => void;
 	unavailable: () => void;
 	changeLanguage: () => void;
 	read: (page: Page, selected?: string) => Frame;
-	refresh: (page: Page, force: boolean, selected?: string) => void;
+	refresh: (page: Page, force: boolean, selected?: string, view?: ObservatoryView) => void;
 	taskIds: () => readonly string[];
-	todoControl?: (action: string, selected?: string) => string | undefined;
 }
 
 export function createPanel(host: ExtensionUiHost, options: PanelOptions) {
@@ -138,8 +144,15 @@ export function createPanel(host: ExtensionUiHost, options: PanelOptions) {
 		return mode === "authorized" && (frame.scopes?.length ?? 0) < 2 ? "project" : mode;
 	};
 	const timelinePage = PAGES.indexOf("Timeline");
-	const communicationPage = PAGES.indexOf("Communication");
-	const eventPage = () => page() === timelinePage || page() === communicationPage;
+	const eventPage = () => page() === timelinePage;
+	const browserPage = () => content().browser !== undefined;
+	const browserChoice = signal<string | undefined>(options.initialTask ? `task:${options.initialTask}` : options.initialHistory ? "history" : undefined);
+	const browserQuery = signal(options.initialTask ? `task:${options.initialTask}` : "");
+	const browserDetail = signal(Boolean(options.initialTask));
+	const branchOverrides = signal<ReadonlyMap<string, boolean>>(new Map(options.initialHistory ? [[`${PAGES.indexOf("Work")}:history`, true]] : []));
+	let browserRows: { row: PanelItem; depth: number; children: boolean; open: boolean }[] = [];
+	let browserPosition = 0;
+	let returnPage: number | undefined;
 	let filtered: Observation[] = [];
 	const selection = signal<string | undefined>(undefined);
 	let position = 0;
@@ -147,16 +160,28 @@ export function createPanel(host: ExtensionUiHost, options: PanelOptions) {
 	let eventCache: { frame: Frame; query: string; scope: EventScope; range: number; rows: Observation[] } | undefined;
 	const PAGE_EVENTS = 10;
 	let selected = options.initialTask;
+	let savedWork: { task?: string; choice?: string; query: string; detail: boolean; offset: number } | undefined;
+	let impactEvents = false;
+	let impactChain: string | undefined;
+	let impactModule: string | undefined;
+	let impactReportQuery = "";
 	let force = true;
 	let maxOffset = 0;
 	let pageHeight = 1;
 	let cachedBody: { sections: Section[]; width: number; rows: Span[][] } | undefined;
+	const networkView = { page: "Network" } as const;
+	function sourceView(route: Page): ObservatoryView | undefined {
+		if (showingHelp()) return;
+		if (route === "Network") return networkView;
+		if (route === "Impact") return { page: route, query: browserQuery(), events: impactEvents, chain: impactChain };
+		if (route === "Work" && browserDetail() && selected) return { page: route, task: selected };
+	}
 
 	const sample = () => {
 		if (options.signal.aborted || (paused() && !force)) return;
 		const route = PAGES[page()];
 		try {
-			options.refresh(route, force, selected);
+			options.refresh(route, force, selected, sourceView(route));
 			content.set(options.read(route, selected));
 			force = false;
 		} catch {
@@ -168,14 +193,31 @@ export function createPanel(host: ExtensionUiHost, options: PanelOptions) {
 		queueMicrotask(sample);
 	};
 	const selectPage = (index: number) => {
-		page.set(index);
-		offset.set(0);
+		if (index !== page()) {
+			if (PAGES[page()] === "Work") {
+				savedWork = { task: selected, choice: browserChoice(), query: browserQuery(), detail: browserDetail(), offset: offset() };
+			}
+			const work = PAGES[index] === "Work" ? savedWork : undefined;
+			impactEvents = false;
+			impactChain = undefined;
+			impactModule = undefined;
+			impactReportQuery = "";
+			browserRows = [];
+			browserPosition = 0;
+			page.set(index);
+			offset.set(work?.offset ?? 0);
+			browserChoice.set(work?.choice);
+			browserDetail.set(work?.detail ?? false);
+			browserQuery.set(work?.query ?? "");
+			if (work) selected = work.task;
+		}
 		showingHelp.set(false);
 		refresh();
 	};
 	const scroll = (line: number) => offset.set(Math.max(0, Math.min(maxOffset, line)));
 	const appendDraft = (input: string, text: string) => {
-		if (text && input.length + text.length <= 100 && !/[\p{Cc}\p{Cs}]/u.test(text)) draft.set(input + text);
+		const limit = PAGES[page()] === "Impact" ? 512 : 100;
+		if (text && input.length + text.length <= limit && !/[\p{Cc}\p{Cs}]/u.test(text)) draft.set(input + text);
 	};
 
 	function setQuery(value: string) {
@@ -193,8 +235,7 @@ export function createPanel(host: ExtensionUiHost, options: PanelOptions) {
 		if (eventCache?.frame !== frame || eventCache.query !== value || eventCache.scope !== scope || eventCache.range !== range) {
 			const allowed = scope === "authorized" ? new Set(projects.map(project => project.id)) : undefined;
 			const project = projects[0]?.id;
-			const events = frame.events?.filter(event => (page() !== communicationPage || event.kind === "communication")
-				&& (event.project === undefined || event.project === project || allowed?.has(event.project))) ?? [];
+			const events = frame.events?.filter(event => event.project === undefined || event.project === project || allowed?.has(event.project)) ?? [];
 			eventCache = { frame, query: value, scope, range,
 				rows: filterEvents(events, { query: value, currentOnly: scope === "session", since: Date.now() - ranges[range].duration }) };
 		}
@@ -264,6 +305,170 @@ export function createPanel(host: ExtensionUiHost, options: PanelOptions) {
 		return [summary, { title: `${term(selected.kind)} · ${label}`, rows: detailRows }, list];
 	}
 
+	function browserSections(browser: PanelBrowser): Section[] {
+		const byId = new Map(browser.rows.map(row => [row.id, row]));
+		const children = new Map<string | undefined, PanelItem[]>();
+		const displayedQuery = browserQuery().trim();
+		const impact = PAGES[page()] === "Impact";
+		const queryText = impact ? "" : displayedQuery.toLowerCase();
+		const facet = /^(task|agent):([a-z0-9_-]+)$/u.exec(queryText);
+		const matched = new Set<string>();
+		if (queryText) for (const row of browser.rows) {
+			const matches = facet?.[1] === "task" ? row.task === facet[2] : facet?.[1] === "agent"
+				? row.agent === facet[2] || row.search?.split(/[\s:]+/u).includes(facet[2]!)
+				: [row.id, row.label, row.subtitle, row.task, row.agent, row.search].some(value => value?.toLowerCase().includes(queryText));
+			if (!matches) continue;
+			for (let current: PanelItem | undefined = row; current && !matched.has(current.id); current = current.parent ? byId.get(current.parent) : undefined) {
+				matched.add(current.id);
+			}
+		}
+		for (const item of browser.rows) {
+			if (queryText && !matched.has(item.id)) continue;
+			const parent = item.parent && byId.has(item.parent) ? item.parent : undefined;
+			let siblings = children.get(parent);
+			if (!siblings) children.set(parent, siblings = []);
+			siblings.push(item);
+		}
+		browserRows = [];
+		const pending = (children.get(undefined) ?? []).map(row => ({ row, depth: 0 })).reverse();
+		const seen = new Set<string>();
+		const overrides = branchOverrides();
+		while (pending.length) {
+			const { row, depth } = pending.pop()!;
+			if (seen.has(row.id)) continue;
+			seen.add(row.id);
+			const nested = children.get(row.id);
+			const open = nested !== undefined && (Boolean(queryText) || (overrides.get(`${page()}:${row.id}`) ?? row.initialOpen ?? false));
+			browserRows.push({ row, depth, children: nested !== undefined, open });
+			if (open && nested) for (let i = nested.length - 1; i >= 0; --i) pending.push({ row: nested[i]!, depth: depth + 1 });
+		}
+		browserPosition = Math.max(0, browserRows.findIndex(entry => entry.row.id === browserChoice()));
+		const selectedRow = browserRows[browserPosition]?.row;
+		const heading: Section[] = [...browser.sections];
+		const input = draft();
+		if (input !== undefined || displayedQuery && !impactChain) {
+			const rows: Row[] = [{ text: input === undefined ? displayedQuery : `${input}▏`, tone: "accent", raw: true }];
+			if (input !== undefined && impact) rows.push({ text: tr`Filter fields: ${IMPACT_FIELDS.join(" ")}`, tone: "dim" });
+			heading.push({ title: tr("Filter"), rows });
+		}
+		if (browserDetail() && selectedRow?.detail?.length) return [...heading, ...selectedRow.detail];
+		if (!browserRows.length && !browser.empty) return heading;
+		const first = Math.max(0, Math.min(browserPosition - 3, browserRows.length - 9));
+		const window = browserRows.slice(first, first + 9);
+		const lines: Row[] = [];
+		for (let i = 0; i < window.length; i++) {
+			const { row, depth, children, open } = window[i]!;
+			const marker = first + i === browserPosition ? "› " : "  ";
+			const indent = "  ".repeat(Math.min(depth, 4)) + (depth > 4 ? "… " : "");
+			lines.push({ text: `${marker}${indent}${children ? open ? "▾ " : "▸ " : depth ? "└ " : "  "}${row.label}`,
+				tone: first + i === browserPosition ? "accent" : row.tone, ...(row.wrapLabel ? { raw: true } : {}) });
+			if (row.subtitle) lines.push({ text: `    ${indent}${row.subtitle}`, tone: "dim", raw: row.wrapLabel });
+		}
+		return [...heading, { title: browser.hint, rows: lines.length ? lines : [{ text: browser.empty, tone: "dim" }] },
+			...(browserRows.length > window.length ? [{ title: tr`${first + 1}–${first + window.length} of ${browserRows.length}`, rows: [] }] : [])];
+	}
+
+	function openBrowserPage(next: Page, filter?: string, item?: string) {
+		returnPage = page();
+		selectPage(PAGES.indexOf(next));
+		if (filter) browserQuery.set(filter);
+		if (item) browserChoice.set(item);
+	}
+
+	function browserKey(chord: string): boolean {
+		const entry = browserRows[browserPosition];
+		if (chord === "/") { draft.set(browserQuery()); offset.set(0); return true; }
+		if (chord === "b" && browserDetail()) {
+			browserDetail.set(false);
+			offset.set(0);
+			if (PAGES[page()] === "Work") refresh();
+			return true;
+		}
+		if ((chord === "j" || chord === "k" || chord === "up" || chord === "down") && !browserDetail()) {
+			const index = Math.max(0, Math.min(browserRows.length - 1, browserPosition + (chord === "k" || chord === "up" ? -1 : 1)));
+			browserChoice.set(browserRows[index]?.row.id);
+			offset.set(0);
+			return true;
+		}
+		if (!entry) return false;
+		const { row } = entry;
+		if (chord === "d" || chord === "enter" && (!entry.children || browserDetail())) {
+			if (row.detail?.length || browserDetail()) {
+				const work = PAGES[page()] === "Work";
+				if (work && !browserDetail() && row.task) selected = row.task;
+				browserDetail.set(!browserDetail());
+				if (work) refresh();
+				offset.set(0);
+				return true;
+			}
+		}
+		if ((chord === "enter" || chord === "x") && entry.children) {
+			const next = new Map(branchOverrides());
+			next.set(`${page()}:${row.id}`, !entry.open);
+			branchOverrides.set(next);
+			return true;
+		}
+		if (chord === "t" && row.task && PAGES[page()] !== "Work") {
+			openBrowserPage("Work", `task:${row.task}`, `task:${row.task}`);
+			selected = row.task;
+			browserDetail.set(true);
+			return true;
+		}
+		if (chord === "o" && row.agent && PAGES[page()] !== "Team") { openBrowserPage("Team", `agent:${row.agent}`); return true; }
+		if (chord === "p" && PAGES[page()] !== "Communication") {
+			if (PAGES[page()] === "Work" && row.task) { openBrowserPage("Communication", `task:${row.task}`); return true; }
+			if (row.agent) { openBrowserPage("Communication", `agent:${row.agent}`); return true; }
+		}
+		if (chord === "l" && row.replyTo) {
+			const target = content().browser?.rows.find(item => item.id === row.replyTo);
+			if (!target) return false;
+			if (target.parent) branchOverrides.set(new Map(branchOverrides()).set(`${page()}:${target.parent}`, true));
+			browserQuery.set("");
+			browserChoice.set(target.id);
+			browserDetail.set(true);
+			offset.set(0);
+			return true;
+		}
+		if (chord === "l" && row.timeline) {
+			backFromTimeline = page();
+			setQuery(row.timeline);
+			scopeMode.set("project");
+			selectPage(timelinePage);
+			return true;
+		}
+		return false;
+	}
+
+	function impactKey(chord: string): boolean {
+		if (chord === "b" && (impactChain || impactEvents && !browserDetail())) {
+			if (impactChain) impactChain = undefined;
+			else {
+				impactEvents = false;
+				browserQuery.set(impactReportQuery);
+				browserChoice.set(impactModule);
+			}
+			offset.set(0);
+			refresh();
+			return true;
+		}
+		if (chord !== "l" || impactChain) return false;
+		const id = browserRows[browserPosition]?.row.id;
+		if (id?.startsWith("impact-event:")) {
+			browserChoice.set(id);
+			impactChain = id.slice("impact-event:".length);
+		} else if (id === "impact-query" || id?.startsWith("impact-module:")) {
+			impactModule = id;
+			impactReportQuery = browserQuery();
+			if (id !== "impact-query") browserQuery.set(impactModuleQuery(impactReportQuery, id.slice("impact-module:".length)));
+			browserChoice.set(undefined);
+			impactEvents = true;
+		} else return false;
+		browserDetail.set(false);
+		offset.set(0);
+		refresh();
+		return true;
+	}
+
 	const node = new UiNode("col", {
 		onKey: (key: KeyEvent) => {
 			if (key.kind === "release") return true;
@@ -283,7 +488,19 @@ export function createPanel(host: ExtensionUiHost, options: PanelOptions) {
 			}
 			if (input !== undefined) {
 				if (chord === "escape") draft.set(undefined);
-				else if (chord === "enter") { setQuery(input); draft.set(undefined); }
+				else if (chord === "enter") {
+					const route = PAGES[page()];
+					if (route === "Impact" && !impactEvents) impactModule = browserRows[browserPosition]?.row.id;
+					if (browserPage()) { browserQuery.set(input); browserChoice.set(undefined); browserDetail.set(false); }
+					else setQuery(input);
+					draft.set(undefined);
+					if (route === "Impact") {
+						impactChain = undefined;
+						impactReportQuery = input;
+						impactEvents = true;
+					}
+					if (route === "Impact" || route === "Work") refresh();
+				}
 				else if (chord === "backspace") {
 					const last = filterGraphemes.segment(input).containing(input.length - 1);
 					if (last) draft.set(input.slice(0, last.index));
@@ -321,11 +538,20 @@ export function createPanel(host: ExtensionUiHost, options: PanelOptions) {
 					return true;
 				}
 			}
+			if (!showingHelp() && PAGES[page()] === "Impact" && impactKey(chord)) return true;
+			if (!showingHelp() && browserPage() && browserKey(chord)) return true;
+			if (!showingHelp() && chord === "b" && returnPage !== undefined) {
+				const previous = returnPage;
+				returnPage = undefined;
+				selectPage(previous);
+				return true;
+			}
 			if (chord === "escape" || chord === "q" || chord === options.shortcut) {
 				if (key.kind === "press") options.close();
 			} else if (chord === "?" && key.kind === "press") {
 				showingHelp.set(!showingHelp());
 				offset.set(0);
+				if (PAGES[page()] === "Work" || PAGES[page()] === "Network" || PAGES[page()] === "Impact") refresh();
 			} else if (chord === "space" && key.kind === "press") {
 				paused.set(!paused());
 				if (!paused()) refresh();
@@ -340,7 +566,7 @@ export function createPanel(host: ExtensionUiHost, options: PanelOptions) {
 			} else if ((chord === "t" && page() !== timelinePage) || (chord === "y" && PAGES[page()] === "Team")) {
 				const route = PAGES[page()];
 				backFromTimeline = page();
-				const task = route === "Work" ? selected ?? options.taskIds()[0] : route === "Communication" ? filtered[position]?.task : undefined;
+				const task = route === "Work" ? selected ?? options.taskIds()[0] : undefined;
 				setQuery(chord === "y" ? "kind:advisor" : task ? `task:${task}` : route === "Usage" ? "kind:model" : route === "Team" ? "kind:communication" :
 					route === "Memory" ? "kind:memory" : route === "Harness" ? "kind:harness" : route === "Context" ? "kind:context" : route === "Project" ? "kind:science" : "");
 				scopeMode.set(route === "Context" || chord === "y" ? "session" : "project");
@@ -351,15 +577,15 @@ export function createPanel(host: ExtensionUiHost, options: PanelOptions) {
 				scroll(Math.min(offset(), maxOffset) + (chord === "pageUp" ? -pageHeight : pageHeight));
 			} else if (chord === "home" || chord === "end") {
 				scroll(chord === "home" ? 0 : maxOffset);
-			} else if (PAGES[page()] === "Work" && !showingHelp() && ["7", "8", "f", "x", "b", "d"].includes(chord)) {
-				if (options.todoControl && !["7", "8"].includes(chord)) selected = options.todoControl(chord, selected);
-				else {
-					const ids = options.taskIds();
-					if (ids.length) {
-						const current = Math.max(0, selected === undefined ? 0 : ids.indexOf(selected));
-						const step = chord === "8" ? 1 : ids.length - 1;
-						selected = ids[(current + step) % ids.length];
-					}
+			} else if (PAGES[page()] === "Work" && !showingHelp() && ["7", "8"].includes(chord)) {
+				const ids = options.taskIds();
+				if (ids.length) {
+					const current = Math.max(0, selected === undefined ? 0 : ids.indexOf(selected));
+					const step = chord === "8" ? 1 : ids.length - 1;
+					selected = ids[(current + step) % ids.length];
+					browserChoice.set(`task:${selected}`);
+					browserQuery.set(selected ?? "");
+					browserDetail.set(true);
 				}
 				offset.set(0);
 				refresh();
@@ -381,9 +607,10 @@ export function createPanel(host: ExtensionUiHost, options: PanelOptions) {
 			const frame = content();
 			const active = page();
 			const helpOpen = showingHelp();
-			const sections = helpOpen ? labels.helpSections : eventPage() ? eventSections(frame) : frame.sections;
+			const sections = helpOpen ? labels.helpSections : eventPage() ? eventSections(frame)
+				: frame.browser ? browserSections(frame.browser) : frame.sections;
 			if (cachedBody?.sections !== sections || cachedBody.width !== width) {
-				cachedBody = { sections, width, rows: bodyRows(sections, width) };
+				cachedBody = { sections, width, rows: bodyRows(sections, width, !helpOpen && frame.browser?.stacked === true) };
 			}
 			const body = cachedBody.rows;
 			const separators = rows >= 8;

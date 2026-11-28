@@ -6,8 +6,10 @@ import os
 import re
 import shutil
 import sqlite3
+import sys
+import tempfile
 import time
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path, PurePosixPath
 
@@ -16,6 +18,7 @@ from run import RUNTIME_ENV, RUN_ID, RunError, local_file, sha256, verify_receip
 
 SCHEMA = 1
 STATE_DIR = ".ru-tasks"
+EVENT_SIGNAL = "events.signal"
 MAX_TASKS = 512
 KEY = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,39}\Z")
 DIGEST = re.compile(r"[a-f0-9]{64}\Z")
@@ -24,6 +27,7 @@ DEP_KINDS = ("execution", "artifact", "receipt", *ATTESTATIONS)
 COLLAB_KIND = "research-agent"
 COLLAB_SCOPE = "collaboration_v1"
 KNOWLEDGE_ENV = "OMP_RU_KNOWLEDGE_DB"
+NETWORK_ENV = "OMP_RU_NETWORK_DB"
 SECRET = re.compile(r"(^|_)(TOKEN|SECRET|PASSWORD|API_KEY|CREDENTIAL)(_|$)", re.I)
 
 
@@ -228,6 +232,7 @@ def safe_env():
 class Store:
     def __init__(self, project, *, create=False, read_only=False):
         self.project = Path(project).resolve(strict=True)
+        self.read_only = read_only
         base = self.project / STATE_DIR
         require(base.resolve() == base and not base.is_junction(), "task directory is redirected")
         self.base = base
@@ -239,8 +244,13 @@ class Store:
             require(path.is_file(), "no tasks registered in this project")
         selection = os.environ.get(KNOWLEDGE_ENV)
         self.knowledge_path = Path(selection) if selection else None
+        selection = os.environ.get(NETWORK_ENV)
+        self.network_path = Path(selection) if selection else None
+        self._network_change = False
         self.knowledge_handle = None
         self.knowledge_sources = None
+        self._first_event = None
+        self.event_signal_failed = False
         self.db = sqlite3.connect(path.as_uri() + "?mode=ro" if read_only else path, uri=read_only,
                                   timeout=4, isolation_level=None)
         try:
@@ -266,6 +276,7 @@ class Store:
             collaboration = self.setting(COLLAB_SCOPE)
             self.collaboration = collaboration is not None
             self.shared_tasks = self.db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='ru_skb_tasks'").fetchone() is not None
+            self.network_tasks = self.db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='ru_network_tasks'").fetchone() is not None
             if collaboration is not None:
                 require(collaboration == fingerprint(os.path.normcase(str(self.project))),
                         "collaboration ledger belongs to a different checkout")
@@ -281,6 +292,7 @@ class Store:
 
     @contextmanager
     def tx(self):
+        require(not self.db.in_transaction, "nested task ledger transaction")
         if self.knowledge_path is not None and not self.collaboration:
             collaboration = self.setting(COLLAB_SCOPE)
             self.collaboration = collaboration is not None
@@ -298,9 +310,18 @@ class Store:
                 try:
                     if bank is not None and not self.shared_tasks:
                         self.shared_tasks = self.db.execute("SELECT 1 FROM sqlite_schema WHERE name='ru_skb_tasks' AND type='table'").fetchone() is not None
+                    if self.network_path is not None and not self.network_tasks:
+                        self.network_tasks = self.db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='ru_network_tasks'").fetchone() is not None
                     yield
+                    require(self.db.in_transaction, "task ledger transaction ended before commit")
                     if self.shared_tasks and bank is not None:
                         self.db.execute("DELETE FROM ru_skb_permits")
+                    if self.network_tasks:
+                        self.db.execute("DELETE FROM ru_network_permits")
+                    # The ledger is append-only. Check the first candidate against SQLite
+                    # because rolling back a savepoint can remove every insertion.
+                    notify = self._first_event is not None and self.db.execute(
+                        "SELECT 1 FROM events WHERE seq>=? LIMIT 1", (self._first_event,)).fetchone() is not None
                     self.db.commit()
                 except BaseException:
                     self.db.rollback()
@@ -308,7 +329,42 @@ class Store:
                         self.shared_tasks = self.db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='ru_skb_tasks'").fetchone() is not None
                     raise
             finally:
+                network_change, self._network_change = self._network_change, False
+                self._first_event = None
                 self.knowledge_handle = None
+        if notify:
+            self._signal_events()
+            if network_change:
+                self.signal_network()
+
+    def signal_network(self):
+        if self.network_path is None or not self.network_path.is_file():
+            return
+        try:
+            from research_network import reconcile_network
+            reconcile_network(self.network_path, self.knowledge_path, self.project)
+        except (OSError, ValueError, sqlite3.Error):
+            # The authoritative write has already committed. Reads and claims recheck the source.
+            with suppress(OSError, ValueError):
+                if sys.stderr is not None:
+                    print("Research Ultra: network notification unavailable after commit.", file=sys.stderr)
+
+    def _signal_events(self):
+        # The empty file carries no cursor. Only directory notification matters.
+        try:
+            fd, name = tempfile.mkstemp(prefix=".event-signal-", dir=self.base)
+            try:
+                os.close(fd)
+                os.replace(name, self.base / EVENT_SIGNAL)
+            except OSError:
+                with suppress(OSError):
+                    Path(name).unlink()
+                raise
+        except OSError:
+            self.event_signal_failed = True
+            with suppress(OSError, ValueError):
+                if sys.stderr is not None:
+                    print("Research Ultra: event notification unavailable after commit. The SQLite ledger has the result.", file=sys.stderr)
 
     def setting(self, key):
         row = self.db.execute("SELECT data FROM settings WHERE key=?", (key,)).fetchone()
@@ -318,7 +374,15 @@ class Store:
         self.db.execute("INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET data=excluded.data", (key, json_text(value)))
 
     def event(self, task, name, data=None):
-        return self.db.execute("INSERT INTO events(at,task,name,data) VALUES(?,?,?,?)", (wall(), task, name, json_text(data))).lastrowid
+        require(self.db.in_transaction, "task audit events require the write transaction")
+        seq = self.db.execute("INSERT INTO events(at,task,name,data) VALUES(?,?,?,?)", (wall(), task, name, json_text(data))).lastrowid
+        if self.network_path is not None and name in (
+                "research_task_finish", "research_task_revised", "research_task_reopened", "research_task_cancel",
+                "gate_attested", "gate_revoked", "evidence_retired", "evidence_published", "succeeded", "failed"):
+            self._network_change = True
+        if self._first_event is None:
+            self._first_event = seq
+        return seq
 
     def tasks(self):
         out = {}
@@ -464,24 +528,52 @@ def bindings(store, row, rows, gates, *, verify=False, check_evidence=True, auth
         if name in visited:
             return visited[name]
         if evidence and (error := evidence.task_error(name, verify=verify)):
-            return None, error
-        value = {}
+            return None, error, False
+        local = (store.db.execute("SELECT revision,request FROM ru_network_tasks WHERE task=?", (name,)).fetchone()
+                 if store.network_tasks else None)
+        if local is not None:
+            frontier = [dep["task"] for dep in item["spec"]["deps"]]
+            seen = set()
+            while frontier:
+                ancestor = frontier.pop()
+                if ancestor in seen:
+                    continue
+                seen.add(ancestor)
+                if store.db.execute("SELECT 1 FROM ru_network_tasks WHERE task=?", (ancestor,)).fetchone():
+                    return None, "declare cross-session prerequisites on the collaboration request", True
+                frontier.extend(dep["task"] for dep in rows[ancestor]["spec"]["deps"])
+        value, inherited = {}, False
         for dep in item["spec"]["deps"]:
             target = rows[dep["task"]]
             key = (dep["task"], dep["require"], dep.get("path"))
             if key not in checks:
                 checks[key] = gate_reason(store.project, target, dep, gates, verify=verify)
             if checks[key]:
-                return None, checks[key]
-            prior, error = check(target)
+                return None, checks[key], False
+            prior, error, upstream = check(target)
             if error or prior != target["result"]["bindings"]:
-                return None, error or f"dependency lineage changed: {target['id']}"
+                return None, error or f"dependency lineage changed: {target['id']}", False
+            inherited |= upstream
             mark = gates.get(key[:2])
             value[json_text(key)] = fingerprint([target["digest"], target["result"], mark])
-        visited[name] = (value, None)
+        if local is not None:
+            if store.network_path is None:
+                return None, "cross-session dependency requires the configured collaboration network", True
+            from network_task_binding import current_revision
+            from research_network import task_gate
+            revision = current_revision(store.db, name)
+            if local["revision"] != revision:
+                return None, "cross-session task revision changed", True
+            stamp, error = task_gate(store.network_path, store.knowledge_path, store.project, name, revision, local["request"])
+            if error or stamp is None:
+                return None, error or "cross-session dependency is unavailable", True
+            value["network"] = stamp
+        visited[name] = (value, None, local is not None or inherited)
         return visited[name]
 
-    result, error = check(row)
+    result, error, upstream = check(row)
+    if authorize and not error and upstream and not store.read_only and store.db.in_transaction and "network" in result:
+        store.db.execute("INSERT OR IGNORE INTO ru_network_permits SELECT task FROM ru_network_tasks WHERE task=?", (row["id"],))
     if authorize and not error and check_evidence and store.shared_tasks and store.knowledge_handle is not None:
         store.db.execute("INSERT OR IGNORE INTO ru_skb_permits SELECT task FROM ru_skb_tasks WHERE task=?", (row["id"],))
     return result, error
@@ -489,14 +581,17 @@ def bindings(store, row, rows, gates, *, verify=False, check_evidence=True, auth
 
 def attest(store, name, kind, path):
     from scientific_discovery import Discovery
+    from research_mail import record_notice
     discovery = Discovery(store)
     if path is None:
         with store.tx():
-            prior = store.gates().get((name, kind))
+            previous_gates = store.gates()
+            prior = previous_gates.get((name, kind))
             require(prior is not None, "nothing to revoke")
             discovery._preserve_reviews(name, kind, prior)
             store.db.execute("DELETE FROM gates WHERE task=? AND kind=?", (name, kind))
-            store.event(name, "gate_revoked", {"kind": kind, "sha256": prior["sha256"]})
+            event = store.event(name, "gate_revoked", {"kind": kind, "sha256": prior["sha256"]})
+            record_notice(store, event, prior_gates=previous_gates)
         return
     rows, gates = store.tasks(), store.gates()
     row = rows.get(name)
@@ -522,3 +617,4 @@ def attest(store, name, kind, path):
         discovery._preserve_reviews(name, kind, latest_gates.get((name, kind)), data)
         store.db.execute("INSERT INTO gates VALUES(?,?,?) ON CONFLICT(task,kind) DO UPDATE SET data=excluded.data",
                          (name, kind, json_text(data)))
+        record_notice(store, data["revision"], prior_gates=latest_gates)

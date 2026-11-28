@@ -53,6 +53,19 @@ test("journal binds only matching tool IDs and keeps command and mailbox bodies 
 	expect(JSON.stringify(events)).not.toMatch(/PRIVATE|opaque-|#9999|#8888/);
 });
 
+test("a wait receipt locates the event without claiming an exact mailbox read", () => {
+	const entries = branch([
+		assistant("start", [call("wait", "research_lookup", { operation: "wait", data: { task: "proof" } }),
+			call("exact", "research_lookup", { operation: "inbox", data: { message: 41 } })]),
+		result("ready", "wait", "research_lookup", { status: "ready", task: "proof", event: 23, messages: [41] }),
+		result("returned", "exact", "research_lookup", { message: { id: 41, task: "proof", body: secret } }),
+	]);
+	const events = journalProjection(entries, "session").events;
+	expect(events.find(e => e.state === "ready")).toMatchObject({ kind: "communication", task: "proof" });
+	expect(events.filter(e => e.state === "read").map(e => e.related)).toEqual([[alias("call", "exact"), "#41"]]);
+	expect(JSON.stringify(events)).not.toContain(secret);
+});
+
 test("project registration, Carry, RU-SKB and native Todo preserve only returned receipt facts", () => {
 	const packet = { status: "ready", records: [{ id: "control", version: 2, path: secret, text: secret }] };
 	const entries = branch([

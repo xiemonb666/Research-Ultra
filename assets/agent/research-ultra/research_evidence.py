@@ -250,8 +250,10 @@ class Evidence:
             if affected.rowcount or owner is not None:
                 self.store.event(task, "research_result_invalidated", {"evidence": name, "version": version,
                     "owner": owner[0] if owner else None, "active_claim": owner is not None})
-        self.store.event(None, "evidence_retired", {"evidence": name, "version": version, "reason": reason,
-                                                  "affected_tasks": consumers[:64], "consumers": len(consumers)})
+        event = self.store.event(None, "evidence_retired", {"evidence": name, "version": version, "reason": reason,
+                                                           "affected_tasks": consumers[:64], "consumers": len(consumers)})
+        from research_mail import record_notice
+        record_notice(self.store, event)
         return True
 
     def withdraw(self, name, version, reason):

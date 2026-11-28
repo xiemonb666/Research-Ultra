@@ -30,6 +30,8 @@ export interface Observation {
 	origin?: "agent" | "user" | "native" | "unknown";
 	route?: string;
 	topic?: string;
+	/** `accepted` preserves the legacy live receipt without inferring a dispatch mode. */
+	wake?: "durable_only" | "ineligible" | "coalesced" | "injected" | "woken" | "failed" | "accepted";
 	recipients?: readonly string[];
 	recipientDisplay?: readonly string[];
 	level?: "considered" | "invoked" | "executed" | "integrity" | "decision" | "verified" | "benefit";

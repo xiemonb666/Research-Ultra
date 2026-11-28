@@ -73,20 +73,38 @@ class ReleaseContract(unittest.TestCase):
             state = ru.install(root, ru.SOURCE)
             center = str(root / "versions" / state["active"] / "assets/agent/research-ultra/control_center.ts")
             collaboration = str(root / "versions" / state["active"] / "assets/agent/research-ultra/research_collaboration.ts")
-            for args in ([], ["--no-skills", "--no-session"], ["--no-tools"], ["--no-extensions"],
-                         ["--trusted-extension", "observer.ts"], ["--trusted-extension=observer.ts"], ["-p", "--mode=json"],
-                         ["--print"], ["--mode", "rpc"], ["--mode=rpc-ui"]):
+            impact = str(root / "versions" / state["active"] / "assets/agent/research-ultra/research_impact_runtime.ts")
+            bank = root / "collaboration.sqlite"
+            _, env = ru.invocation(root, state, [], network=False)
+            self.assertNotIn("OMP_RU_NETWORK_DB", env)
+            self.assertFalse(bank.exists())
+            for args in (["--no-tools"], ["--no-extensions"], ["--trusted-extension", "observer.ts"],
+                         ["--trusted-extension=observer.ts"], ["-p", "--mode=json"], ["--print"], ["--mode", "rpc"],
+                         ["--mode=rpc-ui"], [], ["--no-skills", "--no-session"]):
                 with self.subTest(args=args):
                     call, env = ru.invocation(root, state, args)
                     enabled = not args or args[0] == "--no-skills"
                     self.assertEqual(center in call, enabled)
+                    self.assertEqual("--ru-shared-todo-dock" in call, enabled)
                     self.assertEqual(collaboration in call, enabled)
+                    self.assertEqual(impact in call, enabled)
+                    self.assertEqual("OMP_RU_IMPACT_DB" in env, enabled)
+                    self.assertEqual("OMP_RU_NETWORK_DB" in env, enabled)
+                    self.assertEqual(bank.is_file(), enabled)
                     self.assertEqual(env.get("OMP_RU_RELEASE"), state["active"] if enabled else None)
             call, env = ru.invocation(root, state, [], control_center=False)
             self.assertNotIn(center, call)
-            self.assertNotIn("OMP_RU_RELEASE", env)
+            self.assertNotIn("--ru-shared-todo-dock", call)
+            self.assertIn(impact, call)
+            index = Path(env["OMP_RU_IMPACT_DB"])
+            self.assertFalse(index.exists())
+            sqlite3.connect(index).close()
+            call, env = ru.invocation(root, state, [], observatory=False)
+            self.assertNotIn(impact, call)
+            self.assertNotIn("OMP_RU_IMPACT_DB", env)
             call, env = ru.invocation(root, state, [], project_tools=False)
             self.assertNotIn(collaboration, call)
+            self.assertNotIn("OMP_RU_NETWORK_DB", env)
             self.assertNotIn("OMP_RU_PROJECT_ROOT", env)
 
     def test_launcher_binds_subdirectories_to_nearest_checkout_without_creating_tasks(self):

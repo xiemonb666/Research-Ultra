@@ -48,6 +48,8 @@ python -B $ru tasks log report stdout
 
 已有 Bash、Agent、科研脚本与远程结果：不填 `argv` 声明外部节点，`approve` 后用 `tasks adopt <id> <唯一原生或外部ID>` 登记**已知身份**，不会发起、抢占或终止它；有 GPU 时加每个 `--gpu <UUID>`。等原生完成后人工核对进程、产物和日志，`tasks finish-external <id>` / `--failed` 登记事实。需要先验保证资源时，在启动外部程序前由操作者单独核对；`adopt` 是保守会计，不是托管许可。用普通 OMP `/jobs`、`proc://`、`Alt+A`、`wait` 查在途任务；已经结束的旧任务尝试不以新的 ID 偷发。
 
+已验证的外部执行器可以在观察到真实进程退出并核对产物后调用同一个 `finish-external` 入口。已订阅的 Agent 可用 `research_lookup wait {task,kind:"task_completed",seconds:3600}` 等待普通外部节点，注册实验使用 `experiment_completed`。SQLite 提交后，文件系统信号只触发一次权威查询。等待前和退出等待时也查询账本。旧驱动、通知丢失或会话退出时，继续使用已持久化的信箱和版本化制品。等待由当前 OMP 会话的停机和运行上限约束。
+
 失败/超时保留退出状态、日志及落盘检查点（若已声明）。显式新 ID、新输出，使用已核对检查点作冻结输入，才续跑。不重新提交未知执行。Windows 由非继承的 Job Object 绑定启动及进程树，直到其清空才释放已知资源；不会用 GPU 采样 PID 杀进程。监督进程硬中断后留下工作站仲裁栅栏。先在原项目查原生 Job、操作系统及输出归属，确认旧进程树已停，才 `tasks recover --confirm-stopped`；未知任务变为中断、不重放。之后 `tasks run` 只推进未执行且仍有权的节点。Linux/macOS 可用普通新进程会话；没有声称 POSIX 脱离进程组的脚本得到 Windows 等价的保护。
 
 ## 资源与调度决策

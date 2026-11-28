@@ -21,7 +21,7 @@ from research_knowledge import Knowledge
 from harness_trials import Trials
 from research_project import Project
 from scientific_discovery import AXES, REVIEW_NAMESPACE, Discovery, paired_evidence
-from task_protocol import KNOWLEDGE_ENV, Store, TaskError, attest, fingerprint, json_text, sha256
+from task_protocol import KNOWLEDGE_ENV, MAX_TASKS, Store, TaskError, attest, fingerprint, json_text, sha256
 from tasks import Scheduler, external, view
 
 
@@ -56,6 +56,91 @@ class ProjectContract(unittest.TestCase):
     def run_tasks(self, *names, advance=None):
         with Store(self.project) as store:
             return Scheduler(store, self.root / "owned.json", "critical", 0, list(names), advance=advance).run()
+
+    def todo(self):
+        driver = [sys.executable, "-B", str(TOOLS / "tasks.py"), "--project", str(self.project), "todo"]
+        result = subprocess.run(driver, capture_output=True, encoding="utf-8", timeout=8)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+        return json.loads(result.stdout)
+
+    def test_todo_projects_full_inventory_and_current_roles(self):
+        self.origins.append({"session": "other", "root": "other", "native": "Main", "role": "main", "depth": 0})
+        other = self.op(3, "join")["actor"]
+        deps = [{"task": "recorded", "require": "execution"}]
+        self.op(0, "define", tasks=[{"id": "outline", "work": "Compare proofs", "group": True, "phase": "理论"},
+            {"id": "recorded", "work": "Record the baseline", "parent": "outline"},
+            {"id": "proof", "work": "Derive the bound", "parent": "outline", "deps": deps},
+            {"id": "replica", "work": "Check the negative control", "parent": "outline"}])
+        self.op(1, "finish", **self.op(1, "claim", task="recorded"), result="Baseline recorded.")
+        self.op(0, "assign", task="replica", expected=1, fence=0, to=self.members[2])
+        claim = self.op(1, "claim", task="proof")
+        before = next(row for row in self.todo()["tasks"] if row["id"] == "proof")
+        self.assertEqual((before["owner"], before["owner_root"]), (self.members[1], "root"))
+        self.op(1, "transfer", **claim, to=other)
+        with Store(self.project) as store:
+            missing = MAX_TASKS - len(store.tasks())
+            store.submit(self.plan(*({"id": f"job-{i}"} for i in range(missing))))
+            with store.tx():
+                project = Project(store)
+                recent = []
+                for i in range(65):
+                    session = f"session-{i}"
+                    actor, _ = project.participant(
+                        {"session": session, "root": "root", "native": f"Peer-{i}", "parent": "Main",
+                         "role": "research-challenger", "depth": 1}, join=True)
+                    recent.append(actor)
+
+        snapshot = self.todo()
+        self.assertEqual(snapshot["schema"], 1)
+        tasks = {row["id"]: row for row in snapshot["tasks"]}
+        self.assertEqual(len(tasks), MAX_TASKS)
+        self.assertEqual(tasks["outline"]["phase"], "理论")
+        proof = tasks["proof"]
+        self.assertEqual(proof, {**before, "owner": other, "owner_root": "other"})
+        self.assertGreater(proof["created"], 0)
+        self.assertEqual((proof["parent"], proof["deps"], proof["creator"], proof["creator_root"]),
+                         ("outline", deps, self.members[0], "root"))
+        replica = tasks["replica"]
+        self.assertEqual((replica["assignee"], replica["assignee_root"]), (self.members[2], "root"))
+        self.assertNotIn("owner", replica)
+        recorded = tasks["recorded"]
+        self.assertEqual((recorded["finisher"], recorded["review"]), (self.members[1], "delivered"))
+        self.assertNotIn("owner", recorded)
+        members = {member["id"]: member for member in snapshot["collaboration"]["members"]}
+        self.assertEqual(set(members), {*self.members, other, *recent})
+        self.assertEqual(members[self.members[2]], {"id": self.members[2], "native": "0.0-Solve", "parent": self.members[1],
+            "role": "research-collaborator", "depth": 2, "session": "nested", "root": "root"})
+
+    def test_todo_projects_revoked_lineage_without_writing(self):
+        self.op(0, "define", tasks=[{"id": "control", "work": "Measure the control", "spec": {"acceptance": "Verify the control"}},
+            {"id": "analysis", "work": "Compare outcomes", "deps": [{"task": "control", "require": "acceptance"}]}])
+        self.op(1, "finish", **self.op(1, "claim", task="control"), result="Control measured.")
+        proof = self.project / "proof.txt"
+        proof.write_text("Independent review", encoding="utf-8")
+        with Store(self.project) as store:
+            attest(store, "control", "acceptance", proof.name)
+            published = store.base / "view.json"
+        self.op(2, "finish", **self.op(2, "claim", task="analysis"), result="Outcomes compared.")
+        with Store(self.project) as store:
+            attest(store, "analysis", "acceptance", proof.name)
+        cached = self.todo()
+        accepted = next(row for row in cached["tasks"] if row["id"] == "analysis")
+        self.assertEqual(accepted["review"], "accepted")
+        published.write_text(json_text(cached), encoding="utf-8")
+        with Store(self.project) as store:
+            attest(store, "control", "acceptance", None)
+            ledger_before = tuple(store.db.iterdump())
+
+        tasks = {row["id"]: row for row in self.todo()["tasks"]}
+        self.assertEqual(tasks["control"]["review"], "awaiting_review")
+        analysis = tasks["analysis"]
+        self.assertEqual((analysis["state"], analysis["review"], analysis["attestations"], analysis["finisher"]),
+                         ("succeeded", "invalid_evidence", [], self.members[2]))
+        self.assertEqual(analysis["blocked"], "acceptance: control not signed or revoked")
+        self.assertEqual(published.read_text(encoding="utf-8"), json_text(cached))
+        with Store(self.project, read_only=True) as store:
+            self.assertEqual(tuple(store.db.iterdump()), ledger_before)
 
     def test_default_team_uses_one_todo_before_process_registration(self):
         fresh = self.root / "fresh"
@@ -95,13 +180,168 @@ class ProjectContract(unittest.TestCase):
             self.assertEqual(store.submit(self.plan({"id": "existing"})), ["existing"])
             self.assertEqual(store.setting("capacity")["limits"], self.capacity)
 
+    def test_native_todo_create_replays_without_rewriting_work_or_claims(self):
+        exact = "  Derive the Δ-rank bound.\r\n" + "Keep both controls. " * 7 + "  "
+        phases = [{"name": "理论", "items": [exact, "Try the negative control"]},
+                  {"name": "Review", "items": ["Check the error bound"]}]
+        request = {"request": "native/call-1", "phases": phases}
+        created = self.op(0, "todo_create", **request)
+        first, edited, reviewed = created["tasks"]
+        for task in created["tasks"]:
+            self.assertRegex(task, r"\Atodo-task-[a-f0-9]{32}-[0-9]+\Z")
+        snapshot = {row["id"]: row for row in self.todo()["tasks"]}
+        plan = snapshot[created["plan"]]
+        theory, review = (snapshot[snapshot[task]["parent"]] for task in (first, reviewed))
+        self.assertEqual((plan["state"], plan["parent"]), ("group", None))
+        self.assertEqual((theory["state"], theory["parent"], theory["phase"]), ("group", plan["id"], "理论"))
+        self.assertEqual((review["state"], review["parent"], review["phase"]), ("group", plan["id"], "Review"))
+        self.assertEqual((snapshot[first]["kind"], snapshot[edited]["parent"]), ("research-agent", theory["id"]))
+        self.assertTrue(snapshot[first]["title"].startswith("Derive the Δ-rank bound. Keep both controls."))
+        self.assertLessEqual(len(snapshot[first]["title"]), 80)
+        self.assertEqual(self.op(0, "board", task=first)["tasks"][0]["work"], exact)
+        for group in (plan, theory, review):
+            with self.assertRaisesRegex(TaskError, "no longer queued"):
+                self.op(0, "claim", task=group["id"])
+
+        stale = self.op(1, "claim", task=first)
+        self.op(1, "release", **stale)
+        current = self.op(1, "claim", task=first)
+        with self.assertRaisesRegex(TaskError, "stale claim"):
+            self.op(1, "finish", **stale, result="Old claim")
+        self.op(1, "finish", **current, result="The bound is sharp on the control.")
+        self.assertEqual(self.op(0, "deliverable", task=first),
+                         {"result": "The bound is sharp on the control.", "independently_accepted": False})
+        self.op(0, "revise", task=edited, expected=1, reason="Add specificity", changes={"work": "Run the exact null control"})
+
+        with Store(self.project, read_only=True) as store:
+            before = tuple(store.db.iterdump())
+        self.assertEqual(self.op(0, "todo_create", **request), created)
+        self.assertEqual(self.op(0, "todo_create", **request, plan=plan["id"]), created)
+        with self.assertRaisesRegex(TaskError, "already binds different content"):
+            self.op(0, "todo_create", **request, plan="existing")
+        with self.assertRaisesRegex(TaskError, "already binds different content"):
+            self.op(0, "todo_create", request=request["request"],
+                    phases=[{**phases[0], "items": [exact.rstrip(), phases[0]["items"][1]]}, phases[1]])
+        with self.assertRaisesRegex(TaskError, "equivalent work already exists"):
+            self.op(0, "todo_create", request="native/call-2", phases=[{"name": "Other", "items": [exact]}])
+        with Store(self.project, read_only=True) as store:
+            self.assertEqual(tuple(store.db.iterdump()), before)
+
+    def test_native_todo_create_separates_initial_plans_and_honors_explicit_parent(self):
+        phases = [{"name": "Tasks", "items": ["Review the same proof"]}]
+        args = {"request": "init-1", "initial": True, "phases": phases}
+        first = self.op(0, "todo_create", **args)
+        second = self.op(1, "todo_create", **args)
+        empty_args = {"request": "init-2", "initial": True, "phases": []}
+        empty = self.op(0, "todo_create", **empty_args)
+        self.assertEqual(empty["tasks"], [])
+        self.assertEqual(self.op(0, "todo_create", **empty_args), empty)
+        self.assertEqual(len({first["plan"], second["plan"], empty["plan"]}), 3)
+        self.assertNotEqual(first["tasks"], second["tasks"])
+        for parent in (empty["plan"], "existing"):
+            with self.subTest(parent=parent):
+                put = self.op(0, "todo_create", request=f"append-{parent}", plan=parent, phases=phases)
+                self.assertEqual(put["plan"], parent)
+                [task] = self.op(0, "board", task=put["tasks"][0])["tasks"]
+                [group] = self.op(0, "board", task=task["parent"])["tasks"]
+                self.assertEqual((task["work"], group["parent"], group["state"]), (phases[0]["items"][0], parent, "group"))
+
+    def test_native_todo_bridge_bootstraps_and_joins_only_approved_family(self):
+        fresh = self.root / "fresh-todo"
+        fresh.mkdir()
+        driver = [sys.executable, "-B", str(TOOLS / "tasks.py"), "--project", str(fresh), "collaborate"]
+        main, peer, nested = self.origins
+
+        def call(origin, request, items, expected=0):
+            data = {"request": request, "phases": [{"name": "Tasks", "items": items}]}
+            result = subprocess.run(driver, input=json_text({"origin": origin, "action": "todo_create", "data": data}),
+                                    capture_output=True, encoding="utf-8", timeout=8)
+            self.assertEqual(result.returncode, expected, result.stderr)
+            return json.loads(result.stdout) if expected == 0 else result.stderr
+
+        self.assertIn("no tasks registered", call(peer, "early-peer", ["Peer work"], expected=2))
+        self.assertIn("original work", call(main, "bad-init", ["Valid work", "\0"], expected=2))
+        self.assertFalse((fresh / ".ru-tasks").exists())
+        created = call(main, "main", ["Gather observations"])
+        self.assertIn("parent has not joined", call(nested, "early-nested", ["Child work"], expected=2))
+        self.assertIn("outside the collaboration role", call({**peer, "role": "research-falsifier"}, "blind", ["Denied"], expected=2))
+        appended = call(peer, "peer", ["Check a counterexample"])
+        self.assertEqual(appended["plan"], created["plan"])
+        with Store(fresh, read_only=True) as store:
+            rows = store.tasks()
+            self.assertEqual(len(rows), 4)
+            self.assertEqual(rows[created["tasks"][0]]["spec"]["parent"], rows[appended["tasks"][0]]["spec"]["parent"])
+            self.assertEqual(len(Project(store).snapshot()["members"]), 2)
+
+    def test_define_reports_invalid_batch_and_preserves_valid_optional_fields(self):
+        source = self.project / "measurements.txt"
+        source.write_text("12 mm\n", encoding="ascii")
+        with Store(self.project) as store, store.tx():
+            Project(store).evidence.publish({"id": "measurement", "expected": 0, "subject": "length",
+                "acquisition": "control run", "unit": "mm", "category": "observation", "path": source.name,
+                "sha256": sha256(source), "lines": [1, 1]})
+
+        driver = [sys.executable, "-B", str(TOOLS / "tasks.py"), "--project", str(self.project), "collaborate"]
+
+        def define(tasks):
+            return subprocess.run(driver, input=json_text({"origin": self.origins[1], "action": "define", "data": {"tasks": tasks}}),
+                                  capture_output=True, encoding="utf-8", timeout=8)
+
+        def ledger():
+            with Store(self.project, read_only=True) as store:
+                return tuple(store.db.iterdump())
+
+        group = {"id": "stage", "work": "Calibration", "group": True, "phase": "测量"}
+        control = {"id": "control", "parent": "stage", "work": "Calibrate the instrument",
+                   "spec": {"acceptance": "Verify the zero reading"}}
+        deps = [{"task": "control", "require": "acceptance"}, {"task": "existing", "require": "execution"}]
+        spec = {"context": "Room temperature", "goal": "Estimate drift", "constraints": "Preserve raw readings",
+                "deliverables": "Drift estimate", "acceptance": "Check against the reference"}
+        check = {"id": "drift", "title": "Instrument drift", "parent": "stage", "work": "Estimate drift from the readings",
+                 "deps": deps, "evidence": [["measurement", 1]], "spec": spec, "phase": "测量"}
+        replica = {**check, "id": "replica"}
+        before = ledger()
+        for batch, path, field in (
+            ([group, control, {"id": check["id"], "title": check["title"], "spec": spec}, replica],
+             "data.tasks[2].work", "spec.goal"),
+            ([group, control, {**check, "spec": {**spec, "review": "Check the result"}}, replica],
+             "data.tasks[2].spec", '"review"'),
+            ([group, control, check, replica], "data.tasks[3] (replica)", "drift"),
+        ):
+            result = define(batch)
+            self.assertEqual((result.returncode, result.stdout), (2, ""), result.stderr)
+            self.assertIn(f"Research Ultra: define rejected: {path}", result.stderr)
+            self.assertIn(field, result.stderr)
+            self.assertEqual(ledger(), before)
+
+        batch = [group, control, check, {**replica, "replication": "Independently acquired calibration series"}]
+        result = define(batch)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["registered"], [task["id"] for task in batch])
+        [stage] = self.op(1, "board", task="stage")["tasks"]
+        self.assertEqual((stage["state"], stage["phase"]), ("group", group["phase"]))
+        [saved] = self.op(1, "board", task="replica")["tasks"]
+        self.assertEqual({key: saved[key] for key in batch[-1]}, batch[-1])
+        self.assertEqual(self.op(1, "define", tasks=batch), {"registered": []})
+
     def test_legacy_todo_restores_work_from_a_matching_redeclaration(self):
         task = {"id": "audit", "work": "Compare  both rank explanations.\nPreserve the control."}
         self.op(0, "define", tasks=[task])
         claim = self.op(1, "claim", task="audit")
         with Store(self.project) as store:
+            store.db.execute("DELETE FROM ru_todo_revisions WHERE task=?", ("audit",))
+        mixed = next(row for row in self.todo()["tasks"] if row["id"] == "audit")
+        self.assertEqual((mixed["creator"], mixed["creator_root"], mixed["owner"], mixed["revision"]),
+                         (self.members[0], "root", self.members[1], 1))
+        with Store(self.project) as store:
             store.db.execute("ALTER TABLE ru_assignments DROP COLUMN work_json")
             store.db.execute("DROP TABLE ru_todo_revisions")
+            store.db.execute("DROP TRIGGER ru_todo_respect_offer")
+            store.db.execute("DROP TRIGGER ru_todo_consume_offer")
+            store.db.execute("DROP TABLE ru_todo_assignees")
+            store.db.execute("DROP INDEX ru_task_history")
+        legacy_projection = next(row for row in self.todo()["tasks"] if row["id"] == "audit")
+        self.assertEqual(legacy_projection, mixed)
         with Store(self.project, read_only=True) as store:
             project = Project(store)
             actor, main = project.participant(self.origins[2], join=False)
@@ -301,16 +541,10 @@ class ProjectContract(unittest.TestCase):
         with self.assertRaisesRegex(TaskError, "different content"):
             self.op(1, "send", **(data | {"visibility": "private"}), to=self.members[2])
         [received] = self.op(2, "inbox")["messages"]
-        self.assertEqual((received["topic"], received["visibility"], received["body"]),
-                         ("falsification", "operator", data["text"]))
+        self.assertEqual((received["id"], received["topic"], received["visibility"], received["body"]),
+                         (first["message"], "falsification", "operator", data["text"]))
         self.assertEqual(self.op(0, "inbox")["messages"], [])
         self.assertEqual(self.op(3, "inbox")["messages"], [])
-        with Store(self.project, read_only=True) as store:
-            [envelope] = view(store)["collaboration"]["recentMail"]
-        self.assertEqual({key: envelope[key] for key in ("id", "root", "topic", "task")},
-                         {"id": first["message"], "root": "root", "topic": "falsification", "task": "existing"})
-        self.assertEqual(set(envelope), {"id", "root", "topic", "task", "at"})
-        self.assertNotIn("recentMail", self.op(2, "board"))
 
     def test_same_evidence_revision_fences_legacy_checkpoint_reader(self):
         source = self.project / "checkpoint-source.txt"
@@ -996,6 +1230,10 @@ class ProjectContract(unittest.TestCase):
                 self.op(0, "finish", task="test-basis", fence=claim["fence"], result="stale observation")
             task = next(row for row in self.op(0, "board")["tasks"] if row["id"] == "follow-basis")
             self.assertEqual(task["blocked"], "project evidence changed: shared knowledge source is no longer valid")
+            todo = {row["id"]: row for row in self.todo()["tasks"]}
+            self.assertEqual(todo["follow-basis"]["blocked"], task["blocked"])
+            self.assertEqual((todo["test-basis"]["state"], todo["test-basis"]["owner"], todo["test-basis"]["blocked"]),
+                             ("claimed", self.members[0], task["blocked"]))
             with Store(donor) as store:
                 Knowledge(store).withdraw(card["id"], 1, "basis labels were not reliable")
             with self.assertRaisesRegex(TaskError, "project evidence changed"):
@@ -1210,6 +1448,15 @@ class ProjectContract(unittest.TestCase):
                 discovery.experiment({**spec, "id": "reused", "task": "reused"}, allow_custodian=True)
             ordinary = {key: value for key, value in spec.items() if key != "custodian"}
             discovery.experiment({**ordinary, "id": "reused", "task": "reused"})
+        with Store(self.project, read_only=True) as store:
+            before = tuple(store.db.iterdump())
+        for parent in ("measure", "reused"):
+            with self.assertRaisesRegex(TaskError, "protected research"):
+                self.op(0, "todo_create", request=f"append-{parent}", plan=parent,
+                        phases=[{"name": "Sealed", "items": ["Inspect the protected evaluation"]}])
+        with Store(self.project, read_only=True) as store:
+            self.assertEqual(tuple(store.db.iterdump()), before)
+
         denied = "sealed evaluation materials are unavailable in evidence packets"
 
         def collaborate(action, **data):

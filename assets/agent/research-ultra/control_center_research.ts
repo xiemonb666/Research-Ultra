@@ -12,6 +12,7 @@ const DESIGN_LIMIT = 32;
 const EVIDENCE_LIMIT = 32;
 const TASK_ID = /^[a-z0-9][a-z0-9_-]{0,71}$/;
 const ACTOR_ID = /^[a-f0-9]{24}$/;
+const DIGEST = /^[a-f0-9]{64}$/;
 const NATIVE_NAME = /^[\p{L}\p{N}_.@-]{1,80}$/u;
 const TASK_KIND = /^[a-z][a-z0-9_.-]{0,39}$/i;
 const TASK_STATES = ["queued", "claimed", "running", "external", "succeeded", "failed", "timeout", "timed_out", "interrupted",
@@ -20,6 +21,8 @@ const REVIEW_KINDS = ["acceptance", "decision", "evidence", "authorization"] as 
 const DEP_KINDS = ["execution", "artifact", "receipt", ...REVIEW_KINDS] as const;
 const ROLES = ["main", "research-collaborator", "research-challenger"] as const;
 const ROUTES = ["team", "project", "subscribers"] as const;
+const MAIL_TOPICS = ["coordination", "evidence_request", "evidence", "experiment_result", "disagreement", "falsification",
+	"correction", "dependency", "handoff", "review"] as const;
 const HARNESS_LANES = ["reference", "invariant", "domain", "composition"] as const;
 const BASE_TABLES = ["settings", "tasks", "gates", "events"];
 const PROJECT_TABLES = ["ru_participants", "ru_assignments", "ru_messages", "ru_delivery", "ru_task_evidence", "ru_evidence"];
@@ -66,6 +69,10 @@ export interface ResearchMember {
 }
 
 export interface ResearchDelivery { recipient: string; ackAt?: number; ackSequence?: number }
+export interface ResearchMessageRefs {
+	evidence?: VersionRef[];
+	science?: { question?: string; hypothesis?: string; experiment?: string; protocol?: string };
+}
 export interface ResearchMessage {
 	id: number;
 	sender?: string;
@@ -76,6 +83,7 @@ export interface ResearchMessage {
 	replyTo?: number;
 	replyArchived?: boolean;
 	body?: string;
+	refs?: ResearchMessageRefs;
 	committed?: { seq: number; at: number };
 	deliveries: ResearchDelivery[];
 	recipientCount: number;
@@ -311,27 +319,89 @@ function taskBoard(db: Database, science: boolean, capped: () => void, focus: st
 	return tasks;
 }
 
-type Mailbox = Map<number, { sender: string; message: ResearchMessage }>;
+function mailboxReferences(db: Database, science: boolean) {
+	const evidence = db.query<{ present: number }, [string, number]>("SELECT 1 AS present FROM ru_evidence WHERE record=? AND version=?");
+	const experiment = science ? db.query<{ question: string; digest: string }, [string]>("SELECT question,digest FROM ru_experiments WHERE id=?") : undefined;
+	const question = science ? db.query<{ present: number }, [string, string | null]>(`SELECT 1 AS present FROM ru_questions q WHERE id=?1
+		AND (?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid(q.body) THEN q.body END,'$.hypotheses') h WHERE h.key=?2))`) : undefined;
+	return (raw: unknown): ResearchMessageRefs | undefined => {
+		const source = object(json(raw));
+		if (!source || Object.keys(source).some(key => key !== "evidence" && key !== "science")) return;
+		const result: ResearchMessageRefs = {};
+		if (Object.hasOwn(source, "evidence")) {
+			const input = source.evidence;
+			if (!Array.isArray(input) || !input.length || input.length > 12) return;
+			const refs: VersionRef[] = [];
+			for (const value of input) {
+				const ref = Array.isArray(value) && value.length === 2 ? refFromTuple(value) : undefined;
+				if (!ref || refs.some(prior => prior.id === ref.id && prior.version === ref.version) || !evidence.get(ref.id, ref.version)) return;
+				refs.push(ref);
+			}
+			result.evidence = refs;
+		}
+		if (Object.hasOwn(source, "science")) {
+			const input = object(source.science);
+			if (!input || !experiment || !question || Object.keys(input).some(key => !["question", "hypothesis", "experiment", "protocol"].includes(key))) return;
+			const questionId = match(input.question, TASK_ID), hypothesis = match(input.hypothesis, TASK_ID);
+			const experimentId = match(input.experiment, TASK_ID), protocol = match(input.protocol, DIGEST);
+			if ((!questionId && !experimentId) || Boolean(experimentId) !== Boolean(protocol) ||
+				(Object.hasOwn(input, "question") && !questionId) || (Object.hasOwn(input, "hypothesis") && !hypothesis) ||
+				(Object.hasOwn(input, "experiment") && !experimentId) || (Object.hasOwn(input, "protocol") && !protocol)) return;
+			let scope = questionId;
+			if (experimentId) {
+				const record = experiment.get(experimentId);
+				if (!record || record.digest !== protocol || (questionId && record.question !== questionId)) return;
+				scope = match(record.question, TASK_ID);
+			}
+			if (!scope || !question.get(scope, hypothesis ?? null)) return;
+			result.science = { question: questionId, hypothesis, experiment: experimentId, protocol };
+		}
+		return result.evidence || result.science ? result : undefined;
+	};
+}
 
-function mailbox(db: Database, main: string, members: ReadonlyMap<string, ResearchMember>, capped: () => void) {
+type Mailbox = Map<number, { sender: string; committedAt?: number; message: ResearchMessage }>;
+
+function mailbox(db: Database, main: string, members: ReadonlyMap<string, ResearchMember>, teamIds: string, tables: ReadonlySet<string>, capped: () => void) {
 	const result: Mailbox = new Map();
-	const recent = db.query<{ id: number }, [number]>("SELECT id FROM ru_messages ORDER BY id DESC LIMIT ?").all(MESSAGE_LIMIT + 1);
-	take(recent, MESSAGE_LIMIT, capped);
-	if (!recent.length) return result;
-	const meta = db.query("SELECT 1 FROM pragma_table_list WHERE schema='main' AND type='table' AND name='ru_message_meta'").get();
+	const meta = tables.has("ru_message_meta"), refs = tables.has("ru_message_refs"), science = tables.has("ru_experiments");
+	const sealed = science && Boolean(db.query("SELECT 1 FROM ru_experiments WHERE CASE WHEN json_valid(body) THEN json_type(body,'$.custodian')='object' ELSE 1 END LIMIT 1").get());
+	const readRefs = refs && !sealed ? mailboxReferences(db, science) : undefined;
+	const audience = `(m.sender=?2 OR EXISTS(SELECT 1 FROM ru_delivery d WHERE d.message=m.id AND d.recipient=?2)
+		${meta ? "OR (o.visibility='operator' AND m.scope IN (SELECT id FROM team) AND m.sender IN (SELECT id FROM team) AND EXISTS(SELECT 1 FROM ru_delivery d WHERE d.message=m.id AND d.recipient=m.scope))" : ""})`;
+	// For a sealed inventory the UI can prove uncited, taskless mail safe using envelope data alone.
+	// Missing, malformed or longer ancestry leaves that proof unavailable.
+	const disclosure = audience + (sealed ? ` AND m.task IS NULL AND NOT EXISTS (
+		WITH RECURSIVE chain(id,reply_to,depth) AS (
+			SELECT m.id,m.reply_to,0
+			UNION ALL SELECT p.id,p.reply_to,c.depth+1 FROM chain c JOIN ru_messages p ON p.id=c.reply_to
+			WHERE p.task IS NULL AND p.id BETWEEN 1 AND c.id-1 AND c.depth<${MESSAGE_LIMIT}
+		)
+		SELECT 1 FROM chain c WHERE
+		${refs ? "EXISTS(SELECT 1 FROM ru_message_refs x WHERE x.message=c.id) OR" : ""}
+		(c.reply_to IS NOT NULL AND (c.depth=${MESSAGE_LIMIT} OR NOT EXISTS (
+			SELECT 1 FROM ru_messages p WHERE p.id=c.reply_to AND p.task IS NULL AND p.id BETWEEN 1 AND c.id-1
+		)))
+	)` : "");
+	const referenceBody = refs && !sealed ? `CASE WHEN ${audience} AND length(CAST(r.refs AS BLOB))<=4096 THEN r.refs END` : "NULL";
 	const rows = db.query<Record<string, unknown>, [string, string, number]>(`WITH team(id) AS (SELECT value FROM json_each(?1))
-		SELECT m.id,m.sender,m.task,m.scope,m.priority,m.reply_to,
+		SELECT m.id,m.sender,m.task,m.scope,m.priority,(m.reply_to IS NOT NULL) AS has_reply,
+		 CASE WHEN EXISTS(SELECT 1 FROM ru_messages prior JOIN ru_participants s ON s.id=prior.sender
+		  WHERE prior.id=m.reply_to AND prior.task IS m.task AND (prior.sender IN (SELECT id FROM team)
+		  OR EXISTS(SELECT 1 FROM ru_delivery d JOIN team ON team.id=d.recipient WHERE d.message=prior.id))) THEN m.reply_to END AS visible_reply,
 		 (m.sender=?2 OR EXISTS(SELECT 1 FROM ru_delivery d WHERE d.message=m.id AND d.recipient=?2)) AS main_route,
 		 ${meta ? "o.topic" : "NULL"} AS topic,
-		 CASE WHEN (m.sender=?2 OR EXISTS(SELECT 1 FROM ru_delivery d WHERE d.message=m.id AND d.recipient=?2)
-		  ${meta ? "OR (o.visibility='operator' AND m.scope IN (SELECT id FROM team) AND m.sender IN (SELECT id FROM team) AND EXISTS(SELECT 1 FROM ru_delivery d WHERE d.message=m.id AND d.recipient=m.scope))" : ""})
-		  AND length(CAST(m.body AS BLOB))<=8000 THEN m.body END AS body
-		FROM ru_messages m JOIN ru_participants p ON p.id=m.sender ${meta ? "LEFT JOIN ru_message_meta o ON o.message=m.id" : ""} WHERE m.id>=?3
-		AND (m.sender IN (SELECT id FROM team) OR EXISTS(SELECT 1 FROM ru_delivery d JOIN team ON team.id=d.recipient WHERE d.message=m.id))
-		ORDER BY m.id DESC`).all(JSON.stringify(Array.from(members.keys())), main, recent.at(-1)!.id);
-	const recipients = db.query<{ id: string; ack: number | null }, [number, number]>(`SELECT p.id,d.ack
+		 ${meta ? "o.at" : "NULL"} AS committed_at,
+		 CASE WHEN ${disclosure} AND length(CAST(m.body AS BLOB))<=8000 THEN m.body END AS body,
+		 ${refs ? "r.message IS NOT NULL" : "0"} AS has_refs, ${referenceBody} AS refs
+		FROM ru_messages m JOIN ru_participants p ON p.id=m.sender
+		${meta ? "LEFT JOIN ru_message_meta o ON o.message=m.id" : ""} ${refs ? "LEFT JOIN ru_message_refs r ON r.message=m.id" : ""}
+		WHERE m.id BETWEEN 1 AND 9007199254740991 AND length(m.sender)=24 AND m.sender NOT GLOB '*[^0-9a-f]*'
+		AND (p.id IN (SELECT id FROM team) OR EXISTS(SELECT 1 FROM ru_delivery d JOIN team ON team.id=d.recipient WHERE d.message=m.id))
+		ORDER BY m.id DESC LIMIT ?3`).all(teamIds, main, MESSAGE_LIMIT + 1);
+	const recipients = db.query<{ id: string; ack: number | null; count: number }, [number, number]>(`SELECT p.id,d.ack,count(*) OVER () AS count
 		FROM ru_delivery d JOIN ru_participants p ON p.id=d.recipient WHERE d.message=? ORDER BY d.recipient LIMIT ?`);
-	for (const row of rows) {
+	for (const row of take(rows, MESSAGE_LIMIT, capped)) {
 		const id = integer(row.id), actualSender = match(row.sender, ACTOR_ID);
 		if (id === undefined || !actualSender) continue;
 		const deliveryRows = take(recipients.all(id, RECIPIENT_LIMIT + 1), RECIPIENT_LIMIT, capped);
@@ -341,18 +411,19 @@ function mailbox(db: Database, main: string, members: ReadonlyMap<string, Resear
 			const id = match(recipient.id, ACTOR_ID);
 			if (id && (actualSender === main || members.has(id))) deliveries.push({ recipient: id, ackAt: timestamp(recipient.ack) });
 		}
-		const route = choice(row.scope, ROUTES) ?? (deliveryRows.length === 1 && deliveryRows[0]!.id === row.scope ? "direct" : "unknown");
-		const reply = integer(row.reply_to, 1, id - 1);
+		const recipientCount = deliveryRows[0]?.count ?? 0;
+		const route = choice(row.scope, ROUTES) ?? (recipientCount === 1 && deliveryRows[0]?.id === row.scope ? "direct" : "unknown");
+		const replyTo = integer(row.visible_reply, 1, id - 1);
+		const disclosedBody = text(row.body, 2000);
+		const references = disclosedBody !== undefined && row.has_refs === 1 ? readRefs?.(row.refs) : undefined;
 		const message: ResearchMessage = { id, sender: mainRoute || members.has(actualSender) ? actualSender : undefined,
-			task: match(row.task, TASK_ID), route, topic: choice(row.topic, ["coordination", "evidence", "disagreement", "falsification", "correction", "dependency", "handoff", "review"]),
-			priority: integer(row.priority, 0, 2), replyTo: reply, body: text(row.body, 2000), deliveries, recipientCount: deliveryRows.length };
-		result.set(id, { sender: actualSender, message });
+			task: match(row.task, TASK_ID), route, topic: choice(row.topic, MAIL_TOPICS),
+			priority: integer(row.priority, 0, 2), replyTo, replyArchived: row.has_reply === 1 && replyTo === undefined ? true : undefined,
+			body: row.has_refs === 1 && !references ? undefined : disclosedBody, refs: references, deliveries, recipientCount };
+		result.set(id, { sender: actualSender, committedAt: timestamp(row.committed_at), message });
 	}
 	for (const { message } of result.values()) {
-		if (message.replyTo !== undefined && (!result.has(message.replyTo) || result.get(message.replyTo)?.message.task !== message.task)) {
-			message.replyTo = undefined;
-			message.replyArchived = true;
-		}
+		if (message.replyTo !== undefined && !result.has(message.replyTo)) message.replyArchived = true;
 	}
 	return result;
 }
@@ -472,10 +543,30 @@ function addRef(details: string[], related: string[], ref: VersionRef) {
 }
 
 type EventRow = { seq: number; at: number; task: string | null; name: string; data: string | null };
+
+// The general ledger window is independent of the mailbox window. Select exact audit rows for
+// the retained messages and their disclosable recipients before bounding this read.
+function mailboxEvents(db: Database, messages: Mailbox, teamIds: string, main: string, capped: () => void) {
+	if (!messages.size) return [];
+	const limit = messages.size * (RECIPIENT_LIMIT + 1);
+	return take(db.query<EventRow, [string, string, string, number]>(`WITH team(id) AS (SELECT value FROM json_each(?1)),
+		retained(id) AS (SELECT value FROM json_each(?2))
+		SELECT seq,at,task,name,data FROM events e
+		WHERE CASE WHEN name IN ('message_committed','messages_acknowledged') AND length(CAST(data AS BLOB))<=2048 AND json_valid(data)
+		THEN CASE name WHEN 'message_committed' THEN json_extract(data,'$.message') IN (SELECT id FROM retained)
+		ELSE task IS NULL AND json_type(data,'$.messages')='array' AND EXISTS (
+			SELECT 1 FROM json_each(e.data,'$.messages') a JOIN retained r ON r.id=a.value
+			JOIN ru_delivery d ON d.message=r.id AND d.recipient=json_extract(e.data,'$.actor')
+			JOIN ru_messages m ON m.id=r.id
+			WHERE a.type='integer' AND a.key<24 AND d.ack>0 AND (m.sender=?3 OR d.recipient IN (SELECT id FROM team))
+		) END END ORDER BY seq DESC LIMIT ?4`).all(teamIds, JSON.stringify([...messages.keys()]), main, limit + 1), limit, capped);
+}
+
 function ledgerEvents(db: Database, project: boolean, capped: () => void) {
 	const names = project ? PROJECT_NAMES : SCHEDULER_NAMES;
 	return take(db.query<EventRow, [string, number]>(`SELECT seq,at,task,name,
-		CASE WHEN name IN (SELECT value FROM json_each(?)) AND length(CAST(data AS BLOB))<=16384 THEN data END AS data
+		CASE WHEN name IN (SELECT value FROM json_each(?)) AND name NOT IN ('message_committed','messages_acknowledged')
+		AND length(CAST(data AS BLOB))<=16384 THEN data END AS data
 		FROM events ORDER BY seq DESC LIMIT ?`).all(names, EVENT_LIMIT + 1), EVENT_LIMIT, capped);
 }
 
@@ -505,23 +596,31 @@ function projectedEvent(row: EventRow, members: ReadonlyMap<string, ResearchMemb
 	if (name === "message_committed") {
 		const id = integer(data?.message), record = id === undefined ? undefined : messages.get(id);
 		const message = record?.message;
-		if (!record || !message || actor !== record.sender || task !== message.task ||
-			data?.priority !== message.priority || data?.recipient_count !== message.recipientCount || message.committed) return;
+		if (!record || !message) return;
+		if (!actor || actor !== record.sender || (row.task ?? undefined) !== message.task || message.priority === undefined ||
+			data?.priority !== message.priority || data?.recipient_count !== message.recipientCount ||
+			(record.committedAt !== undefined && at !== record.committedAt) || message.committed) {
+			output.events.push({ id: event.id, at, kind: "communication", source: "ledger", state: "mail_commitment_unmatched",
+				label: "Unmatched mailbox commitment", link: `mail:${message.id}`, tree: true, details });
+			return;
+		}
 		message.committed = { seq, at };
 		event.label = "Project message committed";
 		event.link = `mail:${message.id}`;
 		const recipients = message.deliveries.map(receipt => receipt.recipient);
-		Object.assign(event, originFor(member, message.sender, false), { tree: true, route: message.route, topic: message.topic, recipients });
+		Object.assign(event, originFor(message.sender ? member : undefined, message.sender, false), { tree: true, route: message.route, topic: message.topic, recipients });
 		details.push(`Message: ${message.id}`, `Recorded recipients: ${message.recipientCount}`);
-		if (message.body === undefined) details.push("Message body is outside this view’s audience.");
+		if (message.body === undefined) details.push("Message body unavailable in this view.");
 		if (message.body !== undefined) event.raw = [message.body];
 		if (message.replyTo !== undefined) {
 			related.push(`mail:${message.replyTo}`);
 			details.push(`Reply to message: ${message.replyTo}`);
 			const previous = messages.get(message.replyTo)?.message;
-			if (member?.role === "main" && previous?.route === "direct" && previous.sender !== member.id && previous.deliveries.some(row => row.recipient === member.id)) {
+			if (member?.role === "main" && previous?.route === "direct" && previous.sender && previous.sender !== member.id && previous.deliveries.some(row => row.recipient === member.id)) {
 				details.push(`Main Agent reply links to peer message ${previous.id}.`);
 			}
+		} else if (message.replyArchived) {
+			details.push("Explicit reply target unavailable in this view.");
 		}
 		for (const receipt of message.deliveries) related.push(receipt.recipient);
 		output.events.push(event, { id: `mail:${message.id}:delivery`, at, kind: "communication", source: "ledger", label: "Mailbox delivery recorded",
@@ -532,7 +631,7 @@ function projectedEvent(row: EventRow, members: ReadonlyMap<string, ResearchMemb
 		return;
 	}
 	if (name === "messages_acknowledged") {
-		if (!actor || !Array.isArray(data?.messages)) return;
+		if (row.task !== null || !actor || !Array.isArray(data?.messages)) return;
 		for (const value of data.messages.slice(0, 24)) {
 			const id = integer(value), message = id === undefined ? undefined : messages.get(id)?.message;
 			const receipt = message?.deliveries.find(item => item.recipient === actor);
@@ -629,7 +728,7 @@ export function researchEvidence(path: string, root: string, session: string, fo
 	if (!isAbsolute(root) || path !== join(root, ".ru-tasks", "state.sqlite")) return { state: "unavailable" };
 	return withReadOnlyDb(path, db => {
 		if (db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version !== 1) throw new Error("task schema");
-		const names = [...BASE_TABLES, ...PROJECT_TABLES, "ru_questions", "ru_experiments", "ru_harness_episodes", "ru_harness_arms", "ru_harness_acquisitions"];
+		const names = [...BASE_TABLES, ...PROJECT_TABLES, "ru_message_meta", "ru_message_refs", "ru_questions", "ru_experiments", "ru_harness_episodes", "ru_harness_arms", "ru_harness_acquisitions"];
 		const tables = new Set(db.query<{ name: string }, [string]>(`SELECT name FROM pragma_table_list WHERE schema='main' AND type='table'
 			AND name IN (SELECT value FROM json_each(?))`).all(JSON.stringify(names)).map(row => row.name));
 		if (BASE_TABLES.some(table => !tables.has(table))) throw new Error("task schema");
@@ -648,7 +747,10 @@ export function researchEvidence(path: string, root: string, session: string, fo
 		const markCapped = () => { output.capped = true; };
 		const tasks = taskBoard(db, tables.has("ru_experiments"), markCapped, match(focus, TASK_ID));
 		const { members, main, team } = teamMembers(db, text(session, 80) ?? "");
-		const messages: Mailbox = main ? mailbox(db, main, members, () => { output.capped = output.messagesCapped = true; }) : new Map();
+		const mailboxCapped = () => { output.capped = output.messagesCapped = true; };
+		const teamIds = JSON.stringify([...members.keys()]);
+		const messages: Mailbox = main ? mailbox(db, main, members, teamIds, tables, mailboxCapped) : new Map();
+		const mailRows = main ? mailboxEvents(db, messages, teamIds, main, mailboxCapped) : [];
 		const harness = tables.has("ru_harness_episodes")
 			? harnessEpisodes(db, tasks, tables.has("ru_harness_acquisitions"), markCapped) : new Map<string, ResearchHarnessEpisode>();
 		if (tables.has("ru_questions")) Object.assign(output, discovery(db, tasks, markCapped));
@@ -668,11 +770,17 @@ export function researchEvidence(path: string, root: string, session: string, fo
 		for (const task of tasks.values()) for (const pin of task.evidence) notePin(pin, task);
 		const link = db.query<PinRow, [string, number]>(`SELECT e.record AS id,e.version,e.current,${SHARED_COLUMNS}
 			FROM ru_evidence e WHERE e.record=? AND e.version=?`);
-		for (const row of rows) projectedEvent(row, members, messages, output, harness, ref => {
+		const project = (row: EventRow) => projectedEvent(row, members, messages, output, harness, ref => {
 			const found = link.get(ref.id, ref.version), pin = found ? evidencePin(found) : undefined;
 			if (pin) notePin(pin);
 			return pin;
 		});
+		let nextMail = 0;
+		for (const row of rows) {
+			while (nextMail < mailRows.length && mailRows[nextMail]!.seq >= row.seq) project(mailRows[nextMail++]!);
+			if (row.name !== "message_committed" && row.name !== "messages_acknowledged") project(row);
+		}
+		while (nextMail < mailRows.length) project(mailRows[nextMail++]!);
 		for (const event of output.events) {
 			if (!event.task || event.state === "message_committed" || event.state === "message_delivered") continue;
 			const task = tasks.get(event.task);

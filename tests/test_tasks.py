@@ -22,7 +22,7 @@ from gpu_telemetry import admission_devices, collect_gpu, new_frame
 from harness_operations import KEY as HARNESS_KEY
 from task_events import Events
 from task_schedule import Supply
-from task_protocol import Store, sha256
+from task_protocol import EVENT_SIGNAL, Store, TaskError, sha256
 from tasks import Scheduler
 
 
@@ -44,8 +44,9 @@ class Workflow(unittest.TestCase):
     def program(self, *args, project=None):
         return [sys.executable, "-B", str(TOOLS / "tasks.py"), "--project", str(project or self.project), *args]
 
-    def call(self, *args, code=0):
-        value = subprocess.run(self.program(*args), env=self.env, capture_output=True, text=True, timeout=12)
+    def call(self, *args, code=0, request=None):
+        value = subprocess.run(self.program(*args), env=self.env, capture_output=True, text=True, timeout=12,
+                               input=json.dumps(request) if request is not None else None)
         self.assertEqual(value.returncode, code, value.stdout + value.stderr)
         return json.loads(value.stdout) if value.stdout else value.stderr
 
@@ -65,6 +66,74 @@ class Workflow(unittest.TestCase):
 
     def oracle(self):
         return 1 + 9 + 49 + 144
+
+    def test_event_signal_only_for_committed_audit_rows(self):
+        replace = os.replace
+        with Store(self.project, create=True) as store:
+            signal = store.base / EVENT_SIGNAL
+
+            def publish_hint(source, destination):
+                self.assertEqual(destination, signal)
+                self.assertFalse(store.db.in_transaction)
+                with Store(self.project, read_only=True) as reader:
+                    self.assertEqual(reader.db.execute("SELECT count(*) FROM events").fetchone()[0], 2)
+                replace(source, destination)
+
+            with patch("task_protocol.os.replace", side_effect=publish_hint) as notify:
+                with self.assertRaises(sqlite3.IntegrityError):
+                    with store.tx():
+                        store.db.execute("CREATE TABLE must_commit(event INTEGER REFERENCES events(seq) DEFERRABLE INITIALLY DEFERRED)")
+                        store.event(None, "uncommittable")
+                        store.db.execute("INSERT INTO must_commit VALUES(999)")
+                notify.assert_not_called()
+                self.assertFalse(signal.exists())
+                with store.tx():
+                    store.event(None, "first")
+                    with self.assertRaisesRegex(TaskError, "nested"):
+                        with store.tx():
+                            self.fail("nested transaction started")
+                    store.event(None, "second")
+                    self.assertFalse(signal.exists())
+                notify.assert_called_once()
+                self.assertTrue(signal.is_file())
+                with self.assertRaisesRegex(RuntimeError, "abort"):
+                    with store.tx():
+                        store.event(None, "aborted")
+                        raise RuntimeError("abort")
+                with store.tx():
+                    store.db.execute("SAVEPOINT sample")
+                    store.event(None, "discarded")
+                    store.db.execute("ROLLBACK TO sample")
+                    store.db.execute("RELEASE sample")
+                    store.set("observation", {"at": 1})
+                notify.assert_called_once()
+        signal.unlink()
+        self.assertEqual(self.call("status")["observation"], {"at": 1})
+        self.assertFalse(signal.exists())
+
+    def test_collaboration_send_survives_unavailable_signal(self):
+        main = {"session": "main", "root": "main", "native": "Lead", "role": "main", "depth": 0}
+        peer = {"session": "peer", "root": "main", "native": "Peer", "parent": "Lead", "role": "research-collaborator", "depth": 1}
+
+        def collaborate(origin, action, **data):
+            return self.call("collaborate", request={"origin": origin, "action": action, "data": data})
+
+        collaborate(main, "join")
+        member = next(row for row in collaborate(peer, "join")["members"] if row["native"] == "Peer")
+        signal = self.project / ".ru-tasks" / EVENT_SIGNAL
+        signal.unlink()
+        signal.mkdir()  # Replacing a directory with a file fails after the ledger commits.
+        command = {"to": member["id"], "key": "one-message", "text": "Review the control."}
+        sent = collaborate(main, "send", **command)
+        self.assertEqual(sent["notification"], "degraded")
+        self.assertFalse(sent["duplicate"])
+        duplicate = collaborate(main, "send", **command)
+        self.assertTrue(duplicate["duplicate"])
+        self.assertNotIn("notification", duplicate)
+        self.assertEqual(collaborate(peer, "inbox_tip"), {"latest": sent["message"]})
+        with Store(self.project, read_only=True) as store:
+            self.assertEqual(store.db.execute("SELECT count(*) FROM events WHERE name='message_committed'").fetchone()[0], 1)
+            self.assertEqual(list(store.base.glob(".event-signal-*")), [])
 
     def test_dag_parallel_science_gate_revocation_and_reuse(self):
         stage = self.task("sum", "total", "input.dat", ".38", inputs=self.frozen(), expected=2)

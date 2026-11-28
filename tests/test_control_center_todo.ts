@@ -1,7 +1,8 @@
 import { beforeEach, expect, test } from "bun:test";
 import { setLanguage } from "../assets/agent/research-ultra/control_center_i18n";
 import type { TaskSnapshot } from "../assets/agent/research-ultra/control_center_tasks";
-import { todoFrame, todoView, type TodoNode, type TodoOwnerInfo } from "../assets/agent/research-ultra/control_center_todo";
+import { todoView, type TodoNode, type TodoOwnerInfo } from "../assets/agent/research-ultra/control_center_todo";
+import { parseBranchPlan, planBrowser, planHud, unifiedPlan } from "../assets/agent/research-ultra/shared_todo_plan";
 
 beforeEach(() => setLanguage("en"));
 const traceAgent = "a".repeat(24), studyAgent = "b".repeat(24);
@@ -60,33 +61,25 @@ test("five-level project tree counts each obligation once and reports the exact 
 	expect(snapshot.tasks[0]?.id).toBe("study");
 });
 
-test("selection reveals collapsed branches across both groupings and keeps authored text", () => {
+test("focus includes deep scoped work and exact dependency links without merging identical titles", () => {
 	const { snapshot, owners } = fixture();
+	snapshot.tasks.push(task("same-title", 20, { title, creator_root: "other" }));
+	snapshot.tasks.push(task("previous-control", 21, { title: "Older control", state: "succeeded", review: "accepted" }));
+	snapshot.tasks.find(row => row.id === "study")!.deps = [{ task: "previous-control", require: "acceptance" }];
 	const tree = todoView(snapshot, owners)!;
-	const collapsed = new Set(["project", "replication"]);
-	const closed = todoFrame(tree, { collapsed });
-	expect(closed.selected).toBe("project");
-	expect(closed.next).toBeUndefined();
-	expect(closed.lines.join("\n")).toContain("2/7 delivered · 1 verified");
-	const byOwner = todoFrame(tree, { collapsed, groupBy: "agent", focusActive: true });
-	expect(byOwner.selected).toBe("study");
-	const ownerText = byOwner.lines.join("\n");
-	expect(ownerText).toContain("Agent: 0-Trace");
-	expect(ownerText).toContain("Agent: 1-Study");
-	expect(ownerText).toContain(title);
-	expect(ownerText).toContain("project → design → trace → replication → study");
-	expect(ownerText).toContain("independently verified");
-	expect(ownerText).toContain("Revision 7");
-	expect(collapsed).toEqual(new Set(["project", "replication"]));
-
-	const compact = todoFrame(tree, { selected: "study", collapsed, groupBy: "phase", mode: "compact", maxRows: 1 });
-	expect(compact.selected).toBe("study");
-	expect(compact.previous).toBeDefined();
-	expect(compact.lines.some(line => line.includes("验证"))).toBe(true);
-	setLanguage("zh-CN");
-	const localized = todoFrame(tree, { selected: "study", groupBy: "phase" });
-	expect(localized.sections[0]?.title).toBe("RU 共享 Todo · 按阶段");
-	expect(localized.lines.join("\n")).toContain(title);
+	const local = [{ name: "Verification", tasks: [{ content: title, status: "completed" as const }] }];
+	const branch = parseBranchPlan({ root: "project", placements: [{ task: "trace", phase: "Verification" }] })!;
+	const plan = unifiedPlan(local, tree, "session", branch);
+	const panel = planBrowser(plan, "study", [], [], (name, index) => `${index}. ${name}`);
+	expect(panel.rows.filter(row => row.task === "study")).toHaveLength(1);
+	expect(panel.rows.find(row => row.id === "task:study")).toMatchObject({ parent: "task:replication", agent: studyAgent });
+	expect(panel.rows.find(row => row.id === "task:trace")?.parent).toBe("local-phase:0");
+	expect(panel.rows.find(row => row.id === "task:same-title")?.parent).toStartWith("history:");
+	expect(panel.rows.find(row => row.id.startsWith("dependency:study:previous-control"))).toMatchObject({ parent: "task:study", task: "previous-control" });
+	expect(plan.historyCount).toBe(2);
+	expect(panel.rows.find(row => row.id === "task:study")?.label).toContain(title);
+	expect(plan.done).toBe(4);
+	expect(parseBranchPlan({ root: "project", placements: [{ task: "trace" }, { task: "trace" }] })).toBeUndefined();
 });
 
 test("review revocation and stale upstream evidence refresh the whole branch", () => {
@@ -99,7 +92,10 @@ test("review revocation and stale upstream evidence refresh the whole branch", (
 	expect(tree.nodes.get("delivered")?.state).toBe("other");
 	expect(tree.summary.counts).toMatchObject({ delivered: 1, verified: 0, other: 1, cancelled: 1 });
 	expect(tree.nodes.get("project")?.counts).toEqual(tree.summary.counts);
-	expect(todoFrame(tree).lines.join("\n")).toContain("invalid_evidence");
+	const plan = unifiedPlan([], tree, "session", { root: "project", placements: [] });
+	const rows = planBrowser(plan, "delivered", [], [], name => name).rows;
+	expect(rows.find(row => row.id === "task:delivered")?.label).toStartWith("!");
+	expect(rows.find(row => row.id === "task:approved")?.label).toStartWith("◫");
 });
 
 test("legacy claims, gate blockers and review marks remain distinct", () => {
@@ -134,9 +130,9 @@ test("cycle and orphan recovery preserve tasks while the edit surface stays boun
 	expect(tree.order).toHaveLength(n + 3);
 	expect(tree.summary.total).toBe(4);
 	expect(tree.nodes.get(`deep-${n - 1}`)?.depth).toBe(n - 1);
-	const selected = `deep-${n - 2}`;
-	const compact = todoFrame(tree, { selected, mode: "compact", maxRows: 10_000 });
-	expect(compact.selected).toBe(selected);
-	expect(compact.next).toBe(`deep-${n - 1}`);
-	expect(compact.lines.length).toBeLessThanOrEqual(10);
+	const plan = unifiedPlan([], tree, "session", { root: "deep-0", placements: [] });
+	const layout = { measure: Bun.stringWidth, truncate: (value: string, width: number) => value.slice(0, width), wrap: (value: string) => [value] };
+	const rows = planHud(plan, 60, 20, true, false, layout, name => name);
+	expect(rows.length).toBeLessThanOrEqual(14);
+	expect(rows.at(-1)?.text).toContain("History and parallel work");
 });

@@ -3,13 +3,15 @@
 import json
 import os
 import re
+from contextlib import contextmanager
 
 from task_protocol import (
-    COLLAB_KIND, COLLAB_SCOPE, TaskError, artifact_inventory, bindings, bounded_int, clean_label,
+    COLLAB_KIND, COLLAB_SCOPE, MAX_TASKS, TaskError, artifact_inventory, bindings, bounded_int, clean_label,
     fingerprint, gate_reason, ident, input_error, json_text, keys, normalize, receipt_seal, require, topology, wall,
 )
 from harness_trials import Trials
 from research_evidence import Evidence
+from research_mail import MESSAGE_EVENT_INDEX, Mail, message_refs, record_notice
 from scientific_discovery import Discovery
 
 ACTOR = re.compile(r"[a-f0-9]{24}\Z")
@@ -19,7 +21,8 @@ WORK_LIMIT = 16_384
 WORK_PREVIEW = 240
 TODO_FIELDS = "title work parent deps evidence spec phase"
 SPEC_FIELDS = "context goal constraints deliverables acceptance"
-MAIL_TOPICS = ("coordination", "evidence", "disagreement", "falsification", "correction", "dependency", "handoff", "review")
+MAIL_TOPICS = ("coordination", "evidence", "disagreement", "falsification", "correction", "dependency", "handoff",
+               "review", "evidence_request", "experiment_result")
 TODO_EVENTS = ("research_task_defined", "research_task_revised", "research_task_reopened", "research_task_assigned",
                "research_task_claimed", "research_task_transfer", "research_task_release", "research_task_cancel",
                "research_task_finish", "research_task_parked", "research_result_invalidated", "knowledge_bound",
@@ -73,6 +76,27 @@ SCHEMA = (
 )
 
 
+class DefineRejected(TaskError):
+    """A declaration failed inside its write transaction."""
+
+
+@contextmanager
+def defining(path):
+    try:
+        yield
+    except TaskError as error:
+        raise DefineRejected(f"{path}: {error}") from error
+
+
+def definition_keys(value, allowed, path):
+    if not isinstance(value, dict):
+        raise DefineRejected(f"{path}: expected an object")
+    fields = allowed.split()
+    for key in value:
+        if key not in fields:
+            raise DefineRejected(f"{path}: unknown field {json_text(key[:80])}. Allowed fields: {', '.join(fields)}")
+
+
 def scope(store):
     return fingerprint(os.path.normcase(str(store.project)))
 
@@ -92,6 +116,9 @@ def work_identity(document, deps):
     parts = [work_label(document["work"]), document["evidence"], deps]
     if document["replication"] is not None:
         parts.append(work_label(document["replication"]))
+    # Native checklist work is distinct across plans, even after presentation edits.
+    if "native_todo" in document:
+        parts.append(document["native_todo"])
     return fingerprint(parts)
 
 
@@ -114,6 +141,35 @@ def change_document(base, changes):
             else:
                 document["spec"][section] = text(value, 4096, section)
     return document
+
+
+def todo_create_args(args):
+    keys(args, "request plan initial phases", "native Todo declaration")
+    request = text(args.get("request"), 512, "Todo request")
+    plan = ident(args["plan"]) if "plan" in args else None
+    initial = args.get("initial", False)
+    require(type(initial) is bool, "Todo initial must be true or false")
+    require(not initial or plan is None, "Todo initialization does not take a parent plan")
+    phases = args.get("phases")
+    require(isinstance(phases, list) and len(phases) < MAX_TASKS and (initial or phases), "invalid Todo phases")
+    remaining = MAX_TASKS - 1 - len(phases)
+    phase_names, labels = set(), set()
+    for phase in phases:
+        keys(phase, "name items", "Todo phase")
+        name = phase.get("name")
+        require(clean_label(name) == name and bool(name), "invalid Todo phase name")
+        require(name not in phase_names, "duplicate Todo phase name")
+        phase_names.add(name)
+        items = phase.get("items")
+        require(isinstance(items, list) and (initial or items), "invalid or empty Todo phase items")
+        require(len(items) <= remaining, "Todo plan exceeds the project task limit")
+        remaining -= len(items)
+        for item in items:
+            label = work_label(text(item, WORK_LIMIT, "original work"))
+            require(label not in labels, "duplicate Todo work in declaration")
+            labels.add(label)
+    return request, plan, initial, phases
+
 
 def validate_origin(origin):
     keys(origin, "session root native parent depth role", "native actor")
@@ -163,21 +219,18 @@ class Project:
                                                         "depth": depth, "role": role})
         return actor, main
 
-    def snapshot(self, actor=None, *, include_mail=False):
+    def snapshot(self, actor=None, *, include_mail=False, complete_members=False):
         if not self.ready:
             return None
         members = [dict(item) for item in self.db.execute(
-            "SELECT id,native,role,parent,depth" + (",session,root" if include_mail else "") +
-            " FROM ru_participants ORDER BY rowid DESC LIMIT 64")]
-        assignments = [dict(item) for item in self.db.execute("SELECT task,owner,fence FROM ru_assignments ORDER BY rowid DESC LIMIT 64")]
+            "SELECT id,native,role,parent,depth" + (",session,root" if include_mail or complete_members else "") +
+            " FROM ru_participants ORDER BY rowid DESC" + ("" if complete_members else " LIMIT 64"))]
+        assignments = [dict(item) for item in self.db.execute("SELECT task,owner,fence FROM ru_assignments ORDER BY rowid DESC" +
+                                                               ("" if complete_members else " LIMIT 64"))]
         counts = {r[0]: r[1] for r in self.db.execute("SELECT state,count(*) FROM tasks GROUP BY state")}
-        inbox = self.db.execute("SELECT count(*) FROM ru_delivery WHERE recipient=? AND ack IS NULL", (actor,)).fetchone()[0]
+        inbox = Mail(self.store).unread(actor) if actor is not None else 0
         snapshot = {"members": members, "assignments": assignments, "counts": counts, "unread": inbox,
                     "evidence": self.evidence.catalog(12), "checkpoints": self.evidence.checkpoints(12)}
-        if include_mail and self.has_table("ru_message_meta"):
-            snapshot["recentMail"] = [dict(item) for item in self.db.execute("""SELECT m.id,p.root,t.topic,m.task,t.at
-                FROM ru_message_meta t JOIN ru_messages m ON m.id=t.message JOIN ru_participants p ON p.id=m.sender
-                ORDER BY t.message DESC LIMIT 8""")]
         return snapshot
 
     def subscribe(self, actor, action, args):
@@ -228,14 +281,22 @@ class Project:
 
     def task_metadata(self):
         if self.has_table("ru_todo_revisions"):
-            return {r["task"]: dict(r) for r in self.db.execute("""SELECT a.task,a.owner,a.fence,a.bindings,s.assignee,
-                coalesce(r.revision,1) AS revision,r.phase,r.review_required,json_extract(e.data,'$.actor') AS creator
-                FROM ru_assignments a LEFT JOIN ru_todo_assignees s ON s.task=a.task
-                LEFT JOIN ru_todo_revisions r ON r.task=a.task AND r.revision=(
+            fields = "coalesce(r.revision,1) AS revision,r.phase,r.review_required"
+            # Revisioned ledgers index events by task and sequence, including older tasks without revisions.
+            joins = """LEFT JOIN ru_todo_revisions r ON r.task=a.task AND r.revision=(
                     SELECT max(revision) FROM ru_todo_revisions WHERE task=a.task)
-                LEFT JOIN ru_todo_revisions initial ON initial.task=a.task AND initial.revision=1
-                LEFT JOIN events e ON e.seq=initial.event""")}
-        return {r["task"]: dict(r) | {"revision": 1} for r in self.db.execute("SELECT task,owner,fence,bindings FROM ru_assignments")}
+                LEFT JOIN events e ON e.seq=(SELECT seq FROM events WHERE task=a.task
+                    AND name='research_task_defined' ORDER BY seq LIMIT 1)"""
+        else:
+            fields = "1 AS revision"
+            # Old ledgers may lack the task-history index. Find their definition events in one pass.
+            joins = """LEFT JOIN (SELECT task,min(seq) AS seq FROM events WHERE name='research_task_defined' GROUP BY task)
+                origin ON origin.task=a.task LEFT JOIN events e ON e.seq=origin.seq"""
+        if self.has_table("ru_todo_assignees"):
+            fields += ",s.assignee"
+            joins += " LEFT JOIN ru_todo_assignees s ON s.task=a.task"
+        return {r["task"]: dict(r) for r in self.db.execute(f"""SELECT a.task,a.owner,a.fence,a.bindings,
+            {fields},json_extract(e.data,'$.actor') AS creator FROM ru_assignments a {joins}""")}
 
     def project_task(self, row, rows, gates, metadata, science):
         name, state, result = row["id"], row["state"], row["result"] or {}
@@ -329,7 +390,7 @@ class Project:
                 if meta:
                     document, saved = self.document(row, self.assignment(name))
                     item.update(work=document["work"], spec=document["spec"], replication=document["replication"],
-                                creator=meta.get("creator") or self.creator(name)[0])
+                                creator=meta.get("creator"))
                     if saved:
                         archived = self.db.execute("SELECT prior_outcome FROM ru_todo_revisions WHERE task=? "
                             "AND prior_outcome IS NOT NULL ORDER BY revision DESC LIMIT 1", (name,)).fetchone()
@@ -441,50 +502,148 @@ class Project:
         self.save_revision(name, 1, event, document, identity)
 
     def defined(self, actor, args):
-        keys(args, "tasks", "research task declaration")
+        definition_keys(args, "tasks", "data")
         raw = args.get("tasks")
-        require(isinstance(raw, list) and 0 < len(raw) <= 12, "declare 1..12 research tasks atomically")
+        if not isinstance(raw, list) or not 0 < len(raw) <= 12:
+            raise DefineRejected("data.tasks: supply an array of 1–12 task objects")
         self.setup_todo()
         specs, definitions, groups = [], {}, set()
-        for item in raw:
-            keys(item, f"id group replication {TODO_FIELDS}", "research task")
-            name = ident(item.get("id"))
-            require(name not in definitions, "duplicate task ID in declaration")
+        network_sources = {}
+        for index, item in enumerate(raw):
+            path = f"data.tasks[{index}]"
+            definition_keys(item, f"id {TODO_FIELDS} group replication fromNetwork", path)
+            with defining(f"{path}.id"):
+                name = ident(item.get("id"))
+                require(name not in definitions, "duplicate task ID in declaration")
             group = item.get("group", False)
-            require(type(group) is bool, "group must be true or false")
+            if type(group) is not bool:
+                raise DefineRejected(f"{path}.group: expected true or false")
+            if "fromNetwork" in item:
+                with defining(f"{path}.fromNetwork"):
+                    require(self.store.network_path is not None and not group, "network citations require an authorized work task")
+                    from research_network import Network
+                    session = self.db.execute("SELECT session FROM ru_participants WHERE id=?", (actor,)).fetchone()[0]
+                    with Network(self.store.network_path, self.store.project, self.store.knowledge_path, read_only=True) as network, network.transaction():
+                        network_sources[name] = network.message_action_source(session, item["fromNetwork"])
             replication = item.get("replication")
             if replication is not None:
-                text(replication, 80, "distinct replication label")
-            require("work" in item, "research task requires its original work")
+                with defining(f"{path}.replication"):
+                    text(replication, 80, "distinct replication label")
+            if "work" not in item:
+                raise DefineRejected(f"{path}.work: supply the full Markdown assignment, even when spec.goal is present")
+            if "spec" in item:
+                definition_keys(item["spec"], SPEC_FIELDS, f"{path}.spec")
+            if isinstance(deps := item.get("deps"), list):
+                for edge, dep in enumerate(deps):
+                    definition_keys(dep, "task require path", f"{path}.deps[{edge}]")
             defaults = {"title": name, "work": None, "parent": None,
                         "deps": [], "evidence": [], "spec": {}, "phase": None, "group": group, "replication": replication}
-            document = change_document(defaults, item)
-            specs.append(self.compile(name, document, evidence_changed=True))
+            with defining(path):
+                document = change_document(defaults, item)
+                specs.append(self.compile(name, document, evidence_changed=True))
             definitions[name] = document
             if group:
                 groups.add(name)
-        require(not any(dep["task"] in groups for spec in specs for dep in spec["deps"]),
-                "work dependencies cannot target presentation groups")
-        added = self.store.register(None, specs)
-        for name, document in definitions.items():
-            if name in added:
-                self.create_task(name, actor, document)
-                continue
-            prior = self.assignment(name)
-            require(prior is not None, "task identity or evidence closure changed")
-            saved = self.revision_row(name)
-            if saved:
-                previous = json.loads(saved["body"])
-                work_matches = (work_label(previous["work"]) == work_label(document["work"]) if previous["work"] is not None
-                                else prior["work"] == work_identity(document, document["deps"]))
-                same = work_matches and all(previous[key] == document[key] for key in ("spec", "phase", "group", "replication"))
-            else:
-                same = (prior["work"] == work_identity(document, document["deps"]) and document["phase"] is None
-                        and not (document["group"] or document["spec"]))
-            require(same and self.evidence.required(name) == document["evidence"], "task identity or evidence closure changed")
-            if prior["work_json"] is None:
-                self.db.execute("UPDATE ru_assignments SET work_json=? WHERE task=?", (json_text(document["work"]), name))
+        if groups:
+            for index, spec in enumerate(specs):
+                for edge, dep in enumerate(spec["deps"]):
+                    if dep["task"] in groups:
+                        raise DefineRejected(f"data.tasks[{index}].deps[{edge}].task: work dependencies cannot target "
+                                             f"presentation groups ({dep['task']})")
+        with defining("data.tasks"):
+            added = self.store.register(None, specs)
+        for index, (name, document) in enumerate(definitions.items()):
+            with defining(f"data.tasks[{index}] ({name})"):
+                if name in added:
+                    source = network_sources.get(name)
+                    self.create_task(name, actor, document, detail={"network_source": source} if source else None)
+                    continue
+                prior = self.assignment(name)
+                require(prior is not None, "task identity or evidence closure changed")
+                saved = self.revision_row(name)
+                if saved:
+                    previous = json.loads(saved["body"])
+                    work_matches = (work_label(previous["work"]) == work_label(document["work"]) if previous["work"] is not None
+                                    else prior["work"] == work_identity(document, document["deps"]))
+                    same = work_matches and all(previous[key] == document[key] for key in ("spec", "phase", "group", "replication"))
+                else:
+                    same = (prior["work"] == work_identity(document, document["deps"]) and document["phase"] is None
+                            and not (document["group"] or document["spec"]))
+                require(same and self.evidence.required(name) == document["evidence"], "task identity or evidence closure changed")
+                if name in network_sources:
+                    _, event = self.creator(name)
+                    raw_source = self.db.execute("SELECT data FROM events WHERE seq=?", (event,)).fetchone()
+                    require(raw_source and json.loads(raw_source[0]).get("network_source") == network_sources[name],
+                            "the original declaration has a different network citation")
+                if prior["work_json"] is None:
+                    self.db.execute("UPDATE ru_assignments SET work_json=? WHERE task=?", (json_text(document["work"]), name))
         return {"registered": added}
+
+    def todo_create(self, actor, request, target, initial, phases):
+        member = self.db.execute("SELECT root FROM ru_participants WHERE id=?", (actor,)).fetchone()
+        require(member is not None, "join the project first")
+        request_key = fingerprint([actor, request])
+        initial_plan = f"todo-plan-{request_key[:32]}"
+        leaf_prefix = f"todo-task-{request_key[:32]}"
+        first_leaf = f"{leaf_prefix}-0"
+        plan = initial_plan if initial else target
+        if plan is None:
+            plan = f"todo-plan-{fingerprint(['default', member['root']])[:32]}"
+        digest = fingerprint([plan, initial, phases])
+        # A nonempty operation records its receipt on its first leaf. An empty init records it on its plan.
+        previous = self.db.execute("SELECT data FROM events WHERE task IN (?,?) AND name='native_todo_created'",
+                                   (first_leaf, initial_plan)).fetchone()
+        if previous is not None:
+            receipt = json.loads(previous[0])
+            require(receipt["request"] == request_key and receipt["fingerprint"] == digest,
+                    "Todo request already binds different content")
+            return {"plan": receipt["plan"], "tasks": receipt["tasks"]}
+
+        rows = self.store.tasks()
+        require(target is None or plan in rows, "unknown Todo parent plan or task")
+        protected = Discovery(self.store).development_exclusions(rows) if plan in rows else set()
+        require(plan not in protected, "protected research cannot have native Todo work")
+        definitions = {}
+        leaves = []
+
+        def add(name, work, title, parent, phase, marker):
+            require(name not in rows and name not in definitions, "native Todo ID already exists")
+            definitions[name] = {"title": title, "work": work, "parent": parent, "phase": phase,
+                                 "deps": [], "evidence": [], "spec": {}, "group": marker[1] != "task",
+                                 "replication": None, "native_todo": marker}
+
+        def group(name, title, parent, kind, phase=None):
+            marker = [plan, kind, phase]
+            row = rows.get(name)
+            if row is None:
+                add(name, title, title, parent, phase, marker)
+                return
+            require(name not in protected, "protected research cannot have native Todo work")
+            saved = self.revision_row(name)
+            require(not initial and row["state"] == "group" and row["spec"]["parent"] == parent and saved is not None
+                    and json.loads(saved["body"]).get("native_todo") == marker, "native Todo group identity changed")
+
+        if target is None:
+            group(plan, "Todo plan", None, "plan")
+        for phase in phases:
+            label = phase["name"]
+            parent = f"todo-phase-{fingerprint([plan, label])[:32]}"
+            group(parent, label, plan, "phase", label)
+            for work in phase["items"]:
+                name = f"{leaf_prefix}-{len(leaves)}"
+                title = clean_label(" ".join(work.split())) or name
+                add(name, work, title, parent, label, [plan, "task", None])
+                leaves.append(name)
+
+        self.setup_todo()
+        specs = [self.compile(name, document, evidence_changed=True) for name, document in definitions.items()]
+        self.store.register(None, specs)
+        for name, document in definitions.items():
+            self.create_task(name, actor, document)
+        result = {"plan": plan, "tasks": leaves}
+        self.store.event(first_leaf if leaves else plan, "native_todo_created",
+                         {"actor": actor, "request": request_key, "fingerprint": digest, **result})
+        return result
 
     def update_task(self, action, actor, main, args):
         keys(args, "task expected reason changes" + (" fence" if action == "revise" else " successor science"), action)
@@ -739,20 +898,23 @@ class Project:
         self.db.execute("UPDATE ru_assignments SET owner=?,fence=?,result=? WHERE task=?", (owner, fence, result, name))
         if action == "cancel" and self.has_table("ru_todo_assignees"):
             self.db.execute("DELETE FROM ru_todo_assignees WHERE task=?", (name,))
-        self.store.event(name, f"research_task_{action}", {"actor": actor, "owner": owner,
+        event = self.store.event(name, f"research_task_{action}", {"actor": actor, "owner": owner,
             "previous_owner": current["owner"], "fence": fence, "state": state, "reason": reason})
+        if action in ("transfer", "finish", "cancel"):
+            record_notice(self.store, event)
         return {"task": name, "state": state, "fence": fence}
 
     def send(self, actor, main, args):
-        keys(args, "to task text key priority replyTo topic visibility", "project message")
+        keys(args, "to task text key priority replyTo topic visibility evidence science", "project message")
+        mail = Mail(self.store)
+        refs = message_refs(args)
         recipient = args.get("to")
         task = ident(args["task"]) if args.get("task") is not None else None
         parent = args.get("replyTo")
+        reply = None
         if parent is not None:
             parent = bounded_int(parent, 1, 2**53 - 1, "message ID")
-            require(self.db.execute("SELECT 1 FROM ru_messages m LEFT JOIN ru_delivery d ON m.id=d.message AND d.recipient=? "
-                                    "WHERE m.id=? AND (m.sender=? OR d.recipient IS NOT NULL) AND m.task IS ?",
-                                    (actor, parent, actor, task)).fetchone(), "reply does not belong to this conversation")
+            reply = mail.reply_scope(actor, parent, task)
         request = ident(args.get("key"))
         body = text(args.get("text"), 2000, "message")
         priority = bounded_int(args.get("priority", 0), 0, 2, "priority")
@@ -766,11 +928,12 @@ class Project:
                     "message key already binds different content")
             metadata = self.db.execute("SELECT topic,visibility FROM ru_message_meta WHERE message=?",
                                        (previous["id"],)).fetchone() if has_meta else None
-            require((topic, visibility) == (tuple(metadata) if metadata else (None, "private")),
+            require((topic, visibility) == (tuple(metadata) if metadata else (None, "private")) and refs == mail.refs(previous["id"]),
                     "message key already binds different content")
             return {"message": previous["id"], "duplicate": True, "recipients": []}
         if task is not None:
             require(self.db.execute("SELECT 1 FROM tasks WHERE id=?", (task,)).fetchone(), "unknown task thread")
+        mail.validate_refs(task, refs)
         if recipient == "project":
             require(main and task is not None and priority < 2, "project announcements require the lead and a task at normal priority")
             recipients = [row[0] for row in self.db.execute("SELECT id FROM ru_participants WHERE id<>? ORDER BY rowid LIMIT 65", (actor,))]
@@ -786,6 +949,7 @@ class Project:
             recipients = [self.assignee(recipient)]
         require(len(recipients) <= 64, "choose a direct recipient for a larger group")
         require(recipients and actor not in recipients, "no distinct recipient")
+        mail.validate_reply(reply, recipients, visibility)
         target = None
         if priority == 2 or visibility == "operator":
             require(recipient not in ("project", "team", "subscribers"), "operator visibility requires a direct same-root recipient")
@@ -793,8 +957,6 @@ class Project:
                                      "WHERE p.id=? AND s.id=? AND p.root=s.root", (recipients[0], actor)).fetchone()
         if visibility == "operator":
             require(target is not None, "operator visibility requires a direct same-root recipient")
-            require(task is None or not self.protected_thread(task, self.store.tasks()),
-                    "protected research threads cannot be shared with the operator view")
         message = self.db.execute("INSERT INTO ru_messages(sender,request,task,body,priority,scope,reply_to) VALUES(?,?,?,?,?,?,?)",
                                   (actor, request, task, body, priority, recipient, parent)).lastrowid
         self.db.executemany("INSERT INTO ru_delivery(message,recipient) VALUES(?,?)", ((message, r) for r in recipients))
@@ -802,39 +964,16 @@ class Project:
         if not has_meta:
             self.db.execute(MAIL_SCHEMA)
         self.db.execute("INSERT INTO ru_message_meta SELECT ?,?,?,at FROM events WHERE seq=?", (message, topic, visibility, event))
+        self.db.execute(MESSAGE_EVENT_INDEX)
+        mail.save_refs(message, refs)
         result = {"message": message, "duplicate": False, "recipients": recipients}
-        if priority == 2 and target is not None:
+        if priority == 2 and target is not None and parent is None:
             result["live_target"] = dict(target)
         return result
 
-    def inbox(self, actor, args):
-        keys(args, "limit", "inbox")
-        limit = bounded_int(args.get("limit", 8), 1, 12, "inbox limit")
-        metadata = self.has_table("ru_message_meta")
-        select = ",t.topic,t.visibility" if metadata else ""
-        join = " LEFT JOIN ru_message_meta t ON t.message=m.id" if metadata else ""
-        messages = self.db.execute(f"SELECT m.id,m.sender,m.task,m.body,m.priority,m.reply_to{select} FROM ru_delivery d "
-                                   f"JOIN ru_messages m ON m.id=d.message{join} WHERE d.recipient=? AND d.ack IS NULL "
-                                   "ORDER BY m.priority DESC,m.id LIMIT ?", (actor, limit + 1)).fetchall()
-        return {"messages": [{key: row[key] for key in row.keys() if key not in ("topic", "visibility") or
-                             row[key] not in (None, "private")} for row in messages[:limit]], "more": len(messages) > limit}
-
-    def ack(self, actor, args):
-        keys(args, "messages", "message acknowledgment")
-        messages = args.get("messages")
-        require(isinstance(messages, list) and 0 < len(messages) <= 24, "acknowledge 1..24 messages")
-        changed = []
-        for message in dict.fromkeys(bounded_int(m, 1, 2**53 - 1, "message ID") for m in messages):
-            row = self.db.execute("SELECT ack FROM ru_delivery WHERE message=? AND recipient=?", (message, actor)).fetchone()
-            require(row is not None, "message is not addressed to this Agent")
-            if row[0] is None:
-                self.db.execute("UPDATE ru_delivery SET ack=? WHERE message=? AND recipient=?", (wall(), message, actor))
-                changed.append(message)
-        if changed:
-            self.store.event(None, "messages_acknowledged", {"actor": actor, "messages": changed})
-        return {"acked": changed}
-
     def execute(self, actor, main, action, args):
+        if action == "define":
+            return self.defined(actor, args)
         require(isinstance(args, dict), "project tool arguments must be an object")
         if action == "join":
             keys(args, "", action)
@@ -846,8 +985,8 @@ class Project:
             revision = bounded_int(args["revision"], 1, 2**31 - 1, "task revision") if "revision" in args else None
             before = bounded_int(args.get("before", 2**53 - 1), 1, 2**53 - 1, "audit sequence")
             return self.board(actor, task, revision=revision, before=before)
-        if action == "define":
-            return self.defined(actor, args)
+        if action == "todo_create":
+            return self.todo_create(actor, *todo_create_args(args))
         if action in ("revise", "reopen"):
             return self.update_task(action, actor, main, args)
         if action == "assign":
@@ -879,14 +1018,16 @@ class Project:
         if action in ("subscribe", "unsubscribe"):
             return self.subscribe(actor, action, args)
         if action == "inbox":
-            return self.inbox(actor, args)
+            return Mail(self.store).inbox(actor, args)
         if action == "inbox_tip":
-            keys(args, "", action)
-            row = self.db.execute("SELECT message FROM ru_delivery WHERE recipient=? AND ack IS NULL "
-                                  "ORDER BY message DESC LIMIT 1", (actor,)).fetchone()
-            return {"latest": row[0] if row else None}
+            keys(args, "includeSubscriptions", action)
+            include_subscriptions = args.get("includeSubscriptions", False)
+            require(type(include_subscriptions) is bool, "includeSubscriptions must be a boolean")
+            return Mail(self.store).tip(actor, include_subscriptions=include_subscriptions)
+        if action == "mail_wait":
+            return Mail(self.store).wait(actor, args)
         if action == "ack":
-            return self.ack(actor, args)
+            return Mail(self.store).ack(actor, args)
         if action == "deliverable":
             keys(args, "task", action)
             name = ident(args.get("task"))

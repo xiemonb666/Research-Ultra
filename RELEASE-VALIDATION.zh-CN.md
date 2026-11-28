@@ -14,6 +14,17 @@
 
 `0.3.2` 的 ConPTY 首屏计时在 `Alt+X` 后首次显示全屏概览及上下文预算时停止。`0.3.1` 本地回执中误标为 `fullscreen open` 的 143.8 ms 还包括截图、页面切换、英文偏好持久化与返回英文概览。这个数值记录的是这段交互序列。
 
+## v0.3.4
+
+Windows ConPTY 的两个独立 OMP 19.2.0 进程使用临时安装根和本机 Responses 测试服务。验证覆盖 `LVCN` 到 `DS-LVCN` 的会话定位、接收方弹窗、缺少 `discover` 时阻止投递、精确回复和委托绑定。回环还核对了 30 秒默认批准、草稿保留、关闭后回查、科研影响与原生回滚。浏览面板产生零模型请求。 [验证程序](tests/verify_cross_session.py)
+
+复现时先下载原样的 `Research-Ultra-0.3.2.zip`。安装 `pywinpty`、`pyte==0.8.2`，截图另需 `Pillow`。脚本用公开发行包作为升级与回滚基线，可通过 `--native` 指定 `omp.exe` 的位置。 [基线下载](https://github.com/xiemonb666/Research-Ultra/releases/tag/v0.3.2)
+
+```powershell
+python -B -m unittest discover -s tests -p test_research_network.py
+python -B tests/verify_cross_session.py --baseline 'C:\path\to\Research-Ultra-0.3.2.zip' --artifacts ./verification
+```
+
 ## 工程验收
 
 | 检查 | 通过条件 |
