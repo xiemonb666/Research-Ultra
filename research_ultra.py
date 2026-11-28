@@ -20,6 +20,7 @@ FIXED_EXPORT = (".gitignore", "release.json", "research_ultra.py", "README.md", 
 PUBLIC_EXTRAS = ("CONTEXT-BUDGET.md", "READINESS.md", "MANUAL.zh-CN.md", "tests/verify_rollover.ts",
                  "CONTROL-CENTER.zh-CN.md", "TASKS.zh-CN.md", "tests/verify_control_center.py", "tests/control_center_probe.ts",
                  "tests/test_control_center.ts", "tests/test_tasks.py", "tests/task_payload.py",
+                 "tests/test_control_center_journal.ts", "tests/test_control_center_research.ts", "tests/test_control_center_todo.ts",
                  "GPU-TELEMETRY.zh-CN.md", "tests/test_gpu_telemetry.py",
                  "tests/verify_context_view.ts", "tests/verify_context_view.py", "tests/verify_revision_refetch.ts",
                  "tests/verify_revision_refetch.py", "studies/revision-refetch/PLAN.md", "studies/revision-refetch/RESULTS.json",
@@ -38,6 +39,10 @@ PUBLIC_EXTRAS = ("CONTEXT-BUDGET.md", "READINESS.md", "MANUAL.zh-CN.md", "tests/
                  "studies/long-horizon/CONTINUATION-RESULTS.json",
                  "studies/production-optimization/filip-live-result-0.1.9.json",
                  "studies/production-optimization/pontius-harness-result-0.1.9.json")
+PUBLIC_EXTRAS += ("ARCHITECTURE.zh-CN.md", "HISTORY.zh-CN.md", "RELEASE-VALIDATION.zh-CN.md", "tests/test_research_project.py",
+                  "tests/verify_research_project.py", "tests/verify_knowledge_science.py", "SCIENTIFIC-DISCOVERY.zh-CN.md", "RU-SKB.zh-CN.md", "LICENSE")
+PUBLIC_EXTRAS += ("studies/core-mechanisms/influence_worker.py", "studies/core-mechanisms/influence_study.py",
+                  "studies/core-mechanisms/transfer_study.py")
 
 
 class ReleaseError(Exception):
@@ -240,7 +245,19 @@ def install(root, source):
     return result
 
 
-def invocation(root, state, args, clm_manifest=None, *, carry_plan=None, control_center=True):
+def project_root(cwd):
+    current = cwd.resolve(strict=True)
+    if (current / ".ru-tasks" / "state.sqlite").exists():
+        return current
+    for parent in (current, *current.parents[:11]):
+        marker = parent / ".git"
+        if not marker.is_symlink() and (marker.is_dir() or marker.is_file()):
+            return parent
+    return current
+
+
+def invocation(root, state, args, clm_manifest=None, *, carry_plan=None, control_center=True, project_tools=True,
+               context_offload=False, knowledge=True):
     ident = state["active"]
     if ident is None:
         raise ReleaseError("No active release; run install first")
@@ -254,17 +271,33 @@ def invocation(root, state, args, clm_manifest=None, *, carry_plan=None, control
         call += ["--config", str(overrides)]
     env = environment(root)
     env.pop("OMP_RU_RELEASE", None)
-    for key in ("OMP_RU_TASK_DRIVER", "OMP_RU_TASK_PYTHON", "OMP_RU_NATIVE_JOB"):
+    for key in ("OMP_RU_TASK_DRIVER", "OMP_RU_TASK_PYTHON", "OMP_RU_NATIVE_JOB", "OMP_RU_PROJECT_ROOT", "OMP_RU_PROJECT_CWD", "OMP_RU_CENTER_ROOT", "OMP_RU_CONTEXT_OFFLOAD"):
         env.pop(key, None)
+    env.pop("OMP_RU_KNOWLEDGE_DB", None)
+    assets = base / "assets" / "agent" / "research-ultra"
     center = "research-ultra/control_center.ts"
     native_extensions_only = any(a in {"--no-tools", "--no-extensions", "--trusted-extension", "-p", "--print", "--mode"}
                                  or a.startswith(("--trusted-extension=", "--mode=")) for a in args)
+    cwd = Path.cwd().resolve()
+    project = project_root(cwd) if not native_extensions_only else cwd
     if control_center and not native_extensions_only and center in release(base)["assets"]:
         env["OMP_RU_RELEASE"] = ident
-        call += ["-e", str(profile(root) / center)]
+        env["OMP_RU_CENTER_ROOT"] = str(project)
+        call += ["-e", str(assets / "control_center.ts")]
         driver = "research-ultra/tasks.py"
         if driver in release(base)["assets"]:
-            env.update(OMP_RU_TASK_PYTHON=sys.executable, OMP_RU_TASK_DRIVER=str(profile(root) / driver))
+            env.update(OMP_RU_TASK_PYTHON=sys.executable, OMP_RU_TASK_DRIVER=str(assets / "tasks.py"))
+    cooperation = "research-ultra/research_collaboration.ts"
+    if project_tools and not native_extensions_only and cooperation in release(base)["assets"]:
+        if knowledge and (assets / "research_knowledge.py").is_file():
+            env["OMP_RU_KNOWLEDGE_DB"] = str(regular(root, "knowledge.sqlite"))
+        call += ["-e", str(base / "assets" / "agent" / cooperation)]
+        env.update(OMP_RU_PROJECT_ROOT=str(project), OMP_RU_PROJECT_CWD=str(cwd), OMP_RU_TASK_PYTHON=sys.executable,
+                   OMP_RU_TASK_DRIVER=str(assets / "tasks.py"))
+        if context_offload:
+            env["OMP_RU_CONTEXT_OFFLOAD"] = "1"
+    elif context_offload:
+        raise ReleaseError("Context offload requires the interactive project tools")
     if clm_manifest is not None:
         env["OMP_CLM_MANIFEST"] = str(clm_manifest.resolve(strict=True))
         call += ["-e", str(profile(root) / "research-ultra" / "clm_workset.ts")]
@@ -307,6 +340,9 @@ def main(argv=None):
     launch.add_argument("--clm-manifest", type=Path)
     launch.add_argument("--carry-plan", type=Path, help="enable /research-carry with an evaluator-authorized plan")
     launch.add_argument("--no-control-center", action="store_true", help="launch without the native research dashboard")
+    launch.add_argument("--no-project-tools", action="store_true", help="launch without the project collaboration tools")
+    launch.add_argument("--context-offload", action="store_true", help="enable model-directed offload of earlier evidence packets")
+    launch.add_argument("--no-knowledge", action="store_true", help="launch without shared RU-SKB access")
     launch.add_argument("omp_args", nargs=argparse.REMAINDER)
     sub.add_parser("pack").add_argument("file", type=Path)
     audit = sub.add_parser("audit", help="run cache_audit.py against the selected profile (read-only)")
@@ -335,7 +371,12 @@ def main(argv=None):
                     raise ReleaseError("The active release does not provide workstation orchestration")
                 apply_transition(root, selected, selected, write=False)
                 forwarded = args.task_args[1:] if args.task_args[:1] == ["--"] else args.task_args
-                return subprocess.call([sys.executable, "-B", str(profile(root) / script), *forwarded])
+                script_root = snapshot / "assets" / "agent" if "assets/agent/research-ultra/research_collaboration.ts" in manifest else profile(root)
+                env = dict(os.environ)
+                env.pop("OMP_RU_KNOWLEDGE_DB", None)
+                if "assets/agent/research-ultra/research_knowledge.py" in manifest:
+                    env["OMP_RU_KNOWLEDGE_DB"] = str(regular(root, "knowledge.sqlite"))
+                return subprocess.call([sys.executable, "-B", str(script_root / script), *forwarded], env=env)
             if args.action == "budget":
                 entry = "assets/agent/research-ultra/context_budget.py"
                 if entry not in manifest:
@@ -357,7 +398,8 @@ def main(argv=None):
             if args.action == "launch":
                 forwarded = args.omp_args[1:] if args.omp_args[:1] == ["--"] else args.omp_args
                 call, env = invocation(root, state, forwarded, args.clm_manifest, carry_plan=args.carry_plan,
-                                       control_center=not args.no_control_center)
+                                       control_center=not args.no_control_center, project_tools=not args.no_project_tools,
+                                       context_offload=args.context_offload, knowledge=not args.no_knowledge)
                 return subprocess.call(call, env=env)
             if args.action == "rollback":
                 if state["previous"] is None:

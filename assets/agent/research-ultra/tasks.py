@@ -17,10 +17,17 @@ from pathlib import Path
 
 from run import gpu_lease, sha256
 from gpu_telemetry import MAX_AGE_S, admission_devices, age as gpu_age, collect_gpu, public as gpu_public
+from harness_operations import read_snapshot, settle_wave, status as harness_status
+from harness_trials import Trials
+import research_blind as blind
+from research_evidence import Evidence
+from research_knowledge import Knowledge, public_pin
+from research_project import Project, validate_origin
+from scientific_discovery import Discovery
 from task_events import Events
 from task_process import Child, host_capacity
-from task_protocol import (ATTESTATIONS, SCHEMA, Store, TaskError, artifact_inventory, attest, bindings,
-                           clean_label, ident, input_error, json_text, project_file, receipt_seal, require,
+from task_protocol import (ATTESTATIONS, COLLAB_KIND, COLLAB_SCOPE, SCHEMA, Store, TaskError, artifact_inventory, attest, bindings,
+                           clean_label, gate_reason, ident, input_error, json_text, keys, project_file, receipt_seal, require,
                            safe_env, wall)
 from task_schedule import Supply, measured_profiles, order, paths
 
@@ -91,12 +98,22 @@ def materialize(project, spec, result, *, partial=False):
     return None
 
 
+def select_step(store, request, *, reserved=None):
+    keys(request, "kind data", "adaptive research step")
+    kind, data = request.get("kind"), request.get("data")
+    if kind == "harness":
+        return Trials(store).next_work(data, reserved=reserved)
+    require(kind == "science", "select a Harness or scientific step")
+    return Discovery(store).status(data, reserved=reserved, choose=True)
+
+
 class Attempt:
-    def __init__(self, store, row, allocation, overlap, stopping, gpu_gate=None):
+    def __init__(self, store, row, allocation, overlap, stopping, gpu_gate=None, *, advance=None):
         self.project, self.base = store.project, store.base
         self.row, self.spec, self.allocation = row, row["spec"], allocation
         self.name, self.overlap, self.stopping = row["id"], overlap, stopping
         self.gpu_gate = gpu_gate
+        self.advance = advance
         self.lock = threading.Lock()
         self.child = None
         self.live = {}
@@ -123,7 +140,7 @@ class Attempt:
             # Hash outside the DB write lock. Recheck gate identity and shutdown under the same lock as dispatch.
             with Store(self.project) as store:
                 rows, gates = store.tasks(), store.gates()
-                recorded, error = bindings(self.project, self.row, rows, gates, verify=True)
+                recorded, error = bindings(store, self.row, rows, gates, verify=True)
                 error = error or input_error(self.project, spec)
                 if error:
                     return "invalid_evidence", error, result
@@ -147,7 +164,7 @@ class Attempt:
                 operation = "claiming final authorization"
                 with store.tx():
                     current = store.tasks()
-                    fresh, changed = bindings(self.project, self.row, current, store.gates())
+                    fresh, changed = bindings(store, self.row, current, store.gates())
                     if not current[self.name]["approved"]:
                         return "interrupted", "approval withdrawn before dispatch", result
                     if changed or fresh != recorded:
@@ -156,6 +173,13 @@ class Attempt:
                         return "interrupted", "stopped before launch", result
                     if frame is not None and gpu_age(frame) >= MAX_AGE_S:
                         return "gpu_deferred", "GPU observation expired before launch", {"gpu_frame": frame}
+                    if self.advance is not None:
+                        try:
+                            selected = select_step(store, self.advance, reserved=self.name)
+                        except TaskError:
+                            selected = None
+                        if selected != self.allocation["research_step"]:
+                            return "research_step_deferred", "accepted evidence or research selection changed before launch", result
                     folder.mkdir(exist_ok=False)
                     result["bindings"] = recorded
                     operation = "starting the owned process"
@@ -225,7 +249,7 @@ class Attempt:
             reason = input_error(self.project, spec) or materialize(self.project, spec, result)
             if not reason:
                 with Store(self.project) as store:
-                    bound, error = bindings(self.project, self.row, store.tasks(), store.gates(), verify=True)
+                    bound, error = bindings(store, self.row, store.tasks(), store.gates(), verify=True)
                 reason = error or ("dependency version changed during execution" if bound != result["bindings"] else None)
             if reason:
                 state = "invalid_evidence"
@@ -234,15 +258,30 @@ class Attempt:
         return state, reason, result
 
 
-def view(store, *, host=None, gpu_frame=None, attempts=None, chain=None, now=None):
+def view(store, *, host=None, gpu_frame=None, attempts=None, chain=None, now=None, include_harness=False):
     rows, gates = store.tasks(), store.gates()
+    project = Project(store) if store.setting(COLLAB_SCOPE) is not None else None
+    metadata, protocols = (project.task_metadata(), project.protocols()) if project else ({}, {})
+    limit = project.agent_limit() if project else None
+    all_claims_reserved = limit is not None and limit <= store.agent_slots_in_use()
     job_rows = []
     for name, row in rows.items():
         spec, result = row["spec"], row["result"] or {}
         live = attempts[name].snapshot() if attempts and name in attempts else {}
         logs = store.base / "runs" / name
-        _, blocked = bindings(store.project, row, rows, gates) if row["state"] == "queued" else (None, None)
-        reason = ("awaiting task approval" if not row["approved"] else blocked or row["reason"] or
+        extra = project.project_task(row, rows, gates, metadata.get(name, {}), protocols.get(name)) if project else {}
+        blocked = extra.get("blocked")
+        if row["state"] == "queued" and not blocked:
+            if not project:
+                _, blocked = bindings(store, row, rows, gates, authorize=False)
+            elif spec["kind"] != COLLAB_KIND and row["approved"]:
+                blocked = row["reason"]
+            elif spec["kind"] == COLLAB_KIND and all_claims_reserved:
+                blocked = "all project Agent claims are reserved"
+            if blocked:
+                extra["blocked"] = blocked
+        awaiting = "available for a project Agent claim" if spec["kind"] == COLLAB_KIND else "awaiting task approval" if not row["approved"] else None
+        reason = (blocked or awaiting or row["reason"] or
                   ("awaiting native/external handoff" if not spec["argv"] else "ready; start the scheduler")) if row["state"] == "queued" else row["reason"]
         job_rows.append({"id": name, "title": spec["title"], "kind": spec["kind"], "parent": spec["parent"], "state": row["state"],
                          "approved": bool(row["approved"]), "deps": spec["deps"], "reason": reason,
@@ -252,16 +291,30 @@ def view(store, *, host=None, gpu_frame=None, attempts=None, chain=None, now=Non
                          "artifacts": [{"path": p, "sha256": h} for p, h in result.get("artifacts", {}).items()],
                          "logs": [kind for kind in ("stdout", "stderr") if (logs / (kind + ".log")).is_file()],
                          "receipt": "verified at completion" if result.get("receipt") else "not verified" if spec["receipt"] else None,
-                         "attestations": [kind for kind in ATTESTATIONS if (name, kind) in gates],
+                         "attestations": [kind for kind in ATTESTATIONS if extra.get("review") != "invalid_evidence"
+                                          and (name, kind) in gates and not gate_reason(
+                                              store.project, row, {"task": name, "require": kind}, gates)],
                          "checkpoint": spec["checkpoint"] if spec["checkpoint"] in result.get("artifacts", {}) else None,
-                         "usage": live.get("usage") or result.get("usage"), "telemetry": live.get("telemetry") or result.get("telemetry")})
+                         "usage": live.get("usage") or result.get("usage"), "telemetry": live.get("telemetry") or result.get("telemetry"),
+                         **extra})
     observation = store.setting("observation") or {}
     if host is not None:
         observation = {"at": now, "host": host, **gpu_public(gpu_frame), "critical_path": chain}
-    job_rows.sort(key=lambda row: (0 if row["state"] in ("running", "external") else 1 if row["state"] == "queued" else 2,
+    job_rows.sort(key=lambda row: (0 if row["state"] in ("running", "external", "claimed") else 1 if row["state"] == "queued" else 2,
                                    -(row["stopped"] or 0), row["created"]))
-    return {"schema": SCHEMA, "at": wall(), "scheduler": store.setting("supervisor"), "observation": observation,
-            "capacity": store.setting("capacity"), "counts": dict(Counter(x["state"] for x in job_rows)), "tasks": job_rows}
+    snapshot = {"schema": SCHEMA, "at": wall(), "scheduler": store.setting("supervisor"), "observation": observation,
+                "capacity": store.setting("capacity"), "counts": dict(Counter(x["state"] for x in job_rows)), "tasks": job_rows}
+    if project:
+        snapshot["collaboration"] = project.snapshot(include_mail=True)
+        snapshot["trials"] = Trials(store).view(rows, gates)
+        snapshot["blind_pairs"] = blind.snapshot(store)
+        snapshot["discovery"] = Discovery(store).snapshot()
+        shared = Knowledge(store).snapshot()
+        if shared is not None:
+            snapshot["knowledge"] = shared
+    if include_harness:
+        snapshot["harness"] = harness_status(store, rows, gates)
+    return snapshot
 
 
 def publish(store, **opts):
@@ -281,8 +334,10 @@ def publish(store, **opts):
 
 
 class Scheduler:
-    def __init__(self, store, marker, policy, wait, targets):
+    def __init__(self, store, marker, policy, wait, targets, *, advance=None):
         self.store, self.marker, self.policy, self.wait, self.targets = store, marker, policy, wait, targets
+        self.advance = advance
+        self.selection = None
         self.caps = store.setting("capacity")
         require(self.caps is not None, "register a plan before running it")
         self.host = host_capacity()
@@ -291,6 +346,8 @@ class Scheduler:
         self.stop = threading.Event()
         self.wake = threading.Event()
         self.armed = False
+        self.advance_deferred = False
+        self.harness_wave = None
         self.audit = {"passes": 0, "admission_s": 0., "view_s": 0., "admitted": 0}
         self.settled = {}
         self.reasons = {}
@@ -335,6 +392,22 @@ class Scheduler:
                 atomic(self.marker, {"project": str(store.project), "pid": os.getpid(), "at": wall()}, durable=True)
                 self.armed = True
             with store.tx():
+                agent_slots = allocation["resources"].get("agent", 0)
+                if agent_slots and store.agent_slots_in_use() + agent_slots > self.caps["limits"]["agent"]:
+                    return "project Agent slots were reserved before dispatch"
+                if store.shared_tasks and store.db.execute("SELECT 1 FROM ru_skb_tasks WHERE task=?", (name,)).fetchone():
+                    _, stale = bindings(store, row, store.tasks(), store.gates(), verify=True)
+                    if stale:
+                        return stale
+                discovery = Discovery(store)
+                if discovery.ready():
+                    science, reason = discovery.admission(row)
+                    if reason:
+                        return reason
+                    if science:
+                        allocation["science_protocol"] = science
+                if self.selection is not None:
+                    allocation["research_step"] = self.selection
                 changed = store.db.execute("UPDATE tasks SET state='running',ready=?,reason=NULL,allocation=? WHERE id=? AND state='queued' AND approved=1",
                                            (row["ready"], json_text(allocation), name)).rowcount
                 if changed != 1:
@@ -342,12 +415,16 @@ class Scheduler:
                 store.event(name, "admitted", {"policy": self.policy, "allocation": allocation,
                                                "wait_s": round(wall() - row["ready"], 4),
                                                "native_job": clean_label(os.environ.get("OMP_RU_NATIVE_JOB")) or None})
+                if self.selection is not None:
+                    kind = self.advance["kind"]
+                    store.event(name, f"{kind}_step_selected", self.selection)
             self.leases.update(leases)
             leases.clear()
             for ongoing, _ in self.active.values():
                 ongoing.overlap = True
             gate = self.gpu_gate(row["spec"], allocation["gpus"], prior) if allocation["gpus"] else None
-            attempt = Attempt(store, row, allocation, bool(prior), self.stop, gate)
+            attempt = Attempt(store, row, allocation, any(item["gpus"] or "cpu" in item["resources"] for item in prior),
+                              self.stop, gate, advance=self.advance)
             future = pool.submit(attempt.work)
             future.add_done_callback(lambda _: self.wake.set())
             self.active[name] = attempt, future
@@ -368,11 +445,19 @@ class Scheduler:
                 result["overlap"] = attempt.overlap
             except Exception:
                 state, reason, result = "uncertain", "worker returned no containment proof", {"exit_code": None}
-            if state == "gpu_deferred":
+            if state in ("gpu_deferred", "research_step_deferred"):
                 with store.tx():
                     store.db.execute("UPDATE tasks SET state='queued',allocation=NULL,reason=? WHERE id=?", (reason, name))
-                    store.event(name, state, {"reason": reason, "gpu_sample": result["gpu_frame"]["id"]})
+                    data = {"reason": reason}
+                    if state == "gpu_deferred":
+                        data["gpu_sample"] = result["gpu_frame"]["id"]
+                    store.event(name, state, data)
                 self.active.pop(name)
+                if state == "research_step_deferred":
+                    self.reasons[name] = reason
+                    # End this wave without selecting a replacement or retrying the reserved task.
+                    self.advance_deferred = True
+                    continue
                 frame = result["gpu_frame"]
                 if self.gpu_frame is None or frame["started_mono"] >= self.gpu_frame["started_mono"]:
                     self.gpu_frame = frame
@@ -380,7 +465,7 @@ class Scheduler:
                 continue
             with store.tx():
                 if state == "succeeded":
-                    rebound, invalid = bindings(store.project, attempt.row, store.tasks(), store.gates())
+                    rebound, invalid = bindings(store, attempt.row, store.tasks(), store.gates(), verify=True)
                     if invalid or rebound != result["bindings"]:
                         state, reason = "invalid_evidence", invalid or "dependency version changed before publication"
                 terminal(store, name, state, reason, result)
@@ -395,6 +480,8 @@ class Scheduler:
             self.leases.pop(uuid).__exit__(None, None, None)
 
     def priority_scope(self, rows):
+        if self.advance is not None:
+            return set(self.targets)
         if not self.targets:
             return rows.keys()
         selected, todo = set(), list(self.targets)
@@ -413,13 +500,18 @@ class Scheduler:
         profiles = measured_profiles(rows)
         scores, chains, known = paths(rows, profiles)
         now = wall()
+        discovery = Discovery(store)
+        has_science = discovery.ready()
         ready, reasons = [], {}
         for name, row in rows.items():
             if row["state"] != "queued":
                 continue
             spec = row["spec"]
-            _, dependency = bindings(store.project, row, rows, gates)
-            reason = ("awaiting task approval" if not row["approved"] else dependency or
+            if spec["kind"] == COLLAB_KIND:
+                continue
+            _, dependency = bindings(store, row, rows, gates)
+            science_blocker = discovery.admission(row)[1] if has_science else None
+            reason = ("awaiting task approval" if not row["approved"] else dependency or science_blocker or
                       ("awaiting native/external handoff" if spec["argv"] is None else None) or
                       ("outside selected native wake wave" if name not in selected else None))
             if reason:
@@ -427,7 +519,7 @@ class Scheduler:
                 continue
             ready.append({**row, "ready": row["ready"] or now})
         ready.sort(key=lambda row: order(row, now, scores, chains, policy=self.policy))
-        active = [r["allocation"] for r in rows.values() if r["state"] in ("running", "external") and r["allocation"]]
+        active = [r["allocation"] for r in rows.values() if r["state"] in ("running", "external", "claimed") and r["allocation"]]
         gpus = admission_devices(self.gpu_frame, monotonic=tick)
         measured = {uuid for uuid, device in gpus.items() if all(a.spawn_mono is not None and a.spawn_mono < device["sample_started"]
                     for a, _ in self.active.values() if uuid in a.allocation["gpus"])}
@@ -471,15 +563,24 @@ class Scheduler:
         require(not self.marker.exists(), "previous owner unconfirmed; verify its processes, then recover the recorded project")
         initial = store.tasks()
         require(not any(r["state"] in ("running", "uncertain") for r in initial.values()), "project needs process reconciliation")
+        if self.advance is not None:
+            with read_snapshot(store):
+                self.selection = select_step(store, self.advance)
+            self.audit["research_step"] = self.selection
+            if self.selection["state"] != "selected":
+                return {"state": "quiescent", "counts": dict(Counter(row["state"] for row in initial.values())),
+                        "targets": {}, "states": {}, **self.audit}
+            self.targets = [self.selection["task"]]
         runs = store.base / "runs"
         require(runs.resolve() == runs, "attempt directory is redirected")
         runs.mkdir(exist_ok=True)
-        self.priority_scope(initial)
+        review_scope = self.priority_scope(initial) if self.targets else None
         begun = time.monotonic()
         native = clean_label(os.environ.get("OMP_RU_NATIVE_JOB")) or None
         with store.tx():
             store.set("supervisor", {"state": "running", "at": wall(), "policy": self.policy, "native_job": native})
             store.event(None, "supervisor_started", {"policy": self.policy, "targets": self.targets, "native_job": native})
+            start_seq = store.db.execute("SELECT max(seq) FROM events").fetchone()[0]
         cpu = min(self.caps["limits"]["cpu"], self.host["cpu"], 512)
         quiet_since = time.monotonic()
         chain = None
@@ -505,15 +606,15 @@ class Scheduler:
                             gpu_future = pool.submit(collect_gpu)
                             gpu_future.add_done_callback(lambda _: self.wake.set())
                         self.host = host_capacity()
-                        if not self.stop.is_set():
+                        if not self.stop.is_set() and not self.advance_deferred:
                             chain = self.admit(rows, pool)
                         tick = time.monotonic()
                         publish(store, host=self.host, gpu_frame=self.gpu_frame, attempts={k: a for k, (a, _) in self.active.items()}, chain=chain, now=wall())
                         self.audit["view_s"] += time.monotonic() - tick
                         if self.active:
                             quiet_since = time.monotonic()
-                        elif self.stop.is_set() or not initial_gpu and (self.targets and all(rows[n]["state"] in FINISHED for n in self.targets)
-                                                                         or time.monotonic() - quiet_since >= self.wait):
+                        elif (self.advance_deferred or self.stop.is_set() or not initial_gpu and
+                              (self.targets and all(rows[n]["state"] in FINISHED for n in self.targets) or time.monotonic() - quiet_since >= self.wait)):
                             break
                         self.wake.wait(RUN_TICK)
                 except BaseException:
@@ -529,11 +630,13 @@ class Scheduler:
                 store.set("last_run", self.audit)
                 store.set("observation", {"at": wall(), "host": self.host, **gpu_public(self.gpu_frame), "critical_path": chain})
                 store.event(None, "supervisor_stopped", {"state": status, "native_job": native, **self.audit})
+                stop_seq = store.db.execute("SELECT max(seq) FROM events").fetchone()[0]
             if self.armed and not uncertain:
                 self.marker.unlink()
             for lease in self.leases.values():
                 lease.__exit__(None, None, None)
             snapshot = publish(store)
+        self.harness_wave = (snapshot, review_scope, start_seq, stop_seq) if status == "quiescent" else None
         return {"state": status, "counts": snapshot["counts"], "targets": {n: next(r["state"] for r in snapshot["tasks"] if r["id"] == n)
                                                                           for n in self.targets}, **self.audit}
 
@@ -541,10 +644,11 @@ class Scheduler:
 def external(store, name, *, reference=None, devices=(), failed=False):
     rows = store.tasks()
     row = rows.get(name)
-    require(row is not None and row["spec"]["argv"] is None and row["approved"], "not an approved native/external task")
+    require(row is not None and row["spec"]["argv"] is None and row["spec"]["kind"] != COLLAB_KIND and row["approved"],
+            "not an approved native/external task")
     spec = row["spec"]
     gates = store.gates()
-    bound, error = bindings(store.project, row, rows, gates, verify=True)
+    bound, error = bindings(store, row, rows, gates, verify=True)
     if reference is None:
         require(row["state"] == "external", "record the native/external identity with adopt first")
         reason = "external operator reported failure" if failed else error or input_error(store.project, spec)
@@ -555,7 +659,7 @@ def external(store, name, *, reference=None, devices=(), failed=False):
         with store.tx():
             newest = store.tasks()
             require(newest[name]["state"] == "external", "external result already recorded")
-            fresh, changed = bindings(store.project, row, newest, store.gates())
+            fresh, changed = bindings(store, row, newest, store.gates())
             if state == "succeeded" and (fresh != bound or changed or row["result"]["bindings"] != bound):
                 state, reason = "invalid_evidence", changed or "dependency version changed since external handoff"
             terminal(store, name, state, reason, result)
@@ -571,9 +675,18 @@ def external(store, name, *, reference=None, devices=(), failed=False):
     allocation = {"resources": spec["resources"], "gpus": gpu}
     with store.tx():
         newest = store.tasks()
-        fresh, changed = bindings(store.project, row, newest, store.gates())
-        require(newest[name]["state"] == "queued" and fresh == bound and not changed, "external gate changed")
+        fresh, changed = bindings(store, row, newest, store.gates())
+        require(newest[name]["state"] == "queued" and newest[name]["approved"] and fresh == bound and not changed,
+                "external approval, queue state or gate changed")
         require(not any(r["ref"] == reference for r in newest.values()), "native reference is already registered")
+        slots = allocation["resources"].get("agent", 0)
+        require(not slots or store.agent_slots_in_use() + slots <= caps["limits"]["agent"], "project Agent slots already reserved")
+        discovery = Discovery(store)
+        if discovery.ready():
+            science, reason = discovery.admission(row)
+            require(not reason, reason)
+            if science:
+                allocation["science_protocol"] = science
         store.db.execute("UPDATE tasks SET state='external',ref=?,started=?,allocation=?,result=?,reason=? WHERE id=?",
                          (reference, wall(), json_text(allocation), json_text({"bindings": bound}), "observed only; never launched here", name))
         store.event(name, "external_adopted", {"reference": reference, "allocation": allocation})
@@ -598,7 +711,34 @@ def cli():
     run.add_argument("--policy", choices=("critical", "fifo", "serial"), default="critical")
     run.add_argument("--wait", type=float, default=0., help="maximum idle seconds awaiting resource/gate changes")
     run.add_argument("--until", type=ident, action="append", default=[], help="only run this task and ancestors; native completion is the wake signal")
+    run.add_argument("--advance", help="JSON request selecting one approved local Harness or scientific experiment")
     sub.add_parser("status")
+    sub.add_parser("collaborate", help="invoke the normal project tool bridge over stdin")
+    sub.add_parser("knowledge-enroll").add_argument("id", type=ident)
+    for name in ("knowledge-publish", "knowledge-search", "knowledge-open", "knowledge-link", "knowledge-bind"):
+        sub.add_parser(name).add_argument("specification", type=Path)
+    knowledge_withdraw = sub.add_parser("knowledge-withdraw")
+    knowledge_withdraw.add_argument("id", type=ident)
+    knowledge_withdraw.add_argument("version", type=int)
+    knowledge_withdraw.add_argument("reason")
+    sub.add_parser("evidence-publish", help="publish reviewed project evidence").add_argument("publication", type=Path)
+    withdraw = sub.add_parser("evidence-withdraw", help="withdraw an exact project evidence version")
+    withdraw.add_argument("id", type=ident)
+    withdraw.add_argument("version", type=int)
+    withdraw.add_argument("reason")
+    for name in ("harness-enroll", "harness-stage", "harness-transfer"):
+        sub.add_parser(name).add_argument("specification", type=Path)
+    sub.add_parser("harness-inspect").add_argument("episode", type=ident)
+    sub.add_parser("blind-enroll").add_argument("specification", type=Path)
+    blind_run = sub.add_parser("blind-run", help="execute a frozen independent pair with explicit disclosure and execution authorization")
+    blind_run.add_argument("pair", type=ident)
+    route = blind_run.add_mutually_exclusive_group(required=True)
+    route.add_argument("--authorize-pixel", action="store_true", help="authorize disclosure and the two frozen Pixel MAX attempts")
+    route.add_argument("--loopback", help="use a non-forwarding local verification route")
+    for name in ("blind-status", "blind-reveal"):
+        sub.add_parser(name).add_argument("pair", type=ident)
+    for name in ("science-question", "science-experiment", "science-status"):
+        sub.add_parser(name).add_argument("specification", type=Path)
     sub.add_parser("inspect").add_argument("id", type=ident)
     audit = sub.add_parser("audit")
     audit.add_argument("--last", type=int, default=100)
@@ -638,11 +778,27 @@ def main(argv=None):
         if args.cmd == "hash":
             print(sha256(project_file(args.project.resolve(strict=True), args.path)))
             return 0
-        with Store(args.project, create=args.cmd == "submit") as store:
+        create = args.cmd in ("submit", "evidence-publish")
+        if args.cmd == "collaborate":
+            raw = sys.stdin.buffer.read(65537)
+            require(len(raw) <= 65536, "project tool command exceeds 64 KiB")
+            request = json.loads(raw)
+            keys(request, "origin action data", "project tool command")
+            action = request["action"]
+            if action == "join":
+                keys(request.get("data", {}), "", "join")
+                origin = request["origin"]
+                validate_origin(origin)
+                create = origin["role"] == "main"
+        with Store(args.project, create=create) as store:
             if args.cmd == "run":
                 require(0 <= args.wait <= 86400, "wait must be 0..86400 seconds")
+                require(args.advance is None or (len(args.advance) <= 8192 and not args.until and args.wait == 0),
+                        "select one bounded step without --until or a resource wait")
+                advance = json.loads(args.advance) if args.advance is not None else None
+                require(args.advance is None or isinstance(advance, dict), "expected an adaptive step request object")
                 with host_authority() as marker:
-                    scheduler = Scheduler(store, marker, args.policy, args.wait, args.until)
+                    scheduler = Scheduler(store, marker, args.policy, args.wait, args.until, advance=advance)
                     with ExitStack() as handlers:
                         def stop(_number, _frame):
                             scheduler.stop.set()
@@ -652,9 +808,75 @@ def main(argv=None):
                                 sig = getattr(signal, name)
                                 handlers.callback(signal.signal, sig, signal.signal(sig, stop))
                         output = scheduler.run()
+                if scheduler.harness_wave is not None:
+                    settle_wave(store, *scheduler.harness_wave)
                 print(json_text(output))
                 return int(output["state"] != "quiescent" or any(s != "succeeded" for s in output["states"].values())
                            or any(s in FINISHED and s != "succeeded" for s in output["targets"].values()))
+            if args.cmd.startswith("knowledge-"):
+                knowledge = Knowledge(store)
+                if args.cmd == "knowledge-enroll":
+                    with store.tx():
+                        Project(store, setup=True)
+                    output = knowledge.enroll(args.id)
+                elif args.cmd == "knowledge-withdraw":
+                    output = knowledge.withdraw(args.id, args.version, args.reason)
+                else:
+                    declaration = read_plan(args.specification)
+                    if args.cmd in ("knowledge-link", "knowledge-bind"):
+                        with store.tx():
+                            require(Project(store).ready, "enroll this project before binding shared evidence")
+                            output = (knowledge.link if args.cmd == "knowledge-link" else knowledge.bind_task)(declaration)
+                        publish(store)
+                    else:
+                        operation = {"knowledge-publish": knowledge.publish, "knowledge-search": knowledge.search,
+                                     "knowledge-open": knowledge.open}[args.cmd]
+                        output = operation(declaration)
+                print(json_text(output))
+                return 0
+            if args.cmd == "collaborate":
+                if action in ("knowledge_search", "knowledge_open"):
+                    validate_origin(request["origin"])
+                    knowledge = Knowledge(store)
+                    operation = knowledge.search if action == "knowledge_search" else knowledge.open
+                    print(json_text(operation(request.get("data", {}))))
+                    return 0
+                read_only = action in ("board", "inbox", "inbox_tip", "restore", "restore_with_evidence", "knowledge", "deliverable",
+                                       "discovery", "packet", "offload_ready", "harness_inspect")
+                with (read_snapshot(store) if read_only else store.tx()):
+                    project = Project(store, setup=action == "join")
+                    require(project.ready, "join the project first")
+                    actor, main_agent = project.participant(request["origin"], join=action == "join")
+                    result = project.execute(actor, main_agent, action, request.get("data", {}))
+                if not read_only:
+                    try:
+                        publish(store)
+                    except OSError:
+                        pass  # The committed mutation survives an unavailable dashboard projection.
+                print(json_text(result))
+                return 0
+            if args.cmd == "harness-inspect":
+                with read_snapshot(store):
+                    require(Project(store).ready, "no development episodes are registered")
+                    result = Trials(store).inspect(args.episode)
+                print(json_text(result))
+                return 0
+            if args.cmd == "blind-run":
+                result = blind.execute(store, args.pair, authorization=args.authorize_pixel, loopback=args.loopback)
+                publish(store)
+                print(json_text(result))
+                return int(result["state"] != "sealed")
+            if args.cmd == "blind-status":
+                with read_snapshot(store):
+                    result = blind.inspect(store, args.pair)
+                print(json_text(result))
+                return 0
+            if args.cmd == "science-status":
+                with read_snapshot(store):
+                    require(Project(store).ready, "project discovery has not been initialized")
+                    result = Discovery(store).status(read_plan(args.specification))
+                print(json_text(result))
+                return 0
             if args.cmd == "log":
                 path = store.base / "runs" / args.id / (args.stream + ".log")
                 require(path.is_file() and path.resolve() == path, "requested local log is unavailable")
@@ -665,7 +887,8 @@ def main(argv=None):
                 print("".join(c if c.isprintable() or c in "\r\n\t" else "?" for c in raw), end="")
                 return 0
             if args.cmd in ("status", "inspect"):
-                snapshot = view(store)
+                with read_snapshot(store):
+                    snapshot = view(store, include_harness=args.cmd == "status")
                 if (snapshot["scheduler"] or {}).get("state") == "running":
                     try:
                         with (store.base / "view.json").open("rb") as f:
@@ -683,15 +906,55 @@ def main(argv=None):
                 require(output is not None, "unknown task ID")
             elif args.cmd == "audit":
                 require(1 <= args.last <= 5000, "audit length must be 1..5000")
-                rows = list(store.db.execute("SELECT * FROM events ORDER BY seq DESC LIMIT ?", (args.last,)))
-                output = {"schema": SCHEMA, "events": [{**dict(r), "data": json.loads(r["data"])} for r in reversed(rows)],
-                          "profiles": measured_profiles(store.tasks()), "last_run": store.setting("last_run")}
+                with read_snapshot(store):
+                    events = []
+                    for row in store.db.execute("SELECT * FROM events ORDER BY seq DESC LIMIT ?", (args.last,)):
+                        data = json.loads(row["data"])
+                        if row["name"] == "harness_transfer_staged" and "knowledge" in data:
+                            data["knowledge"] = public_pin(data["knowledge"])
+                        events.append({**dict(row), "data": data})
+                    rows = store.tasks()
+                    output = {"schema": SCHEMA, "events": list(reversed(events)),
+                              "profiles": measured_profiles(rows), "last_run": store.setting("last_run"),
+                              "harness": harness_status(store, rows, store.gates())}
             else:
                 if args.cmd == "submit":
                     output = {"registered": store.submit(read_plan(args.plan))}
                 elif args.cmd in ("approve", "unapprove"):
                     store.approve(args.ids, approved=args.cmd == "approve")
                     output = {args.cmd: args.ids}
+                elif args.cmd in ("evidence-publish", "evidence-withdraw"):
+                    with store.tx():
+                        evidence = Project(store, setup=True).evidence
+                        if args.cmd == "evidence-publish":
+                            output = evidence.publish(read_plan(args.publication))
+                        else:
+                            output = evidence.withdraw(args.id, args.version, args.reason)
+                elif args.cmd in ("harness-enroll", "harness-stage", "harness-transfer"):
+                    declaration = read_plan(args.specification)
+                    with store.tx():
+                        project = Project(store, setup=args.cmd == "harness-enroll")
+                        require(project.ready, "no development episode is registered")
+                        trials = Trials(store)
+                        operation = {"harness-enroll": trials.admit, "harness-stage": trials.stage, "harness-transfer": trials.transfer}
+                        output = operation[args.cmd](declaration)
+                elif args.cmd == "blind-enroll":
+                    with store.tx():
+                        Project(store, setup=True)
+                        output = blind.enroll(store, read_plan(args.specification))
+                elif args.cmd == "blind-reveal":
+                    with store.tx():
+                        output = blind.inspect(store, args.pair, reveal=True)
+                elif args.cmd in ("science-question", "science-experiment"):
+                    with store.tx():
+                        project = Project(store, setup=args.cmd == "science-question")
+                        require(project.ready, "register the question first")
+                        discovery = Discovery(store)
+                        specification = read_plan(args.specification)
+                        if args.cmd == "science-question":
+                            output = discovery.question(specification)
+                        else:
+                            output = discovery.experiment(specification, allow_custodian=True)
                 elif args.cmd in ("attest", "revoke"):
                     attest(store, args.id, args.kind, getattr(args, "evidence", None))
                     output = {"id": args.id, "gate": args.kind, "event": args.cmd}

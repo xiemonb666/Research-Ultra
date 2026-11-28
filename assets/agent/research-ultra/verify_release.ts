@@ -25,6 +25,7 @@ export default function (pi: ExtensionAPI) {
 				"compaction.keepRecentTokens": 48000, "provider.appendOnlyContext": "on", "providers.cacheWarming": "off",
 				"mnemopi.scoping": "per-project", "mnemopi.autoRecall": false, "mnemopi.autoRetain": false,
 				"mnemopi.llmMode": "none", "task.isolation.apply": false, "task.isolation.merge": "patch",
+				"task.maxRecursionDepth": 3, "task.autoParallel": "off",
 			})) assert.deepEqual(lookup(id)?.get(settings), expected, id);
 			assert.equal(ctx.model?.provider, "pixel");
 			assert.equal(ctx.model.id, "gpt-6.2-sol");
@@ -33,7 +34,7 @@ export default function (pi: ExtensionAPI) {
 			const available = ctx.modelRegistry.getAvailable();
 			const { agents } = await discoverAgents(ctx.cwd);
 			const roles = [["research-mechanism", "sol"], ["research-falsifier", "astra"],
-				["research-experiment", "sol"], ["research-methods", "astra"]] as const;
+				["research-experiment", "sol"], ["research-methods", "astra"], ["research-collaborator", "sol"], ["research-challenger", "astra"]] as const;
 			for (const [name, model] of roles) {
 				const spec = agents.find(agent => agent.name === name);
 				assert.ok(spec, name);

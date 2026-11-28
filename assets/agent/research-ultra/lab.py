@@ -207,47 +207,61 @@ def register(db, path):
 
 
 def parse_rollout(frames, returncode, model):
+    receipt = {"status": "no_completion"}
     if returncode != 0:
-        return {"status": "no_completion", "exit_code": returncode}, None
-    messages = []
+        receipt["exit_code"] = returncode
+    msg = None
     for line in frames:
         try:
             event = json.loads(line)
         except (UnicodeDecodeError, json.JSONDecodeError):
             continue
-        if isinstance(event, dict) and event.get("type") == "message_end":
-            msg = event.get("message")
-            if isinstance(msg, dict) and msg.get("role") == "assistant":
-                messages.append(msg)
-    if len(messages) != 1:
-        return {"status": "incomplete_trace"}, None
-    msg = messages[0]
+        if not isinstance(event, dict) or event.get("type") != "message_end":
+            continue
+        message = event.get("message")
+        if isinstance(message, dict) and message.get("role") == "assistant":
+            if msg is not None:
+                return {**receipt, "status": "incomplete_trace"}, None
+            msg = message
+    if msg is None:
+        return (receipt if returncode != 0 else {"status": "incomplete_trace"}), None
     if msg.get("provider") != "pixel" or msg.get("model") != MODELS[model] or msg.get("api") != "openai-responses":
-        return {"status": "unexpected_route"}, None
-    if msg.get("stopReason") != "stop":
-        return {"status": "no_completion"}, None
-    chunks = msg.get("content")
-    if not isinstance(chunks, list) or any(isinstance(c, dict) and c.get("type") == "toolCall" for c in chunks):
-        return {"status": "unexpected_tool_trace"}, None
-    text = "".join(c["text"] for c in chunks if isinstance(c, dict) and c.get("type") == "text"
-                   and isinstance(c.get("text"), str))
-    usage = msg.get("usage") or {}
-    tokens = {k: usage[k] for k in ("input", "output", "cacheRead", "cacheWrite", "reasoningTokens")
-              if isinstance(usage, dict) and type(usage.get(k)) is int and usage[k] >= 0}
-    cost = usage.get("cost") if isinstance(usage, dict) else None
-    estimate = cost.get("total") if isinstance(cost, dict) else None
-    has_answer = bool(text.strip())
-    receipt = {"status": "completed" if has_answer else "no_completion", "tokens": tokens}
-    if valid_number(estimate) and estimate > 0:
-        receipt["estimated_usd"] = estimate
+        return {**receipt, "status": "unexpected_route"}, None
+    stop = msg.get("stopReason")
+    if stop in ("stop", "length", "toolUse", "aborted", "error", "content_filter"):
+        receipt["stop_reason"] = stop
+    status = msg.get("errorStatus")
+    if type(status) is int and 100 <= status < 600:
+        receipt["http_status"] = status
     request_id = msg.get("requestId")
     if isinstance(request_id, str) and request_id:
         receipt["provider_request_sha256"] = digest(request_id)
-    return receipt, text if has_answer else None
+    if stop not in ("stop", "length"):
+        return receipt, None
+    usage = msg.get("usage") or {}
+    tokens = {k: usage[k] for k in ("input", "output", "cacheRead", "cacheWrite", "reasoningTokens")
+              if isinstance(usage, dict) and type(usage.get(k)) is int and usage[k] >= 0}
+    if tokens:
+        receipt["tokens"] = tokens
+    cost = usage.get("cost") if isinstance(usage, dict) else None
+    estimate = cost.get("total") if isinstance(cost, dict) else None
+    if valid_number(estimate) and estimate > 0:
+        receipt["estimated_usd"] = estimate
+    if returncode != 0 or stop != "stop":
+        return receipt, None
+    chunks = msg.get("content")
+    if not isinstance(chunks, list) or any(isinstance(c, dict) and c.get("type") == "toolCall" for c in chunks):
+        return {**receipt, "status": "unexpected_tool_trace"}, None
+    text = "".join(c["text"] for c in chunks if isinstance(c, dict) and c.get("type") == "text"
+                   and isinstance(c.get("text"), str))
+    if not text.strip():
+        return receipt, None
+    return {**receipt, "status": "completed"}, text
 
 
 class NativeOmp:
-    def __init__(self, root):
+    def __init__(self, root, *, endpoint=ENDPOINT, max_output=2048, independent=False, wall_seconds=65):
+        self.wall_seconds = wall_seconds
         self.root = root
         self.binary = shutil.which("omp")
         if not self.binary or (os.name == "nt" and Path(self.binary).suffix.lower() != ".exe"):
@@ -258,20 +272,36 @@ class NativeOmp:
                 "USERPROFILE", "HOME", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "LANG", "LC_ALL",
                 "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR", "PIXEL_API_KEY"}
         self.env = {key: value for key, value in os.environ.items() if key.upper() in keep}
+        if independent and endpoint != ENDPOINT:
+            self.env["PIXEL_API_KEY"] = "ru-local-blind-check"
         if not self.env.get("PIXEL_API_KEY", "").strip():
             raise LabError("PIXEL_API_KEY is not available in the launch environment")
         state_dir = root / "agent"
         state_dir.mkdir()
         self.env.update(OMP_PROFILE="default", PI_CODING_AGENT_DIR=str(state_dir), PI_OPENAI_STATEFUL="0")
-        (state_dir / "config.yml").write_text(encode(SETTINGS), encoding="utf-8")
-        (state_dir / "models.yml").write_text(encode(OVERRIDES), encoding="utf-8")
+        settings, catalog = SETTINGS, OVERRIDES
+        if independent:
+            self.env.update(HOME=str(root), USERPROFILE=str(root), PI_CONFIG_DIR=".omp",
+                            OMP_DAEMON_DIR=str(root / "daemon"), OMP_DAEMON_IDLE_GRACE_MS="0",
+                            XDG_CONFIG_HOME=str(root / "config"), XDG_CACHE_HOME=str(root / "cache"),
+                            XDG_DATA_HOME=str(root / "data"), XDG_STATE_HOME=str(root / "state"))
+            settings = {**SETTINGS, "startup": {"quiet": True, "setupWizard": False, "checkUpdate": False},
+                        "recap": {"enabled": False}, "composer": {"predictions": False}}
+            pixel = OVERRIDES["providers"]["pixel"]
+            catalog = {"providers": {"pixel": {**pixel, "baseUrl": endpoint,
+                                                "models": [{**model, "maxTokens": max_output} for model in pixel["models"]]}}}
+        (state_dir / "config.yml").write_text(encode(settings), encoding="utf-8")
+        (state_dir / "models.yml").write_text(encode(catalog), encoding="utf-8")
         r = subprocess.run([self.binary, "--version"], cwd=root, env=self.env, capture_output=True, timeout=10)
         version = r.stdout.decode("ascii", "ignore").strip()
         if r.returncode != 0 or not OMP_VERSION.fullmatch(version):
             raise LabError("cannot identify the installed OMP version")
-        self.identity = {"omp": version, "endpoint": ENDPOINT, "effort_requested": "max", "model_provider": "pixel",
-                         "max_output_tokens_configured": 2048, "route_digest": digest(encode(OVERRIDES)),
-                         "settings_digest": digest(encode(SETTINGS))}
+        if independent and version.removeprefix("omp/").removeprefix("omp v") != "19.2.0":
+            raise LabError("independent review requires the pinned OMP 19.2.0 runtime")
+        self.identity = {"omp": version, "endpoint": endpoint, "effort_requested": "max", "model_provider": "pixel",
+                         "wall_seconds_configured": wall_seconds,
+                         "max_output_tokens_configured": max_output, "route_digest": digest(encode(catalog)),
+                         "settings_digest": digest(encode(settings))}
 
     def answer(self, model, instructions, prompt):
         start = time.monotonic()
@@ -284,12 +314,12 @@ class NativeOmp:
             workspace.mkdir()
             args = [self.binary, "-p", "--mode=json", "--no-session", "--no-title", "--no-tools",
                     "--no-extensions", "--no-skills", "--no-rules", "--no-context-files", "--no-lsp",
-                    "--append-system-prompt=", f"--model=pixel/{MODELS[model]}", "--thinking=max", "--max-time=65",
+                    "--append-system-prompt=", f"--model=pixel/{MODELS[model]}", "--thinking=max", f"--max-time={self.wall_seconds}",
                     f"--system-prompt={prompt_file}"]
             with tempfile.TemporaryFile(dir=trial) as output:
                 try:
                     run = subprocess.run(args, cwd=workspace, env=self.env, input=prompt.encode("utf-8"),
-                                         stdout=output, stderr=subprocess.DEVNULL, timeout=73)
+                                         stdout=output, stderr=subprocess.DEVNULL, timeout=self.wall_seconds + 8)
                     if output.tell() > 16 * 1024 * 1024:
                         receipt, text = {"status": "trace_limit"}, None
                     else:

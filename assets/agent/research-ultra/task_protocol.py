@@ -7,7 +7,7 @@ import re
 import shutil
 import sqlite3
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path, PurePosixPath
 
@@ -21,6 +21,9 @@ KEY = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,39}\Z")
 DIGEST = re.compile(r"[a-f0-9]{64}\Z")
 ATTESTATIONS = ("acceptance", "decision", "evidence", "authorization")
 DEP_KINDS = ("execution", "artifact", "receipt", *ATTESTATIONS)
+COLLAB_KIND = "research-agent"
+COLLAB_SCOPE = "collaboration_v1"
+KNOWLEDGE_ENV = "OMP_RU_KNOWLEDGE_DB"
 SECRET = re.compile(r"(^|_)(TOKEN|SECRET|PASSWORD|API_KEY|CREDENTIAL)(_|$)", re.I)
 
 
@@ -138,6 +141,8 @@ def normalize(raw, caps):
     require(exe is None or {"cpu", "ram_mib"} <= r.keys(), "executable tasks require cpu and ram_mib reservations")
     require(all(k in caps["limits"] for k in r), "task requests a resource absent from limits")
     gpu = raw.get("gpu")
+    require(kind != COLLAB_KIND or (argv is None and "gpu" not in raw and not r),
+            "research-agent tasks use the collaboration tool, without process resources")
     if "gpu" in raw:
         keys(gpu, "count vram_mib slots devices shared", "GPU request")
         devices = gpu.get("devices", list(caps["gpus"]))
@@ -185,7 +190,12 @@ def normalize(raw, caps):
             "priority": bounded_int(raw.get("priority", 0), -100, 100, "priority"), "telemetry": telemetry}
 
 
-def topology(specs):
+def local_process(spec):
+    return spec["argv"] is not None and not spec["gpu"] and spec["resources"].keys() <= {"cpu", "ram_mib"}
+
+
+def topology(specs, *, groups=()):
+    """Validate both complete graphs; the parent hierarchy does not order execution."""
     outputs, output_parents = set(), set()
     for name, spec in specs.items():
         for path in [*spec["artifacts"], *([spec["receipt"]] if spec["receipt"] else [])]:
@@ -198,6 +208,7 @@ def topology(specs):
         for dep in spec["deps"]:
             target = specs.get(dep["task"])
             require(target is not None, f"{name} has an undeclared dependency")
+            require(dep["task"] not in groups, "work dependencies cannot target presentation groups")
             if dep["require"] == "artifact":
                 require(dep["path"] in target["artifacts"], f"{name} depends on an undeclared artifact")
             if dep["require"] == "receipt":
@@ -215,7 +226,7 @@ def safe_env():
 
 
 class Store:
-    def __init__(self, project, *, create=False):
+    def __init__(self, project, *, create=False, read_only=False):
         self.project = Path(project).resolve(strict=True)
         base = self.project / STATE_DIR
         require(base.resolve() == base and not base.is_junction(), "task directory is redirected")
@@ -226,9 +237,15 @@ class Store:
             base.mkdir(exist_ok=True)
         else:
             require(path.is_file(), "no tasks registered in this project")
-        self.db = sqlite3.connect(path, timeout=4, isolation_level=None)
+        selection = os.environ.get(KNOWLEDGE_ENV)
+        self.knowledge_path = Path(selection) if selection else None
+        self.knowledge_handle = None
+        self.knowledge_sources = None
+        self.db = sqlite3.connect(path.as_uri() + "?mode=ro" if read_only else path, uri=read_only,
+                                  timeout=4, isolation_level=None)
         try:
             self.db.row_factory = sqlite3.Row
+            self.db.execute("PRAGMA foreign_keys=ON")
             if create and self.db.execute("PRAGMA user_version").fetchone()[0] == 0:
                 self.db.executescript("""
                     PRAGMA journal_mode=WAL;
@@ -246,6 +263,12 @@ class Store:
                     COMMIT;
                 """)
             require(self.db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA, "unsupported task ledger version")
+            collaboration = self.setting(COLLAB_SCOPE)
+            self.collaboration = collaboration is not None
+            self.shared_tasks = self.db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='ru_skb_tasks'").fetchone() is not None
+            if collaboration is not None:
+                require(collaboration == fingerprint(os.path.normcase(str(self.project))),
+                        "collaboration ledger belongs to a different checkout")
         except BaseException:
             self.db.close()
             raise
@@ -258,14 +281,34 @@ class Store:
 
     @contextmanager
     def tx(self):
-        self.db.execute("BEGIN IMMEDIATE")
-        try:
-            yield
-        except BaseException:
-            self.db.execute("ROLLBACK")
-            raise
+        if self.knowledge_path is not None and not self.collaboration:
+            collaboration = self.setting(COLLAB_SCOPE)
+            self.collaboration = collaboration is not None
+            if self.collaboration:
+                require(collaboration == fingerprint(os.path.normcase(str(self.project))), "collaboration ledger belongs to a different checkout")
+        if self.knowledge_path is not None and self.collaboration:
+            from research_knowledge import locked_bank
+            authority = locked_bank(self)
         else:
-            self.db.execute("COMMIT")
+            authority = nullcontext()
+        with authority as bank:
+            self.knowledge_handle = bank
+            try:
+                self.db.execute("BEGIN IMMEDIATE")
+                try:
+                    if bank is not None and not self.shared_tasks:
+                        self.shared_tasks = self.db.execute("SELECT 1 FROM sqlite_schema WHERE name='ru_skb_tasks' AND type='table'").fetchone() is not None
+                    yield
+                    if self.shared_tasks and bank is not None:
+                        self.db.execute("DELETE FROM ru_skb_permits")
+                    self.db.commit()
+                except BaseException:
+                    self.db.rollback()
+                    if self.shared_tasks:
+                        self.shared_tasks = self.db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='ru_skb_tasks'").fetchone() is not None
+                    raise
+            finally:
+                self.knowledge_handle = None
 
     def setting(self, key):
         row = self.db.execute("SELECT data FROM settings WHERE key=?", (key,)).fetchone()
@@ -275,7 +318,7 @@ class Store:
         self.db.execute("INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET data=excluded.data", (key, json_text(value)))
 
     def event(self, task, name, data=None):
-        self.db.execute("INSERT INTO events(at,task,name,data) VALUES(?,?,?,?)", (wall(), task, name, json_text(data)))
+        return self.db.execute("INSERT INTO events(at,task,name,data) VALUES(?,?,?,?)", (wall(), task, name, json_text(data))).lastrowid
 
     def tasks(self):
         out = {}
@@ -287,6 +330,10 @@ class Store:
             out[item["id"]] = item
         return out
 
+    def agent_slots_in_use(self):
+        return self.db.execute("SELECT coalesce(sum(json_extract(allocation,'$.resources.agent')),0) FROM tasks "
+                               "WHERE state IN ('claimed','running','external','uncertain')").fetchone()[0]
+
     def gates(self):
         return {(r["task"], r["kind"]): json.loads(r["data"]) for r in self.db.execute("SELECT * FROM gates")}
 
@@ -294,27 +341,38 @@ class Store:
         caps, defs = manifest(raw)
         pending = [normalize(spec, caps) for spec in defs]
         require(len({x["id"] for x in pending}) == len(pending), "duplicate task ID in plan")
+        require(all(spec["kind"] != COLLAB_KIND for spec in pending), "use the project tool to define research-agent tasks")
         with self.tx():
-            current = self.tasks()
-            hold = self.setting("capacity")
+            return self.register(caps, pending)
+
+    def register(self, caps, pending):
+        """Validate and insert a batch inside the caller's write transaction."""
+        current = self.tasks()
+        hold = self.setting("capacity")
+        if caps is None:
+            require(all(spec["kind"] == COLLAB_KIND for spec in pending), "executable work requires declared project capacity")
+        else:
             require(hold is None or caps == hold, "capacity differs from the registered project allocation")
-            specs = {k: row["spec"] for k, row in current.items()}
-            for spec in pending:
-                name = spec["id"]
-                require(name not in specs or spec == specs[name], f"{name} already identifies different work; choose a new ID")
-                specs[name] = spec
-            require(len(specs) <= MAX_TASKS, "project ledger exceeds 512 task versions")
-            topology(specs)
+        specs = {name: row["spec"] for name, row in current.items()}
+        for spec in pending:
+            name = spec["id"]
+            require(name not in specs or spec == specs[name], f"{name} already identifies different work; choose a new ID")
+            specs[name] = spec
+        require(len(specs) <= MAX_TASKS, "project ledger exceeds 512 task versions")
+        topology(specs, groups={name for name, row in current.items() if row["state"] == "group"})
+        if hold is None and caps is not None:
+            slots = caps["limits"].get("agent")
+            require(slots is None or self.agent_slots_in_use() <= slots, "declared Agent capacity is below the active reservations")
             self.set("capacity", caps)
-            added = []
-            for spec in pending:
-                if spec["id"] in current:
-                    continue
-                name = spec["id"]
-                self.db.execute("INSERT INTO tasks(id,spec,digest,state,created) VALUES(?,?,?,'queued',?)",
-                                (name, json_text(spec), fingerprint(spec), wall()))
-                self.event(name, "registered")
-                added.append(name)
+        added = []
+        for spec in pending:
+            name = spec["id"]
+            if name in current:
+                continue
+            self.db.execute("INSERT INTO tasks(id,spec,digest,state,created) VALUES(?,?,?,'queued',?)",
+                            (name, json_text(spec), fingerprint(spec), wall()))
+            self.event(name, "registered")
+            added.append(name)
         return added
 
     def approve(self, ids, *, approved=True):
@@ -322,6 +380,8 @@ class Store:
             current = self.tasks()
             for name in dict.fromkeys(ids):
                 row = current.get(name)
+                require(row is not None and row["spec"]["kind"] != COLLAB_KIND,
+                        f"{name} is not a process or native/external task")
                 require(row and (row["state"] == "queued" or not approved and row["state"] == "running" and row["started"] is None),
                         f"{name} is not waiting for dispatch")
                 if bool(row["approved"]) != approved:
@@ -372,6 +432,10 @@ def gate_reason(project, row, dep, gates, *, verify=False):
         mark = gates.get((name, kind))
         if mark is None or mark["completion"] != fingerprint(result):
             return f"{prefix} not signed or revoked"
+        if kind in ("acceptance", "evidence") and mark.get("science_protocol"):
+            other = gates.get((name, "evidence" if kind == "acceptance" else "acceptance"))
+            if other and other.get("completion") == mark["completion"] and other.get("science_protocol") == mark["science_protocol"]:
+                return f"{prefix} has conflicting scientific reviews"
     if not verify:
         return None
     try:
@@ -389,20 +453,24 @@ def gate_reason(project, row, dep, gates, *, verify=False):
         return f"{prefix} evidence missing or invalid"
     return None
 
-def bindings(project, row, rows, gates, *, verify=False):
+def bindings(store, row, rows, gates, *, verify=False, check_evidence=True, authorize=True):
     """Bind explicit edges and their ancestry. A reattestation doesn't revive descendants of old evidence."""
     visited, checks = {}, {}
+    from research_evidence import Evidence
+    evidence = Evidence(store) if check_evidence and store.collaboration else None
 
     def check(item):
         name = item["id"]
         if name in visited:
             return visited[name]
+        if evidence and (error := evidence.task_error(name, verify=verify)):
+            return None, error
         value = {}
         for dep in item["spec"]["deps"]:
             target = rows[dep["task"]]
             key = (dep["task"], dep["require"], dep.get("path"))
             if key not in checks:
-                checks[key] = gate_reason(project, target, dep, gates, verify=verify)
+                checks[key] = gate_reason(store.project, target, dep, gates, verify=verify)
             if checks[key]:
                 return None, checks[key]
             prior, error = check(target)
@@ -413,14 +481,20 @@ def bindings(project, row, rows, gates, *, verify=False):
         visited[name] = (value, None)
         return visited[name]
 
-    return check(row)
+    result, error = check(row)
+    if authorize and not error and check_evidence and store.shared_tasks and store.knowledge_handle is not None:
+        store.db.execute("INSERT OR IGNORE INTO ru_skb_permits SELECT task FROM ru_skb_tasks WHERE task=?", (row["id"],))
+    return result, error
 
 
 def attest(store, name, kind, path):
+    from scientific_discovery import Discovery
+    discovery = Discovery(store)
     if path is None:
         with store.tx():
             prior = store.gates().get((name, kind))
             require(prior is not None, "nothing to revoke")
+            discovery._preserve_reviews(name, kind, prior)
             store.db.execute("DELETE FROM gates WHERE task=? AND kind=?", (name, kind))
             store.event(name, "gate_revoked", {"kind": kind, "sha256": prior["sha256"]})
         return
@@ -428,14 +502,23 @@ def attest(store, name, kind, path):
     row = rows.get(name)
     require(row and row["state"] == "succeeded", f"{name} has no successful execution to attest")
     result = row["result"]
-    current, error = bindings(store.project, row, rows, gates, verify=True)
+    current, error = bindings(store, row, rows, gates, verify=True)
     require(not error and current == result["bindings"] and not input_error(store.project, row["spec"])
             and artifact_inventory(store.project, row["spec"]) == result["artifacts"]
             and receipt_seal(store.project, row["spec"]) == result["receipt"], "execution evidence changed before attestation")
     data = {"path": relative(path), "sha256": sha256(project_file(store.project, path)), "completion": fingerprint(result), "at": wall()}
     with store.tx():
-        latest, changed = bindings(store.project, row, store.tasks(), store.gates())
+        latest_gates = store.gates()
+        latest, changed = bindings(store, row, store.tasks(), latest_gates)
         require(not changed and latest == current, "upstream gate changed before attestation")
+        latest_row = store.db.execute("SELECT state,result FROM tasks WHERE id=?", (name,)).fetchone()
+        require(latest_row["state"] == "succeeded" and json.loads(latest_row["result"]) == result,
+                "source execution changed before attestation")
+        if kind in ("acceptance", "evidence"):
+            protocol = discovery.check_attestation(name, kind, data, result)
+            if protocol is not None:
+                data["science_protocol"] = protocol
+        data["revision"] = store.event(name, "gate_attested", {"kind": kind, "sha256": data["sha256"]})
+        discovery._preserve_reviews(name, kind, latest_gates.get((name, kind)), data)
         store.db.execute("INSERT INTO gates VALUES(?,?,?) ON CONFLICT(task,kind) DO UPDATE SET data=excluded.data",
                          (name, kind, json_text(data)))
-        store.event(name, "gate_attested", {"kind": kind, "sha256": data["sha256"]})

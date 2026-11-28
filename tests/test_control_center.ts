@@ -1,18 +1,22 @@
 import { Database } from "bun:sqlite";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { indexedHistory, recordedBilling, usageSummary } from "../assets/agent/research-ultra/control_center_data";
 import { labEvidence, projectEvidence } from "../assets/agent/research-ultra/control_center_evidence";
-import { alias, filterEvents, indexedRequests, requestObservation, sessionAlias, taskEvents } from "../assets/agent/research-ultra/control_center_observation";
+import { alias, filterEvents, indexedRequests, requestObservation, sessionAlias, taskEvents, type Observation } from "../assets/agent/research-ultra/control_center_observation";
 import { HardwareMonitor } from "../assets/agent/research-ultra/control_center_hardware";
 import { journalProjection } from "../assets/agent/research-ultra/control_center_journal";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent";
 import { gpuSection, type GpuView } from "../assets/agent/research-ultra/control_center_gpu";
+import { eventText, readLanguage, saveLanguage, setLanguage, term, tr } from "../assets/agent/research-ultra/control_center_i18n";
+import { linkedProjects, projectScope } from "../assets/agent/research-ultra/control_center_scope";
+import { intelligenceSections } from "../assets/agent/research-ultra/control_center_intelligence";
 
 const now = Date.UTC(2026, 0, 8, 0, 0, 30);
 const dirs: string[] = [];
+beforeEach(() => setLanguage("en"));
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { force: true, recursive: true }); });
 function privateFile(name: string) {
 	const dir = mkdtempSync(join(tmpdir(), "ru-center-test-"));
@@ -29,6 +33,15 @@ test("usage uses whole prompt denominator and omits missing latency and pricing"
 		ttftMedian: 200, ttftP95: 200, generationRate: 40, priced: 1, estimate: 0.004 });
 	expect(astra.cache).toBeUndefined();
 	expect(astra.ttftMedian).toBeUndefined();
+});
+
+test("partial provider rows preserve measured zero without inventing cache denominators", () => {
+	const [sol] = usageSummary([{ model: "Sol", at: now, input: 0, output: 7, failed: false }], now);
+	expect(sol.input).toBe(0);
+	expect(sol.output).toBe(7);
+	expect(sol.read).toBeUndefined();
+	expect(sol.cache).toBeUndefined();
+	expect(sol.tokensMinute).toBeUndefined();
 });
 
 test("history selects only indexed Pixel records in the seven UTC days", () => {
@@ -172,18 +185,79 @@ test("task lifecycle correlates on native job identity without exposing payload"
 	expect(JSON.stringify(result)).not.toContain("PRIVATE");
 });
 
+test("scientific activity excludes startup and scheduler metadata, preserving committed actions", () => {
+	const timestamp = new Date(now).toISOString();
+	const entries = [
+		{ id: "selection", timestamp, type: "model_change", model: "pixel/gpt-6.2-sol" },
+		{ id: "anchor", timestamp, type: "message", message: { role: "assistant", provider: "pixel", model: "gpt-6.2-sol",
+			contextSnapshot: { promptTokens: 100, compactionEpoch: 0 }, content: [] } },
+	] as unknown as SessionEntry[];
+	const base = { at: now, details: [], level: "executed" } as const;
+	const events: Observation[] = [...journalProjection(entries, "session").events,
+		{ ...base, id: "registry", kind: "agent", source: "registry", label: "Main registered", agent: "main", state: "running" },
+		{ ...base, id: "join", kind: "agent", source: "ledger", label: "Main joined", agent: "main", state: "collaborator_joined" },
+		{ ...base, id: "schedule", kind: "task", source: "ledger", label: "fit", task: "fit", state: "registered" },
+		{ ...base, id: "plan", kind: "task", source: "journal", label: "Native todo", state: "updated" },
+		{ ...base, id: "job", kind: "job", source: "journal", label: "Native async result", state: "completed" },
+	];
+	const source = { native: "ready", journal: "ready", capped: false, enabled: [true], applicable: [] };
+	const activity = () => intelligenceSections("Intelligence", source, events, now);
+	const trend = (sections: ReturnType<typeof activity>) => sections.find(section => section.title === "7 UTC days · sampled actions")?.rows[0]?.text;
+	const before = activity();
+	expect(before[0]?.rows[0]?.text).toEndWith("Unobserved");
+	expect(before[0]?.rows.find(row => row.text.startsWith("CLM and context"))?.text).toEndWith("Unobserved");
+	expect(trend(before)).toBe("—  /  —  /  —  /  —  /  —  /  —  /  —");
+	events.push({ ...base, id: "child", kind: "agent", source: "registry", label: "Child registered", agent: "subagent", state: "running" },
+		{ ...base, id: "dispatch", kind: "agent", source: "journal", label: "Native task dispatch", state: "dispatch recorded" },
+		{ ...base, id: "claim", kind: "task", source: "ledger", label: "rank", task: "rank", state: "research_task_claimed" });
+	const after = activity();
+	expect(after[0]?.rows[0]?.text).toEndWith("executed 3");
+	expect(trend(after)).toEndWith(" /  3");
+});
+
 test("project discovery requires a declared dev Lab and ignores outside evidence", async () => {
 	const root = privateFile("workspace");
 	mkdirSync(join(root, "research"), { recursive: true });
 	writeFileSync(join(root, "research", "lab.dev.sqlite"), "not a database");
 	expect(await labEvidence(root, undefined)).toEqual({ state: "unset" });
 	writeFileSync(join(root, "research", "observability.json"), JSON.stringify({ schema: 1, evidence: [
-		{ id: "stage", kind: "phase", state: "active", at: new Date(now).toISOString(), path: "../../secret" },
+		{ id: "stage", kind: "phase", state: "active", at: new Date(now).toISOString(), path: "research/../../private-canary" },
 	] }));
 	const evidence = await projectEvidence(root);
 	if (evidence.state !== "ready") throw new Error("evidence unavailable");
 	expect(evidence.value.events[0]).toMatchObject({ label: "phase · stage", state: "active" });
-	expect(JSON.stringify(evidence)).not.toContain("secret");
+	expect(JSON.stringify(evidence)).not.toContain("private-canary");
+});
+
+test("project discovery stays in the enclosing checkout and requires explicit cross-project selection", async () => {
+	const root = privateFile("source");
+	const child = join(root, "src", "notebooks");
+	mkdirSync(child, { recursive: true });
+	mkdirSync(join(root, ".git"));
+	const scope = await projectScope(child);
+	expect(scope.state === "ready" && scope.value.root).toBe(root);
+	const nested = join(child, "nested");
+	mkdirSync(join(nested, ".git"), { recursive: true });
+	const nestedScope = await projectScope(nested);
+	expect(nestedScope.state === "ready" && nestedScope.value.root).toBe(nested);
+	expect(await linkedProjects(root, undefined)).toEqual({ state: "unset" });
+	expect(await linkedProjects(root, JSON.stringify(["../other"]))).toEqual({ state: "unavailable" });
+});
+
+test("language preference defaults to Chinese and preserves authored values across switches", async () => {
+	const preference = privateFile("research-ultra-ui.json");
+	const raw = "比较 A／B  Δ-rank";
+	const detail = () => tr`Work ${raw}`;
+	expect(await readLanguage(preference)).toBe("zh-CN");
+	setLanguage("zh-CN");
+	expect(tr("Team")).toBe("协作");
+	expect(term("recorded")).toBe("已记录");
+	expect(eventText("Ledger sequence 71")).toBe("账本序号 71");
+	expect(detail()).toContain(raw);
+	await saveLanguage(preference, "en");
+	setLanguage(await readLanguage(preference));
+	expect(tr("Team")).toBe("Team");
+	expect(detail()).toBe(`Work ${raw}`);
 });
 
 test("journal projects mechanism status, not prompt or tool result text", () => {

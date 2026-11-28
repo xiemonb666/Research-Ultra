@@ -34,11 +34,20 @@ export default function controlCenterProbe(pi: ExtensionAPI) {
 		const answer = await ctx.ui.confirm("Release safety confirmation", "Esc must dismiss this native prompt, not intercept the composer.");
 		writeFileSync(`${target}.answer`, JSON.stringify(answer));
 	} });
+	pi.registerCommand("ru-test-identity", { async handler(_args, ctx) {
+		writeFileSync(`${target}.identity`, JSON.stringify({ session: ctx.sessionManager.getSessionId(), native: ctx.agent.id }));
+	} });
+	pi.registerCommand("ru-test-advisor-delivery", { async handler() {
+		const note = "Keep the matched control.\n保留配对对照 Δ。";
+		pi.sendMessage({ customType: "advisor", display: true, attribution: "agent", content: note,
+			details: { notes: [{ note, advisor: "Offline Fixture", severity: "blocker", turn: 3, turnsAgo: 1 }] } }, { triggerTurn: false });
+	} });
 	pi.registerCommand("ru-test-snapshot", {
 		async handler(_args, ctx) {
 			const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+			const tools = pi.getAllTools().map(tool => [tool.name, hash([tool.description, tool.parameters])] as const);
 			appendFileSync(target, JSON.stringify({ turns, requests, prompt: hash(ctx.getSystemPrompt()),
-				branch: hash(ctx.sessionManager.getBranch()), tools: hash(pi.getAllTools().map(tool => [tool.name, tool.parameters])) }) + "\n");
+				branch: hash(ctx.sessionManager.getBranch()), tools }) + "\n");
 		},
 	});
 }

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import type { Database } from "bun:sqlite";
 import { modelName, nonnegative, type ModelName, type Source, withReadOnlyDb } from "./control_center_data";
 
 export const HOUR = 3_600_000;
@@ -11,7 +12,7 @@ const EVENT_WORD = /^[a-z][a-z0-9_-]{0,63}$/i;
 const TASK_ID = /^[a-z0-9][a-z0-9_-]{0,71}$/;
 
 export type Lane = "main" | "subagent" | "advisor" | "unknown";
-export type EventKind = "model" | "agent" | "advisor" | "context" | "memory" | "job" | "task" | "harness" | "science";
+export type EventKind = "model" | "agent" | "advisor" | "context" | "memory" | "job" | "task" | "harness" | "science" | "knowledge" | "communication";
 export type EventSource = "stats" | "journal" | "ledger" | "registry" | "jobs" | "bank" | "lab" | "receipt" | "project" | "live";
 export interface Observation {
 	id: string;
@@ -21,6 +22,17 @@ export interface Observation {
 	label: string;
 	state: string;
 	current?: boolean;
+	tree?: boolean;
+	project?: string;
+	actor?: string;
+	actorSession?: string;
+	actorDisplay?: string;
+	origin?: "agent" | "user" | "native" | "unknown";
+	route?: string;
+	topic?: string;
+	recipients?: readonly string[];
+	recipientDisplay?: readonly string[];
+	level?: "considered" | "invoked" | "executed" | "integrity" | "decision" | "verified" | "benefit";
 	session?: string;
 	agent?: Lane;
 	model?: ModelName;
@@ -28,6 +40,21 @@ export interface Observation {
 	link?: string;
 	related?: readonly string[];
 	details: readonly string[];
+	raw?: readonly string[];
+}
+
+export function checkoutFingerprint(root: string) {
+	const normalized = process.platform === "win32" ? root.replaceAll("/", "\\").toLowerCase() : root;
+	const encoded = JSON.stringify(normalized).replace(/[\u007f-\uffff]/g, char => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
+	return createHash("sha256").update(encoded).digest("hex");
+}
+
+export function ledgerScope(db: Database, root: string): "scheduler" | "project" {
+	const record = db.query<{ data: string | null }, []>(
+		"SELECT CASE WHEN length(data)<=128 THEN data END AS data FROM settings WHERE key COLLATE BINARY='collaboration_v1'").get();
+	if (!record) return "scheduler";
+	if (record.data !== JSON.stringify(checkoutFingerprint(root))) throw new Error("checkout scope");
+	return "project";
 }
 
 export function object(value: unknown): Record<string, unknown> | undefined {
@@ -119,7 +146,7 @@ export function indexedRequests(path: string | undefined, project: string | unde
 			requests.push({ at: row.timestamp, entry: alias("e", row.entry_id), session,
 				current: row.session_file === rootFile || Boolean(children && belongs(row.session_file, children)), lane,
 				model: modelName(row.provider, row.model),
-				purpose: row.purpose !== null ? basePurpose && purposes.includes(basePurpose) ? basePurpose : "other side call" : undefined,
+				purpose: row.purpose === "compaction:handoff" ? row.purpose : row.purpose !== null ? basePurpose && purposes.includes(basePurpose) ? basePurpose : "other side call" : undefined,
 				stop: stops.includes(row.stop_reason) ? row.stop_reason : "unknown",
 				input: nonnegative(row.input), read: nonnegative(row.read), write: nonnegative(row.write), output: nonnegative(row.output),
 				total: nonnegative(row.total), estimate: row.cost_unpriced === 0 ? nonnegative(row.cost) : undefined,
@@ -130,27 +157,40 @@ export function indexedRequests(path: string | undefined, project: string | unde
 }
 
 export function requestObservation(row: IndexedRequest, source: "stats" | "journal" = "stats"): Observation {
-	const prompt = (row.input ?? 0) + (row.read ?? 0) + (row.write ?? 0);
+	const prompt = row.input !== undefined && row.read !== undefined && row.write !== undefined ? row.input + row.read + row.write : undefined;
 	return { id: `${row.session}:${row.entry}`, at: row.at, kind: "model", source,
 		label: `${row.model ?? "Other model"} · ${row.purpose ?? "primary"}`, state: row.stop,
 		session: row.session, current: row.current, agent: row.lane, model: row.model, link: `${row.session}:${row.entry}`,
 		details: [`Ordinary ${row.input ?? "—"} · cache read ${row.read ?? "—"} · write ${row.write ?? "—"} · output ${row.output ?? "—"}`,
-			`Provider total ${row.total ?? "—"} · cache read ${prompt > 0 ? (100 * (row.read ?? 0) / prompt).toFixed(1) + "%" : "—"}`,
+			`Provider total ${row.total ?? "—"} · cache read ${prompt && row.read !== undefined ? (100 * row.read / prompt).toFixed(1) + "%" : "—"}`,
 			`TTFT ${row.ttft ?? "—"} ms · wall ${row.duration ?? "—"} ms`,
 			`OMP estimate ${row.estimate === undefined ? "unavailable" : `$${row.estimate.toFixed(5)}`} · not a billed receipt`], };
 }
 
 const ledgerEvents = ["registered", "approved", "approval_withdrawn", "admitted", "spawned", "blocked", "external_adopted",
 	"gate_attested", "gate_revoked", "succeeded", "failed", "timed_out", "timeout", "interrupted", "uncertain", "launch_failed",
-	"recovered_without_replay", "supervisor_started", "supervisor_stopped", "queued", "fenced", "cancelled"];
+	"recovered_without_replay", "supervisor_started", "supervisor_stopped", "queued", "fenced", "cancelled", "invalid_evidence",
+	"collaboration_opened", "collaborator_joined", "research_task_defined", "research_task_claimed", "research_task_finish",
+	"research_task_release", "research_task_parked", "research_task_transfer", "research_task_cancel", "message_committed", "messages_acknowledged",
+	"evidence_published", "evidence_retired", "research_result_invalidated", "context_checkpoint", "harness_enrolled", "harness_arm_staged",
+	"harness_transfer_staged", "harness_step_selected", "science_step_selected", "research_step_deferred",
+	"knowledge_linked", "knowledge_bound",
+	"mail_subscribe", "mail_unsubscribe",
+	"blind_enrolled", "blind_started", "blind_invalidated", "blind_dispatch_reserved", "blind_report_recorded", "blind_released",
+	"science_question_registered", "science_experiment_registered"];
 const reasonClass = (value: unknown) => typeof value !== "string" ? "unrecorded" : /^gpu\b/i.test(value) ? "GPU" : /^cpu\b/i.test(value) ? "CPU"
 	: /ram|memory/i.test(value) ? "RAM" : /dependency|prerequisite|gate/i.test(value) ? "dependency / gate"
 		: /approval|approv/i.test(value) ? "approval" : /resource|budget|reservation/i.test(value) ? "resource / reservation" : "other (see ledger)";
 
-export interface EventSlice { events: Observation[]; capped: boolean }
-export function taskEvents(path: string): Source<EventSlice> {
+export interface EventSlice {
+	events: Observation[];
+	capped: boolean;
+	coverage?: { scope: "root-and-descendants"; from: number; to: number; journals: number; historical: true };
+}
+export function taskEvents(path: string, root?: string): Source<EventSlice> {
 	return withReadOnlyDb(path, db => {
 		if (db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version !== 1) throw new Error("task schema");
+		if (root) ledgerScope(db, root);
 		const rows = db.query<{ seq: number; at: number; task: string | null; name: string; data: string | null }, [number]>(`
 			SELECT seq,at,task,name,CASE WHEN length(data)<=8192 THEN data END AS data FROM events ORDER BY seq DESC LIMIT ?`).all(TASK_LIMIT + 1);
 		const events: Observation[] = [];
@@ -168,8 +208,29 @@ export function taskEvents(path: string): Source<EventSlice> {
 				if (seconds !== undefined) details.push(`${key}: ${seconds}s`);
 			}
 			if (typeof data?.exit_code === "number" && Number.isInteger(data.exit_code)) details.push(`Exit: ${data.exit_code}`);
+			for (const key of ["fence", "priority", "message", "revision", "version", "depth", "recipient_count"] as const) {
+				if (typeof data?.[key] === "number" && Number.isSafeInteger(data[key])) details.push(`${key} ${data[key]}`);
+			}
+			for (const key of ["action", "lane", "episode", "evidence", "pair", "role", "question", "experiment"] as const) {
+				const item = token(data?.[key]);
+				if (item) details.push(`${key} ${item}`);
+			}
+			if (row.name === "science_step_selected") {
+				const test = token(data?.test);
+				if (test) details.push(`Experiment ${test}`);
+				const worst = nonnegative(data?.worst_after_policy);
+				if (worst !== undefined) details.push(`Worst-case explanations after two steps: ${worst}`);
+			}
+			if (row.name === "harness_step_selected") {
+				const source = token(object(data?.experience)?.episode);
+				if (source) details.push(`Prior development episode ${source}`);
+			}
 			const job = typeof data?.native_job === "string" ? alias("job", data.native_job) : undefined;
-			events.push({ id: `t:${row.seq}`, at: row.at * 1000, kind: row.name.startsWith("gate_") ? "science" : "task",
+			const kind = /^(?:gate_|evidence_|science_|blind_)/.test(row.name) || row.name === "research_result_invalidated" ? "science"
+				: row.name.startsWith("context_") ? "context" : /^harness_|^research_step_deferred$/.test(row.name) ? "harness"
+					: row.name.startsWith("knowledge_") ? "knowledge"
+						: /^(?:message|mail_)/.test(row.name) ? "communication" : row.name === "collaborator_joined" ? "agent" : "task";
+			events.push({ id: `t:${row.seq}`, at: row.at * 1000, kind,
 				source: "ledger", label: task ?? "Project scheduler", state: row.name, task, link: job, details });
 		}
 		return { events, capped: rows.length > TASK_LIMIT };
@@ -177,18 +238,19 @@ export function taskEvents(path: string): Source<EventSlice> {
 }
 
 export interface EventFilter { since: number; currentOnly: boolean; query: string }
-const facets = ["kind", "source", "session", "agent", "model", "task", "state", "link", "id"];
+export const EVENT_FACETS: readonly string[] = ["kind", "source", "session", "agent", "actor", "recipient", "route", "topic", "origin", "level", "project", "model", "task", "state", "link", "id"];
 export function filterEvents(items: readonly Observation[], filter: EventFilter): Observation[] {
 	const tags = filter.query.toLowerCase().trim().split(/\s+/).filter(Boolean).map(word => {
 		const colon = word.indexOf(":");
-		return colon > 0 && facets.includes(word.slice(0, colon)) ? [word.slice(0, colon), word.slice(colon + 1)] : ["", word];
+		return colon > 0 && EVENT_FACETS.includes(word.slice(0, colon)) ? [word.slice(0, colon), word.slice(colon + 1)] : ["", word];
 	});
-	return items.filter(item => Number.isFinite(item.at) && item.at <= 8.64e15 && item.at >= filter.since && (!filter.currentOnly || item.current === true) && tags.every(([key, value]) => {
+	return items.filter(item => Number.isFinite(item.at) && item.at <= 8.64e15 && item.at >= filter.since && (!filter.currentOnly || item.current === true || item.tree === true) && tags.every(([key, value]) => {
 		if (key) {
-			if (key === "link" && item.related?.some(id => id.toLowerCase() === value)) return true;
+			if (key === "recipient") return item.recipients?.some(id => value === "*" || id.toLowerCase() === value) ?? false;
+			if (key === "link" && item.related?.some(id => id.toLowerCase() === value || item.kind === "communication" && id.startsWith("#") && `mail:${id.slice(1)}` === value)) return true;
 			const field = item[key as keyof Observation];
 			return typeof field === "string" && (value === "*" || field.toLowerCase() === value);
 		}
-		return [item.label, item.state, item.task, item.session, item.link, ...item.details].some(part => part?.toLowerCase().includes(value));
+		return [item.label, item.state, item.task, item.session, item.link, item.actor, item.project, ...item.details].some(part => part?.toLowerCase().includes(value));
 	})).sort((a, b) => (b.at - a.at) || a.id.localeCompare(b.id));
 }

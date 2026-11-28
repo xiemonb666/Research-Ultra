@@ -5,6 +5,7 @@ import { isLocalAgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-ses
 import { getSessionCompactionBoundaries } from "@oh-my-pi/pi-coding-agent/session/context-usage-runtime";
 import { signal, UiNode } from "@oh-my-pi/pi-tui";
 import { decodeKey } from "@oh-my-pi/pi-tui/driver/input/keys";
+import { truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import { getAgentDir, getSessionsDir, getStatsDbPath, VERSION } from "@oh-my-pi/pi-utils";
 import { isAbsolute, resolve } from "node:path";
 import { cacheShare, modelName, nonnegative, recordedBilling, UsageLog, type BillingModel, type DailyRow, type Source } from "./control_center_data";
@@ -12,12 +13,18 @@ import { type LabEvidence, type MemoryEvidence, type ProjectEvidence } from "./c
 import { HardwareMonitor } from "./control_center_hardware";
 import { journalProjection, type JournalProjection } from "./control_center_journal";
 import { alias, projectDirectory, requestObservation, sessionAlias, type EventSlice, type Observation, type RequestIndex } from "./control_center_observation";
+import type { OperationalEvidence } from "./control_center_operations";
 import { block as section, indexSections, modelRows, observedRows, sourceState } from "./control_center_sections";
 import type { DiskKind, DiskRequest } from "./control_center_worker";
 import { createPanel, PAGES, textNode, type Frame, type Page, type Section } from "./control_center_view";
-import { taskBadge, taskSections, type TaskSnapshot } from "./control_center_tasks";
+import { collaborationSections, taskBadge, taskSections, type TaskSnapshot } from "./control_center_tasks";
 import { launchWave } from "./control_center_wave";
 import { gpuSection, readGpu, type GpuRead } from "./control_center_gpu";
+import { eventText, language, readLanguage, readUiPreference, saveLanguage, saveUiPreference, setLanguage, term, tr, type Language } from "./control_center_i18n";
+import { intelligenceSections, taskResearchSections } from "./control_center_intelligence";
+import type { ResearchEvidence } from "./control_center_research";
+import type { LinkedProjects, ProjectScope } from "./control_center_scope";
+import { todoFrame, todoView, type TodoOwnerInfo, type TodoView } from "./control_center_todo";
 
 const NS = "research-ultra.center";
 const SHORTCUT = "alt+x";
@@ -46,10 +53,35 @@ const age = (value: number, now: number) => {
 const spark = (values: readonly number[]) => values.length ? values.map(n => SPARK[Math.min(7, Math.max(0, Math.round(n * 7)))]).join("") : UNKNOWN;
 const known = (label: string | undefined, choices: Readonly<Record<string, boolean>>) => label && Object.hasOwn(choices, label) ? label : UNKNOWN;
 type History = { rows: DailyRow[]; endDay: number; capped: boolean };
-type DiskData = History | RequestIndex | LabEvidence | ProjectEvidence | MemoryEvidence | EventSlice | TaskSnapshot;
+type DiskData = History | RequestIndex | LabEvidence | OperationalEvidence | ProjectEvidence | MemoryEvidence | EventSlice | TaskSnapshot | ProjectScope | LinkedProjects | ResearchEvidence;
 type DiskValue = Source<DiskData> | { state: "same" };
-type ReadDisk = (kind: DiskKind, path: string, now: number, done: (value: DiskValue) => void, scope?: string, rootFile?: string) => void;
+type ReadDisk = (kind: DiskKind, path: string, now: number, done: (value: DiskValue) => void, scope?: string, rootFile?: string, session?: string) => void;
 interface ReadSlot<T> { at: number; pending: boolean; path?: string; value?: Source<T> }
+
+interface TodoPreferences {
+	mode: "compact" | "standard" | "hidden";
+	groupBy: "phase" | "agent";
+	mail: boolean;
+	collapsed: string[];
+}
+
+const todoPreferenceLimit = 6144;
+const taskId = /^[a-z0-9][a-z0-9_-]{0,71}$/;
+
+function taskOwners(ctx: ExtensionContext, snapshot: TaskSnapshot | undefined) {
+	const registry = AgentRegistry.global(), result = new Map<string, TodoOwnerInfo>();
+	const root = ctx.sessionManager.getSessionId(), file = ctx.sessionManager.getSessionFile();
+	for (const member of snapshot?.collaboration?.members ?? []) {
+		const ref = registry.get(member.native);
+		const session = ref?.session;
+		const inTree = ref?.id === ctx.agent.id || Boolean(file && ref?.sessionFile && sessionFileBelongsToRoot(ref.sessionFile, file));
+		if (!session || !inTree || member.root && member.root !== root || member.session && member.session !== session.sessionManager.getSessionId()) continue;
+		const model = session.model;
+		result.set(member.id, { name: member.native, model: modelName(model?.provider, model?.id) ?? model?.id,
+			effort: session.thinkingLevel, status: known(ref?.status, agentStates), role: member.role });
+	}
+	return result;
+}
 
 function diskReader() {
 	let worker: Worker | undefined;
@@ -62,7 +94,7 @@ function diskReader() {
 		for (const finish of pending.values()) finish({ state: "unavailable" });
 		pending.clear();
 	}
-	const read: ReadDisk = (kind, path, now, finish, scope, rootFile) => {
+	const read: ReadDisk = (kind, path, now, finish, scope, rootFile, session) => {
 		try {
 			if (failed) { finish({ state: "unavailable" }); return; }
 			if (!worker) {
@@ -75,7 +107,7 @@ function diskReader() {
 				worker.onerror = () => { failed = true; stop(); };
 			}
 			pending.set(++id, finish);
-			worker.postMessage({ id, kind, path, now, scope, rootFile } satisfies DiskRequest);
+			worker.postMessage({ id, kind, path, now, scope, rootFile, session } satisfies DiskRequest);
 		} catch {
 			failed = true;
 			stop();
@@ -91,7 +123,8 @@ function runContext(ctx: ExtensionContext) {
 
 
 function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, release: string, lifetime: AbortSignal,
-	shortcutConflict: boolean, tasks: () => TaskSnapshot | undefined, disk: ReadDisk, live: readonly Observation[]) {
+	shortcutConflict: boolean, tasks: () => TaskSnapshot | undefined, selectedScope: () => Source<ProjectScope> | undefined,
+	sharedTodo: () => TodoView | undefined, todoPrefs: () => TodoPreferences, showDetails: () => boolean, disk: ReadDisk, live: readonly Observation[]) {
 	const registry = AgentRegistry.global();
 	const hardware = new HardwareMonitor();
 	const rootFile = ctx.sessionManager.getSessionFile();
@@ -106,13 +139,19 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 	const history: ReadSlot<History> = { at: 0, pending: false };
 	const requests: ReadSlot<RequestIndex> = { at: 0, pending: false };
 	const lab: ReadSlot<LabEvidence> = { at: 0, pending: false };
+	const operations: ReadSlot<OperationalEvidence> = { at: 0, pending: false };
 	const project: ReadSlot<ProjectEvidence> = { at: 0, pending: false };
 	const memory: ReadSlot<MemoryEvidence> = { at: 0, pending: false };
 	const ledger: ReadSlot<EventSlice> = { at: 0, pending: false };
+	const research: ReadSlot<ResearchEvidence> = { at: 0, pending: false };
+	const native: ReadSlot<EventSlice> = { at: 0, pending: false };
+	const linked: ReadSlot<LinkedProjects> = { at: 0, pending: false };
+	const knowledge: ReadSlot<EventSlice> = { at: 0, pending: false };
+	const scope = () => { const value = selectedScope(); return value?.state === "ready" ? value.value : undefined; };
 	let indexEvents: Observation[] = [];
 	let indexedIds = new Set<string>();
 	let indexed: Source<RequestIndex> | undefined;
-	let lastContext: { at: number; revision: number; section: Section } | undefined;
+	let lastContext: { at: number; revision: number; locale: Language; section: Section } | undefined;
 	const billing = { at: 0, value: undefined as Source<{ rows: BillingModel[]; modified: number }> | undefined };
 	const gpu = { at: 0, value: undefined as GpuRead | undefined };
 	let sampledAt = Date.now();
@@ -131,17 +170,18 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 	}
 
 	function load<T extends DiskData>(slot: ReadSlot<T>, kind: DiskKind, path: string | undefined, now: number,
-		force: boolean, scope?: string, file?: string) {
-		if (slot.path !== path) { slot.path = path; slot.at = 0; slot.pending = false; slot.value = undefined; }
+		force: boolean, scope?: string, file?: string, session?: string) {
+		const key = path ? `${path}\0${scope ?? ""}\0${file ?? ""}\0${session ?? ""}` : undefined;
+		if (slot.path !== key) { slot.path = key; slot.at = 0; slot.pending = false; slot.value = undefined; }
 		if (!path) { slot.value = { state: "unset" }; return; }
 		if (slot.pending || (!force && now - slot.at < DISK_MS)) return;
 		slot.pending = true;
 		slot.at = now;
 		disk(kind, path, now, value => {
-			if (lifetime.aborted || slot.path !== path) return;
+			if (lifetime.aborted || slot.path !== key) return;
 			slot.pending = false;
 			if (value.state !== "same") slot.value = value as Source<T>;
-		}, scope, file);
+		}, scope, file, session);
 	}
 
 	function bankPath(): string | undefined {
@@ -157,7 +197,7 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 		} catch { return undefined; }
 	}
 
-	function refresh(page: Page, force: boolean) {
+	function refresh(page: Page, force: boolean, selected?: string) {
 		if (lifetime.aborted) return;
 		measure(() => {
 			const now = Date.now();
@@ -175,18 +215,30 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 						if (entry.type === "reset_boundary") break;
 						cursor = entry.parentId;
 					}
-					branch.value = journalProjection(entries.reverse(), sessionTag);
+					branch.value = journalProjection(entries.reverse(), sessionTag, { actorSession: alias("native", id) });
 				}
 			}
 			if (page === "Work" || page === "Hardware") hardware.sample();
 			if (page === "Usage") load(history, "history", useDb, now, force);
-			if (["Overview", "Team", "Usage", "Timeline"].includes(page)) load(requests, "requests", useDb, now, force, projectDir, rootFile);
+			const root = scope()?.root;
+			if (["Overview", "Team", "Usage", "Timeline", "Intelligence"].includes(page)) load(requests, "requests", useDb, now, force, projectDir, rootFile);
 			if (["Project", "Harness", "Timeline"].includes(page)) {
-				load(lab, "lab", ctx.cwd, now, force, process.env.OMP_RU_LAB_STATE);
-				load(project, "project", ctx.cwd, now, force);
+				load(lab, "lab", root, now, force, process.env.OMP_RU_LAB_STATE);
+				load(project, "project", root, now, force);
 			}
-			if (page === "Memory" || page === "Timeline") load(memory, "memory", bankPath(), now, force);
-			if (page === "Timeline" || page === "Work" || page === "Project") load(ledger, "ledger", resolve(ctx.cwd, ".ru-tasks", "state.sqlite"), now, force);
+			if (["Harness", "Timeline", "Intelligence"].includes(page)) load(operations, "operations", root, now, force);
+			if (["Memory", "Timeline", "Intelligence"].includes(page)) load(memory, "memory", bankPath(), now, force);
+			if (["Timeline", "Work", "Project", "Harness", "Team", "Memory", "Intelligence", "Context", "Communication"].includes(page)) {
+				const path = root ? resolve(root, ".ru-tasks", "state.sqlite") : undefined;
+				load(ledger, "ledger", path, now, force);
+				const focus = page === "Work" ? selected ?? sharedTodo()?.active ?? tasks()?.tasks.find(row => row.kind === "research-agent")?.id : undefined;
+				load(research, "research", path, now, force, root, focus, id);
+			}
+			if (["Team", "Context", "Memory", "Harness", "Project", "Timeline", "Intelligence", "Communication"].includes(page)) load(native, "native", rootFile, now, force, getSessionsDir(), root);
+			if (["Memory", "Project", "Harness", "Timeline", "Intelligence"].includes(page)) {
+				load(knowledge, "knowledge", root ? process.env.OMP_RU_KNOWLEDGE_DB : undefined, now, force, root);
+				load(linked, "linked", root, now, force, process.env.OMP_RU_OBSERVABILITY_PROJECTS);
+			}
 			if (page === "Usage" && (force || now - billing.at >= DISK_MS) && (refreshing & 1) === 0) {
 				refreshing |= 1;
 				billing.at = now;
@@ -207,14 +259,15 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 	}
 
 	function usageSections(now: number) {
-		const summaries = usage.snapshot(now).map(model => section(`${model.model}  /  current session observations`, [
-			`${model.recorded} settled · ${model.failed} error/abort · ${model.metered} with tokens`,
-			`Tokens  in ${cell(model.input)}  read ${cell(model.read)}  write ${cell(model.write)}  out ${cell(model.output)}`,
-			`Prompt read ${percent(model.cache)}  ${spark(model.trend)}`,
-			`Last 60s  ${model.lastMinute} records/min  ${cell(model.tokensMinute)} tokens/min`,
-			`TTFT p50/p95  ${cell(model.ttftMedian)}/${cell(model.ttftP95)} ms  ·  n=${model.ttftN}`,
-			`Completion rate  ${model.generationRate?.toFixed(1) ?? UNKNOWN} tok/s after first item`,
-			`OMP estimate  ${currency(model.priced ? model.estimate : undefined)}  ·  priced ${model.priced}/${model.recorded}`,
+		const summaries = usage.snapshot(now).map(model => section(tr`${model.model}  /  current session observations`, [
+			tr`${model.recorded} settled · ${model.failed} error/abort · ${model.metered} with tokens`,
+			tr`Tokens  in ${cell(model.input)}  read ${cell(model.read)}  write ${cell(model.write)}  out ${cell(model.output)}`,
+			tr`Prompt read ${percent(model.cache)}  ${spark(model.trend)}`,
+			tr`Last 60s  ${model.lastMinute} records/min  ${cell(model.tokensMinute)} tokens/min`,
+			tr`TTFT p50/p95  ${cell(model.ttftMedian)}/${cell(model.ttftP95)} ms  ·  n=${model.ttftN}`,
+			tr`Completion rate  ${model.generationRate?.toFixed(1) ?? UNKNOWN} tok/s after first item`,
+			tr`OMP estimate  ${currency(model.priced ? model.estimate : undefined)}  ·  priced ${model.priced}/${model.recorded}`,
+			...(model.metered < model.recorded ? [tr("Partial usage coverage")] : []),
 		]));
 		const historical = history.value?.state === "ready" ? history.value.value : undefined;
 		const historyRows = historical ? ["Sol", "Astra"].map(label => {
@@ -227,27 +280,27 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 			const records = rows.reduce((sum, row) => sum + row.records, 0);
 			const unpriced = rows.reduce((sum, row) => sum + row.unpriced, 0);
 			const cost = rows.reduce((sum, row) => sum + row.estimate, 0);
-			return `${label.padEnd(5)}  ${trend}  ${cell(records)} records  ${currency(records > unpriced ? cost : undefined)} est.`;
-		}) : ["Indexed history unavailable. Use the selected OMP profile’s stats index."];
+			return tr`${label.padEnd(5)}  ${trend}  ${cell(records)} records  ${currency(records > unpriced ? cost : undefined)} est.`;
+		}) : [tr("Indexed history unavailable. Use the selected OMP profile’s stats index.")];
 		const billed = billing.value;
 		const billRows = billed?.state === "ready" ? [
-			...billed.value.rows.map(row => `${row.model.padEnd(5)}  ${currency(row.usd)} gross USD equivalent  ·  ${row.receipts} receipts`),
-			`Export age ${age(billed.value.modified, now)}  ·  token-scoped coverage`,
-		] : [billed?.state === "unavailable" ? "Selected billing export unavailable." : "Pixel gross spend unavailable. Select a saved billing export."];
+			...billed.value.rows.map(row => tr`${row.model.padEnd(5)}  ${currency(row.usd)} gross USD equivalent  ·  ${row.receipts} receipts`),
+			tr`Export age ${age(billed.value.modified, now)}  ·  token-scoped coverage`,
+		] : [tr(billed?.state === "unavailable" ? "Selected billing export unavailable." : "Pixel gross spend unavailable. Select a saved billing export.")];
 		return [...summaries,
-			section("Historical cache  /  7 UTC days", [...historyRows, historical?.capped ? "Latest 10,000 indexed Pixel records." : "Source: selected profile’s existing stats index."]),
-			section("Pixel billing  /  saved receipt export", billRows),
+			section(tr("Historical cache  /  7 UTC days"), [...historyRows, tr(historical?.capped ? "Latest 10,000 indexed Pixel records." : "Source: selected profile’s existing stats index.")]),
+			section(tr("Pixel billing  /  saved receipt export"), billRows),
 			...indexSections(requests.value, now),
-			section("Coverage", ["Live counters are settled main-session messages since launch. Indexed history can overlap.",
-				"TTFT uses the provider’s first event. Cache share includes cache-write tokens.",
-				...(usage.dropped ? [`${usage.dropped} older observations aged out of the local buffer.`] : [])]),
+			section(tr("Coverage"), [tr("Live counters are settled main-session messages since launch. Indexed history can overlap."),
+				tr("TTFT uses the provider’s first event. Cache share includes cache-write tokens."),
+				...(usage.dropped ? [tr`${usage.dropped} older observations aged out of the local buffer.`] : [])]),
 		];
 	}
 
 	function teamSections(now: number) {
 		const refs = registry.list().filter(ref => ref.id === ctx.agent.id
 			|| Boolean(rootFile && ref.sessionFile && sessionFileBelongsToRoot(ref.sessionFile, rootFile)));
-		const nick = (agentId: string | undefined) => agentId === ctx.agent.id ? "Main" : agentId ? alias("agent", agentId) : UNKNOWN;
+		const nick = (agentId: string | undefined) => agentId === ctx.agent.id ? term("main") : agentId ? alias("agent", agentId) : UNKNOWN;
 		const indexedRows = requests.value?.state === "ready" ? requests.value.value.requests : [];
 		const records = refs.sort((a, b) => Number(b.status === "running") - Number(a.status === "running") || a.createdAt - b.createdAt).map(ref => {
 			const m = ref.session?.model;
@@ -255,72 +308,72 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 			const effort = known(ref.session?.thinkingLevel, effortNames);
 			const parent = ref.kind === "main" ? "" : ` ← ${nick(ref.parentId)}`;
 			const tag = ref.sessionFile ? sessionAlias(ref.sessionFile) : undefined;
-			return `${nick(ref.id)}${parent} · ${ref.kind} · ${known(ref.status, agentStates)} · ${route}/${effort} · ${age(ref.lastActivity, now)}${tag ? ` · ${tag}${modelRows(indexedRows, tag)}` : ""}`;
+			return `${nick(ref.id)}${parent} · ${term(ref.kind)} · ${term(known(ref.status, agentStates))} · ${route}/${term(effort)} · ${age(ref.lastActivity, now)}${tag ? ` · ${tag}${modelRows(indexedRows, tag)}` : ""}`;
 		});
 		const advisors = owner?.getAdvisorStatusOverview();
 		const notes = branch.value?.notes;
-		return [section(`Agent tree  /  ${refs.length} scoped`, records.length ? records : ["Agent registry unavailable."]),
-			section("Advisor  /  runtime and delivered findings", [
-				...advisors?.advisors.map((item, index) => `${index + 1}. ${known(item.status, advisorStates)}${item.isPaused ? " (paused)" : ""}`
-					+ `  ·  backlog ${item.backlog}  ·  ${item.yielded ? "yielded" : "no yield observed"}`) ?? [],
-				...(!advisors?.advisors.length ? [advisors?.configured === false ? "Advisor disabled for this session." : "Advisor runtime unavailable."] : []),
-				notes ? `Bounded branch notes  ${notes.nit} nit · ${notes.concern} concern · ${notes.blocker} blocker` : "Branch review metadata pending.",
-				"Alt+A Agent Hub  ·  /advisor status",]),
+		return [section(tr`Agent tree  /  ${refs.length} scoped`, records.length ? records : [tr("Agent registry unavailable.")]),
+			section(tr("Advisor  /  runtime and delivered findings"), [
+				...advisors?.advisors.map((item, index) => `${index + 1}. ${term(known(item.status, advisorStates))}${item.isPaused ? tr(" (paused)") : ""}`
+					+ tr`  ·  backlog ${item.backlog}  ·  ${tr(item.yielded ? "yielded" : "no yield observed")}`) ?? [],
+				...(!advisors?.advisors.length ? [tr(advisors?.configured === false ? "Advisor disabled for this session." : "Advisor runtime unavailable.")] : []),
+				notes ? tr`Bounded branch notes  ${notes.nit} nit · ${notes.concern} concern · ${notes.blocker} blocker` : tr("Branch review metadata pending."),
+				tr("Alt+A Agent Hub  ·  /advisor status"), tr("y opens delivered Advisor findings"),]),
 		];
 	}
 
 	function workSections(now: number) {
 		const jobs = owner?.getAsyncJobTree({ recentLimit: 10 }) ?? ctx.getAsyncJobSnapshot();
 		const rows = jobs ? [...jobs.running, ...jobs.recent].slice(0, 20).map(job => {
-			return `${alias("job", job.id)}  ${known(job.type, jobTypes)}  ·  ${known(job.status, jobStates)}  ·  ${age(job.startTime, job.endTime ?? now)}`;
+			return `${alias("job", job.id)}  ${term(known(job.type, jobTypes))}  ·  ${term(known(job.status, jobStates))}  ·  ${age(job.startTime, job.endTime ?? now)}`;
 		}) : [];
-		return [section("Background jobs · /jobs", [
-			jobs ? { text: `${jobs.running.length} running  ·  ${jobs.recent.length} recent`, tone: jobs.running.length ? "accent" : "dim" }
-				: { text: "Job manager unavailable.", tone: "warning" },
+		return [section(tr("Background jobs · /jobs"), [
+			jobs ? { text: tr`${jobs.running.length} running  ·  ${jobs.recent.length} recent`, tone: jobs.running.length ? "accent" : "dim" }
+				: { text: tr("Job manager unavailable."), tone: "warning" },
 			...rows,
-		]), section("Host resources", [
-			hardware.host ? `CPU  ${percent(hardware.host.cpu)} busy  ·  ${hardware.host.cores} logical cores` : "CPU: sampling",
-			hardware.host ? `RAM  ${((hardware.host.total - hardware.host.free) / GIB).toFixed(1)} / ${(hardware.host.total / GIB).toFixed(1)} GiB` : "RAM: sampling",
+		]), section(tr("Host resources"), [
+			hardware.host ? tr`CPU  ${percent(hardware.host.cpu)} busy  ·  ${hardware.host.cores} logical cores` : tr("CPU: sampling"),
+			hardware.host ? `RAM  ${((hardware.host.total - hardware.host.free) / GIB).toFixed(1)} / ${(hardware.host.total / GIB).toFixed(1)} GiB` : tr("RAM: sampling"),
 		])] as const;
 	}
 
 	function projectSections(now: number) {
 		const result = project.value?.state === "ready" ? project.value.value : undefined;
 		const goal = owner?.getGoalModeState()?.goal;
-		return [section("Research handoff", [
-			result?.stateModified !== undefined ? `research/STATE.md · edited ${age(result.stateModified, now)} ago` : `Handoff source ${sourceState(project.value)}`,
-			`Declared evidence index: ${result?.indexState ?? "pending"}`,
-			goal ? `Native goal: ${goal.status} · ${cell(goal.tokensUsed)} / ${cell(goal.tokenBudget)} tokens · ${cell(goal.timeUsedSeconds)} s` : "No live native goal exposed by this session.",
-		]), section("Evidence and run receipts", [
-			`${result?.receipts ?? UNKNOWN} receipt directories sampled${result?.capped ? " · sample capped" : ""}`,
+		return [section(tr("Research handoff"), [
+			result?.stateModified !== undefined ? tr`research/STATE.md · edited ${age(result.stateModified, now)} ago` : tr`Handoff source ${term(sourceState(project.value))}`,
+			tr`Declared evidence index: ${term(result?.indexState ?? "pending")}`,
+			goal ? tr`Native goal: ${term(goal.status)} · ${cell(goal.tokensUsed)} / ${cell(goal.tokenBudget)} tokens · ${cell(goal.timeUsedSeconds)} s` : tr("No live native goal exposed by this session."),
+		]), section(tr("Evidence and run receipts"), [
+			tr`${result?.receipts ?? UNKNOWN} receipt directories sampled${result?.capped ? tr(" · sample capped") : ""}`,
 			...observedRows(result?.events ?? [], 12),
-		]), section("Scientific acceptance", [
+		]), section(tr("Scientific acceptance"), [
 			...observedRows((ledger.value?.state === "ready" ? ledger.value.value.events : []).filter(event => event.kind === "science"), 8),
-			"Execution success, an operator declaration and verified scientific acceptance are distinct.",
+			tr("Execution success, an operator declaration and verified scientific acceptance are distinct."),
 		])];
 	}
 
 	function contextSections(now: number) {
 		const revision = owner?.contextUsageRevision;
-		if (revision !== undefined && (!lastContext || (revision !== lastContext.revision && now - lastContext.at >= 1500))) {
+		if (revision !== undefined && (!lastContext || lastContext.locale !== language() || (revision !== lastContext.revision && now - lastContext.at >= 1500))) {
 			const c = isLocalAgentSession(owner!) ? owner!.getContextBreakdown() : undefined;
 			const boundaries = c && getSessionCompactionBoundaries(owner!.settings, c.contextWindow, ctx.models.current());
-			lastContext = { at: now, revision, section: section("Context composition · native estimate", c ? [
-				`${cell(c.usedTokens)} / ${cell(c.contextWindow)} tokens · ${c.anchored ? "provider anchored + local tail" : "local estimate"}`,
-				`Messages ${cell(c.messagesTokens)} · tools ${cell(c.systemToolsTokens)} · skills ${cell(c.skillsTokens)}`,
-				`Instructions ${cell(c.instructionFilesTokens)} · system ${cell(c.systemPromptTokens)} · system context ${cell(c.systemContextTokens)}`,
-				boundaries ? `Auto threshold ${boundaries.thresholdPercent.toFixed(1)}% · speculation ${boundaries.speculationPercent?.toFixed(1) ?? UNKNOWN}%` : "No automatic boundary exposed.",
-			] : ["Native breakdown unavailable for this session."]) };
+			lastContext = { at: now, revision, locale: language(), section: section(tr("Context composition · native estimate"), c ? [
+				tr`${cell(c.usedTokens)} / ${cell(c.contextWindow)} tokens · ${tr(c.anchored ? "provider anchored + local tail" : "local estimate")}`,
+				tr`Messages ${cell(c.messagesTokens)} · tools ${cell(c.systemToolsTokens)} · skills ${cell(c.skillsTokens)}`,
+				tr`Instructions ${cell(c.instructionFilesTokens)} · system ${cell(c.systemPromptTokens)} · system context ${cell(c.systemContextTokens)}`,
+				boundaries ? tr`Auto threshold ${boundaries.thresholdPercent.toFixed(1)}% · speculation ${boundaries.speculationPercent?.toFixed(1) ?? UNKNOWN}%` : tr("No automatic boundary exposed."),
+			] : [tr("Native breakdown unavailable for this session.")]) };
 		}
 		const events = branch.value?.events.filter(event => event.kind === "context") ?? [];
 		const tool = events.findLast(event => event.label === "research_view" || event.label === "clm_packet");
 		const carry = events.findLast(event => event.label === "Evidence Carry");
-		return [lastContext?.section ?? section("Context composition", ["Native breakdown unavailable."]),
-			section("Evidence admission", [
-				`CLM ${process.env.OMP_CLM_MANIFEST ? "requested this launch" : "not requested this launch"} · ${tool?.state ?? "no result in sampled branch"}`,
-				`Evidence Carry ${process.env.OMP_RESEARCH_CARRY_PLAN ? "requested this launch" : "not requested this launch"} · ${carry?.state ?? "no admission receipt in sampled branch"}`,
-			]), section("Compaction and cache decisions", [
-				`${branch.value?.compactions ?? UNKNOWN} compactions in sampled branch · ${owner?.isCompacting ? "running" : owner?.compactionSpeculation ?? "runtime unknown"}`,
+		return [lastContext?.section ?? section(tr("Context composition"), [tr("Native breakdown unavailable.")]),
+			section(tr("Evidence admission"), [
+				tr`CLM ${tr(process.env.OMP_CLM_MANIFEST ? "requested this launch" : "not requested this launch")} · ${tool ? term(tool.state) : tr("no result in sampled branch")}`,
+				tr`Evidence Carry ${tr(process.env.OMP_RESEARCH_CARRY_PLAN ? "requested this launch" : "not requested this launch")} · ${carry ? term(carry.state) : tr("no admission receipt in sampled branch")}`,
+			]), section(tr("Compaction and cache decisions"), [
+				tr`${branch.value?.compactions ?? UNKNOWN} compactions in sampled branch · ${term(owner?.isCompacting ? "running" : owner?.compactionSpeculation ?? "runtime unknown")}`,
 				...observedRows([...events, ...live.filter(event => event.kind === "context")], 16),
 			])];
 	}
@@ -328,22 +381,27 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 	function memorySections() {
 		const store = memory.value?.state === "ready" ? memory.value.value : undefined;
 		const backend = owner && lookup("memory.backend")?.get(owner.settings);
-		return [section("Mnemopi · current project retain bank", [
-			`Backend ${typeof backend === "string" && ["off", "local", "mnemopi", "hindsight"].includes(backend) ? backend : UNKNOWN} · ${sourceState(memory.value)}`,
-			store ? `${store.working} working · ${store.episodic} episodic${store.capped ? " · recent metadata capped" : ""}` : "No readable project-scoped retain bank exposed. Shared banks are excluded.",
-			`${branch.value?.recallChanges ?? UNKNOWN} recall-change deliveries in sampled branch`,
-		]), section("Retention, recall and revision", observedRows([...(store?.events ?? []), ...(branch.value?.events.filter(event => event.kind === "memory") ?? [])], 16))];
+		return [section(tr("Mnemopi · current project retain bank"), [
+			tr`Backend ${typeof backend === "string" && ["off", "local", "mnemopi", "hindsight"].includes(backend) ? tr(backend) : UNKNOWN} · ${term(sourceState(memory.value))}`,
+			store ? tr`${store.working} working · ${store.episodic} episodic${store.capped ? tr(" · recent metadata capped") : ""}` : tr("No readable project-scoped retain bank exposed. Shared banks are excluded."),
+			tr`${branch.value?.recallChanges ?? UNKNOWN} recall-change deliveries in sampled branch`,
+		]), section(tr("Retention, recall and revision"), observedRows([...(store?.events ?? []), ...(branch.value?.events.filter(event => event.kind === "memory") ?? [])], 16))];
 	}
 
 	function harnessSections() {
 		const value = lab.value?.state === "ready" ? lab.value.value : undefined;
-		return [section("Harness² · development evidence", [
-			value ? `${value.selection} · ${value.recent} recent development contrasts${value.capped ? " · capped" : ""}` : `Lab ${sourceState(lab.value)}`,
-			...(value?.stable.map(row => `${row.model} stable revision ${row.revision} · Lab pointer, not production deployment`) ?? []),
-			"Held-out cases and protocol bodies are excluded.",
-		]), section("Contrasts, lessons and pointer history", observedRows(value?.events ?? [], 16)),
-			section("Evidence quality", ["Matched dev grades, recorded arm tokens and wall time are available in event detail.",
-				"No production gain, actual spend or transfer is inferred from a complete contrast or a retained lesson."])];
+		const loop = operations.value?.state === "ready" ? operations.value.value : undefined;
+		const localState = operations.value?.state === "unset" ? tr("No project task ledger. Nothing recorded.")
+			: operations.value?.state === "unavailable" ? tr("Task ledger unavailable or bound to a different checkout.")
+				: !loop ? tr("Reading project task ledger…") : loop.events.length === 0 ? tr("Awaiting a qualifying blocked wave.")
+					: tr`${loop.retained} retained · ${loop.reused} reused · ${loop.negative} no-gain or rejected${loop.discarded ? tr` · ${loop.discarded} aged out` : ""}`;
+		return [section(tr("Harness² · operational loop"), [localState, ...observedRows(loop?.events ?? [], 8)]),
+			section(tr("Development Lab · explicit lane"), [
+				value ? tr`${term(value.selection)} · ${value.recent} recent development contrasts${value.capped ? tr(" · capped") : ""}`
+					: lab.value?.state === "unset" ? tr("No authorized development Lab selected.") : tr`Lab ${term(sourceState(lab.value))}`,
+				...(value?.stable.map(row => tr`${row.model} stable revision ${row.revision} · Lab pointer`) ?? []),
+				...observedRows(value?.events ?? [], 12),
+			])];
 	}
 
 	function timeline(now: number): Observation[] {
@@ -352,13 +410,35 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 			indexEvents = indexed?.state === "ready" ? indexed.value.requests.map(row => requestObservation(row)) : [];
 			indexedIds = new Set(indexEvents.map(event => event.id));
 		}
-		const events = [...indexEvents, ...live];
-		for (const event of branch.value?.events ?? []) if (!indexedIds.has(event.id)) events.push(event);
-		for (const source of [ledger.value, project.value, memory.value, lab.value]) if (source?.state === "ready") events.push(...source.value.events);
+		const projects = scope();
+		const events = new Map<string, Observation>();
+		const members = research.value?.state === "ready" ? research.value.value.members : [];
+		const byActor = new Map(members.map(member => [member.id, member]));
+		const bySession = new Map(members.flatMap(member => member.nativeSession ? [[member.nativeSession, member] as const] : []));
+		const owners = taskOwners(ctx, tasks());
+		const displayActor = (key: string) => {
+			const member = byActor.get(key);
+			const owner = owners.get(key);
+			return member ? [member.name, key, term(member.role), owner?.model, owner?.effort ? term(owner.effort) : undefined].filter(Boolean).join(" · ") : key;
+		};
+		const add = (event: Observation) => {
+			const member = event.origin === "agent" && event.actorSession ? bySession.get(event.actorSession) : undefined;
+			const actor = member?.id ?? event.actor;
+			const actorDisplay = actor && byActor.has(actor) ? displayActor(actor) : undefined;
+			const recipientDisplay = event.recipients?.map(displayActor);
+			events.set(event.id, { ...event, actor, actorDisplay, recipientDisplay, project: event.project ?? projects?.id });
+		};
+		for (const event of indexEvents) add(event);
+		for (const event of live) add(event);
+		for (const event of native.value?.state === "ready" ? native.value.value.events : []) if (!indexedIds.has(event.id)) add(event);
+		for (const event of branch.value?.events ?? []) if (!indexedIds.has(event.id)) add(event);
+		for (const source of [ledger.value, project.value, memory.value, lab.value, operations.value, research.value, knowledge.value, linked.value]) {
+			if (source?.state === "ready") for (const event of source.value.events) add(event);
+		}
 		const jobs = owner?.getAsyncJobTree({ recentLimit: 10 }) ?? ctx.getAsyncJobSnapshot();
 		for (const job of [...(jobs?.running ?? []), ...(jobs?.recent ?? [])].slice(0, 32)) {
 			const key = alias("job", job.id), state = known(job.status, jobStates);
-			events.push({ id: `${key}:${state}`, at: job.endTime ?? job.startTime, source: "jobs", kind: "job", state, current: true,
+			add({ id: `${key}:${state}`, at: job.endTime ?? job.startTime, source: "jobs", kind: "job", state, current: true, origin: "native",
 				session: sessionTag, label: `${known(job.type, jobTypes)} · ${key}`, link: key,
 				details: [`Native owner-tree snapshot · ${age(job.startTime, job.endTime ?? now)} elapsed`, "Completion is not proof that a wake was consumed."] });
 		}
@@ -366,11 +446,12 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 		for (const ref of refs.slice(0, 64)) {
 			const key = alias("agent", ref.id);
 			const tag = ref.sessionFile ? sessionAlias(ref.sessionFile) : ref.id === ctx.agent.id ? sessionTag : undefined;
-			events.push({ id: key, at: ref.createdAt, source: "registry", kind: "agent", state: known(ref.status, agentStates), current: true,
+			add({ id: key, at: ref.createdAt, source: "registry", kind: "agent", state: known(ref.status, agentStates), current: true, actor: key,
+				level: ref.kind !== "main" && ref.parentId ? "executed" : undefined,
 				session: tag, agent: ref.id === ctx.agent.id ? "main" : "subagent", label: `Registered agent · ${key}`,
 				model: modelName(ref.session?.model?.provider, ref.session?.model?.id), details: [ref.parentId ? `Parent ${alias("agent", ref.parentId)}` : "No parent exposed", "Status is current, not the state at creation."] });
 		}
-		return events;
+		return [...events.values()];
 	}
 
 	function healthSections() {
@@ -380,25 +461,25 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 			return value === true ? "on" : value === false ? "off" : value === "on" || value === "off" || value === "auto" ? value : UNKNOWN;
 		};
 		const isolated = process.env.PI_CODING_AGENT_DIR && resolve(process.env.PI_CODING_AGENT_DIR) === resolve(getAgentDir());
-		return [section("Runtime health", [
+		return [section(tr("Runtime health"), [
 			`OMP ${VERSION}  ·  Bun ${Bun.version}  ·  ${process.platform}/${process.arch}`,
-			`Research Ultra ${release}  ·  agent directory ${isolated ? "matches launcher" : "unverified"}`,
-			`Session owner  ${owner ? "verified" : "unavailable"}  ·  stats path ${useDb ? "matched" : "unavailable"}`,
-			shortcutConflict ? "Alt+X is already bound. Use /research." : "Alt+X opens this panel. /research also works.",
-		]), section("Effective policy", [
-			`Advisor ${healthSetting("advisor.enabled")}  ·  auto compaction ${healthSetting("compaction.enabled")}`,
-			`Append-only context ${healthSetting("provider.appendOnlyContext")}  ·  cache warming ${healthSetting("providers.cacheWarming")}`,
-			`Auto recall ${healthSetting("mnemopi.autoRecall")}  ·  auto retain ${healthSetting("mnemopi.autoRetain")}`,
-		]), section("Panel diagnostics", [
-			`Panel samples ${TICK_MS} ms  ·  disk I/O off the TUI thread`,
-			`Synchronous sample  ${refreshCost.toFixed(2)} ms latest · ${refreshPeak.toFixed(2)} ms peak dispatch · ${projectionPeak.toFixed(2)} ms peak projection`,
-			`Index ${sourceState(requests.value)} · ledger ${sourceState(ledger.value)} · memory ${sourceState(memory.value)} · Lab ${sourceState(lab.value)}`,
+			tr`Research Ultra ${release}  ·  agent directory ${tr(isolated ? "matches launcher" : "unverified")}`,
+			tr`Session owner  ${term(owner ? "verified" : "unavailable")}  ·  stats path ${tr(useDb ? "matched" : "unavailable")}`,
+			tr(shortcutConflict ? "Alt+X is already bound. Use /research." : "Alt+X opens this panel. /research also works."),
+		]), section(tr("Effective policy"), [
+			tr`Advisor ${tr(healthSetting("advisor.enabled"))}  ·  auto compaction ${tr(healthSetting("compaction.enabled"))}`,
+			tr`Append-only context ${tr(healthSetting("provider.appendOnlyContext"))}  ·  cache warming ${tr(healthSetting("providers.cacheWarming"))}`,
+			tr`Auto recall ${tr(healthSetting("mnemopi.autoRecall"))}  ·  auto retain ${tr(healthSetting("mnemopi.autoRetain"))}`,
+		]), section(tr("Panel diagnostics"), [
+			tr`Panel samples ${TICK_MS} ms  ·  disk I/O off the TUI thread`,
+			tr`Synchronous sample  ${refreshCost.toFixed(2)} ms latest · ${refreshPeak.toFixed(2)} ms peak dispatch · ${projectionPeak.toFixed(2)} ms peak projection`,
+			tr`Index ${term(sourceState(requests.value))} · ledger ${term(sourceState(ledger.value))} · memory ${term(sourceState(memory.value))} · Lab ${term(sourceState(lab.value))}`,
 		])];
 	}
 
 	function overview(now: number) {
 		const model = ctx.models.current();
-		const name = modelName(model?.provider, model?.id) ?? (model ? "Custom model" : UNKNOWN);
+		const name = modelName(model?.provider, model?.id) ?? (model ? tr("Custom model") : UNKNOWN);
 		const effort = known(pi.getThinkingLevel(), effortNames);
 		const context = ctx.getContextUsage();
 		const cap = nonnegative(context?.contextWindow) || undefined;
@@ -409,63 +490,124 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 		const advisors = owner?.getAdvisorStatusOverview()?.advisors;
 		const jobs = ctx.getAsyncJobSnapshot();
 		const live = usage.snapshot(now);
-		return [section("Session", [
-			`Project tasks: ${taskBadge(tasks())}`,
-			{ text: `${name} / ${effort}   ·   ${ctx.isIdle() ? "Idle" : "Working"}${ctx.hasPendingMessages() ? "  ·  follow-up queued" : ""}`, tone: "success" },
-			`Sol ${live[0].recorded} · Astra ${live[1].recorded} settled model observations`,
-			`Live generation  ${owner?.tokenRate.rate(now)?.toFixed(1) ?? UNKNOWN} tok/s (OMP meter)`,
-		]), section("Context budget  /  OMP estimate", [
-			`${cell(occupied)} / ${cell(cap)} tokens  ·  ${percent(share)}`,
-			`Window headroom ${cell(cap !== undefined && occupied !== undefined ? Math.max(0, cap - occupied) : undefined)} tokens`,
-			`Compaction  ${owner?.isCompacting ? "running" : owner?.compactionSpeculation ?? UNKNOWN}`
-				+ (boundaries ? `  ·  trigger at ${boundaries.thresholdPercent.toFixed(0)}%` : ""),
-			last ? `Latest ${last.state} · ${last.details[0]}` : `${branch.value?.compactions ?? UNKNOWN} compactions recorded in sampled branch`,
-		]), section("Collaboration", [
-			`Advisor  ${advisors?.length ?? UNKNOWN} configured runtime(s)  ·  ${advisors?.reduce((sum, row) => sum + row.backlog, 0) ?? UNKNOWN} queued reviews`,
-			`Main-session background jobs  ${jobs?.running.length ?? UNKNOWN} running`,
-			"Team shows the active tree. Work shows jobs and host resources.",
-		]), section("Evidence", [
-			`Project index: ${sourceState(requests.value)} · project records, not provider attempt totals`,
-			"Context · Timeline · Memory · Harness · Hardware",
+		return [section(tr("Session"), [
+			tr`Project tasks: ${taskBadge(tasks())}`,
+			{ text: `${name} / ${term(effort)}   ·   ${tr(ctx.isIdle() ? "Idle" : "Working")}${ctx.hasPendingMessages() ? tr("  ·  follow-up queued") : ""}`, tone: "success" },
+			tr`Sol ${live[0].recorded} · Astra ${live[1].recorded} settled model observations`,
+			tr`Live generation  ${owner?.tokenRate.rate(now)?.toFixed(1) ?? UNKNOWN} tok/s (OMP meter)`,
+		]), section(tr("Context budget  /  OMP estimate"), [
+			tr`${cell(occupied)} / ${cell(cap)} tokens  ·  ${percent(share)}`,
+			tr`Window headroom ${cell(cap !== undefined && occupied !== undefined ? Math.max(0, cap - occupied) : undefined)} tokens`,
+			tr`Compaction  ${term(owner?.isCompacting ? "running" : owner?.compactionSpeculation ?? UNKNOWN)}`
+				+ (boundaries ? tr`  ·  trigger at ${boundaries.thresholdPercent.toFixed(0)}%` : ""),
+			last ? tr`Latest ${term(last.state)} · ${eventText(last.details[0] ?? UNKNOWN)}` : tr`${branch.value?.compactions ?? UNKNOWN} compactions recorded in sampled branch`,
+		]), section(tr("Collaboration"), [
+			tr`Advisor  ${advisors?.length ?? UNKNOWN} configured runtime(s)  ·  ${advisors?.reduce((sum, row) => sum + row.backlog, 0) ?? UNKNOWN} queued reviews`,
+			tr`Main-session background jobs  ${jobs?.running.length ?? UNKNOWN} running`,
+			tr("Team shows the active tree. Work shows jobs and host resources."),
+		]), section(tr("Evidence"), [
+			tr`Project index: ${term(sourceState(requests.value))} · project records, not provider attempt totals`,
+			tr("i opens Scientific activity · t opens Timeline"),
 		])];
 	}
 
 	function read(page: Page, selected?: string): Frame {
 		const now = Date.now();
 		const started = performance.now();
+		const scoped = scope();
+		const researchValue = research.value?.state === "ready" ? research.value.value : undefined;
+		const needEvents = !["Work", "Overview", "Usage", "Health", "Hardware"].includes(page);
+		const recorded = needEvents ? timeline(now) : [];
+		const local = recorded.filter(event => !event.project || event.project === scoped?.id);
 		let sections: Section[];
 		if (page === "Work") {
 			const [jobs, host] = workSections(now);
 			const [queue, ...details] = taskSections(tasks(), selected, now);
-			sections = [jobs, queue, gpuSection(gpu.value, now), ...details, host];
+			const view = sharedTodo();
+			const preference = todoPrefs();
+			const prefix = scope()?.id ?? "session";
+			const frame = view && todoFrame(view, { selected, collapsed: new Set(preference.collapsed.filter(key => key.startsWith(`${prefix}:`)).map(key => key.slice(prefix.length + 1))),
+				groupBy: preference.groupBy, mode: "standard", focusActive: true, maxRows: 24 });
+			const shared = frame?.sections ?? [];
+			const taskDetails = taskResearchSections(researchValue, selected ?? frame?.selected);
+			sections = [jobs, queue, ...(showDetails() ? [...taskDetails, ...shared] : [...shared, ...taskDetails]), gpuSection(gpu.value, now), ...details, host];
 		} else {
 			sections = page === "Team" ? teamSections(now) : page === "Usage" ? usageSections(now)
 				: page === "Project" ? projectSections(now) : page === "Context" ? contextSections(now) : page === "Memory" ? memorySections()
 					: page === "Harness" ? harnessSections() : page === "Hardware" ? hardware.sections(gpu.value, now)
-						: page === "Timeline" ? [] : page === "Health" ? healthSections() : overview(now);
+						: page === "Timeline" || page === "Intelligence" || page === "Communication" ? [] : page === "Health" ? healthSections() : overview(now);
+			if (!researchValue || page === "Context") sections.push(...collaborationSections(tasks(), page));
 		}
-		const events = page === "Timeline" ? timeline(now) : undefined;
+		const events = page === "Timeline" || page === "Communication" ? recorded : undefined;
 		const capped = Boolean(branch.value?.capped || (requests.value?.state === "ready" && requests.value.value.capped)
 			|| (ledger.value?.state === "ready" && ledger.value.value.capped) || (lab.value?.state === "ready" && lab.value.value.capped)
-			|| (project.value?.state === "ready" && project.value.value.capped) || (memory.value?.state === "ready" && memory.value.value.capped));
+			|| (project.value?.state === "ready" && project.value.value.capped) || (memory.value?.state === "ready" && memory.value.value.capped)
+			|| (operations.value?.state === "ready" && operations.value.value.discarded > 0) || researchValue?.capped
+			|| (native.value?.state === "ready" && native.value.value.capped) || (linked.value?.state === "ready" && linked.value.value.capped));
+		if (page !== "Timeline" && page !== "Communication" && needEvents) {
+			const branchEvents = branch.value?.events ?? [];
+			const current = branchEvents.filter(event => event.level || event.kind === "memory");
+			const knownSetting = (key: string) => { const value = owner && lookup(key)?.get(owner.settings); return typeof value === "boolean" ? value : undefined; };
+			const registered = registry.list().filter(ref => ref.id === ctx.agent.id || Boolean(rootFile && ref.sessionFile && sessionFileBelongsToRoot(ref.sessionFile, rootFile)));
+			sections.push(...intelligenceSections(page, { scope: selectedScope(), research: research.value, linked: linked.value,
+				native: term(sourceState(native.value)), journal: term(branch.value ? "ready" : "unavailable"),
+				nativeJournals: native.value?.state === "ready" ? native.value.value.coverage?.journals : undefined,
+				capped, concurrent: registered.length ? registered.filter(ref => ref.status === "running").length : undefined,
+				enabled: [process.env.OMP_RU_PROJECT_ROOT ? true : undefined, undefined, process.env.OMP_RU_KNOWLEDGE_DB ? true : undefined,
+					process.env.OMP_CLM_MANIFEST || process.env.OMP_RESEARCH_CARRY_PLAN ? true : knownSetting("compaction.enabled"),
+					owner?.settings ? lookup("memory.backend")?.get(owner.settings) !== "off" : undefined, undefined, knownSetting("advisor.enabled")],
+				applicable: [researchValue?.members.length ? true : undefined, researchValue?.harness.length || operations.value?.state === "ready" && operations.value.value.events.length ? true : undefined,
+					knowledge.value?.state === "ready" ? true : undefined, owner?.contextUsageRevision !== undefined ? true : undefined,
+					memory.value?.state === "ready" || current.some(event => event.kind === "memory") ? true : undefined, researchValue?.questions.length ? true : undefined],
+			}, local, now));
+		}
 		projectionPeak = Math.max(projectionPeak, performance.now() - started);
-		return { note: `LOCAL · ${new Date(sampledAt).toLocaleTimeString("en-GB", { hour12: false })}`, sections, events,
-			coverage: events ? `${capped ? "Bounded / partial" : "Recorded evidence"} · Index ${sourceState(requests.value)} · Ledger ${sourceState(ledger.value)} · Lab ${sourceState(lab.value)} · Bank ${sourceState(memory.value)}` : undefined };
+		const scopes = scoped ? [{ id: scoped.id, title: scoped.id }, ...(linked.value?.state === "ready" ? linked.value.value.projects : [])] : undefined;
+		return { note: tr`LOCAL · ${new Date(sampledAt).toLocaleTimeString("en-GB", { hour12: false })}`, sections, events, scopes,
+			coverage: events ? tr`${tr(capped ? "Bounded / partial" : "Recorded evidence")} · Index ${term(sourceState(requests.value))} · Ledger ${term(sourceState(ledger.value))} · Harness ${term(sourceState(operations.value))} · Lab ${term(sourceState(lab.value))} · Bank ${term(sourceState(memory.value))}` : undefined };
 	}
-	return { read, refresh };
+	return { read, refresh, taskIds: () => tasks()?.tasks.map(row => row.id) ?? (research.value?.state === "ready" ? research.value.value.tasks.map(row => row.id) : []) };
 }
 
 export default function controlCenter(pi: ExtensionAPI) {
 	const configuredRelease = process.env.OMP_RU_RELEASE;
-	if (!configuredRelease || !/^\d+\.\d+\.\d+$/.test(configuredRelease)) return;
+	if (!configuredRelease || !/^\d+\.\d+\.\d+(?:-[a-z0-9.-]+)?$/.test(configuredRelease)) return;
 	const release = configuredRelease;
 	let usage = new UsageLog();
 	const live: Observation[] = [];
 	let serial = 0;
-	function observe(ctx: ExtensionContext, kind: "context" | "agent" | "science", label: string, state: string, details: string[]) {
+	const preference = resolve(getAgentDir(), "research-ultra-ui.json");
+	const todoFile = resolve(getAgentDir(), "research-ultra-todo-ui.json");
+	const todoPreference = signal<TodoPreferences>({ mode: "compact", groupBy: "phase", mail: true, collapsed: [] });
+	let todoChanges = Promise.resolve(), todoChosen = false;
+	const initialTodo = readUiPreference(todoFile, todoPreferenceLimit).then(saved => {
+		if (!saved || todoChosen) return;
+		todoPreference.set({ mode: saved.mode === "hidden" || saved.mode === "standard" ? saved.mode : "compact",
+			groupBy: saved.groupBy === "agent" ? "agent" : "phase", mail: saved.mail !== false,
+			collapsed: Array.isArray(saved.collapsed) ? saved.collapsed.filter((key): key is string => typeof key === "string" && /^(?:session|project-[0-9a-f]{12}):[a-z0-9][a-z0-9_-]{0,71}$/.test(key)).slice(0, 48) : [] });
+	});
+	function setTodoPreference(patch: Partial<TodoPreferences>, ctx: ExtensionContext) {
+		todoChosen = true;
+		const next = { ...todoPreference(), ...patch };
+		todoPreference.set(next);
+		todoChanges = todoChanges.then(() => saveUiPreference(todoFile, next as unknown as Record<string, unknown>, todoPreferenceLimit)).catch(() => {
+			ctx.ui.notify(tr("Todo display preference could not be saved."), "warning");
+		});
+	}
+	let languageChanges = Promise.resolve();
+	let languageChosen = false;
+	const initialLanguage = readLanguage(preference).then(value => { if (!languageChosen) setLanguage(value); });
+	function selectLanguage(value: Language, ctx: ExtensionContext) {
+		languageChosen = true;
+		setLanguage(value);
+		languageChanges = languageChanges.then(() => saveLanguage(preference, value)).catch(() => {
+			ctx.ui.notify(tr("Language preference could not be saved."), "warning");
+		});
+	}
+	function observe(ctx: ExtensionContext, kind: Observation["kind"], label: string, state: string, details: string[], origin: Observation["origin"] = "native", level?: Observation["level"]) {
 		if (!runContext(ctx)) return;
 		const file = ctx.sessionManager.getSessionFile();
-		live.push({ id: `live:${++serial}`, at: Date.now(), current: true, kind, source: "live", label, state,
+		live.push({ id: `live:${++serial}`, at: Date.now(), current: true, kind, source: "live", label, state, origin, level,
 			session: file ? sessionAlias(file) : alias("s", ctx.sessionManager.getSessionId()), agent: "main", details });
 		if (live.length > 128) live.shift();
 	}
@@ -478,35 +620,59 @@ export default function controlCenter(pi: ExtensionAPI) {
 		const worker = diskReader();
 		const shortcutConflict = pi.getShortcutConflict(SHORTCUT) !== undefined;
 		const tasks = signal<TaskSnapshot | undefined>(undefined);
-		const badge = signal("No project tasks yet");
+		const badge = signal(tr("No project tasks yet"));
 		const activeLine = signal<string | undefined>(undefined);
-		const path = resolve(ctx.cwd, ".ru-tasks", "view.json");
+		const selectedScope = signal<Source<ProjectScope> | undefined>(undefined);
+		const sharedTodo = signal<TodoView | undefined>(undefined);
+		const detailed = signal(false);
+		const sessionId = ctx.sessionManager.getSessionId();
+		function projectKey() { const selected = selectedScope(); return selected?.state === "ready" ? selected.value.id : "session"; }
+		function collapsedTasks() { const prefix = `${projectKey()}:`; return new Set(todoPreference().collapsed.filter(key => key.startsWith(prefix)).map(key => key.slice(prefix.length))); }
+		function changeTodo(action: string, selected?: string) {
+			const view = sharedTodo();
+			if (action === "d") detailed.set(!detailed());
+			if (action === "b") setTodoPreference({ groupBy: todoPreference().groupBy === "phase" ? "agent" : "phase" }, ctx);
+			if (action === "f") return view?.active ?? selected;
+			if (action === "x" && view) {
+				const id = selected ?? view.active ?? view.roots[0];
+				if (!id || !view.nodes.get(id)?.children.length) return selected;
+				const key = `${projectKey()}:${id}`;
+				const current = todoPreference().collapsed;
+				setTodoPreference({ collapsed: current.includes(key) ? current.filter(item => item !== key) : [...current, key].slice(-48) }, ctx);
+				return id;
+			}
+			return selected;
+		}
+		let path = resolve(ctx.cwd, ".ru-tasks", "view.json");
+		let lastScope = 0;
+		let scopePending = false;
 		let pending = false;
 		let overlay: AbortController | undefined;
 		let sampleDashboard: (() => void) | undefined;
 		let lastDisk = 0;
 
 		const collapsed = new UiNode("col", { children: () => [
-			textNode(`${shortcutConflict ? "/research" : "Alt+X"} open · /jobs · RU ${release} · ${badge()}`, "accent"),
+			textNode(tr`${shortcutConflict ? "/research" : "Alt+X"} open · /jobs · RU ${release} · ${badge()}`, "accent"),
 			...(activeLine() ? [textNode(activeLine()!, "dim")] : []),
 		] });
-		async function open(initial: Page = "Overview", help = false) {
+		async function open(initial: Page = "Overview", help = false, initialTask?: string) {
+			await Promise.all([initialLanguage, initialTodo]);
 			if (overlay || lifetime.signal.aborted) return;
 			const view = new AbortController();
 			overlay = view;
 			const unavailable = () => {
 				view.abort();
-				ctx.ui.notify("Research Ultra control center is unavailable.", "warning");
+				ctx.ui.notify(tr("Research Ultra control center is unavailable."), "warning");
 			};
 			try {
-				const reader = createReader(ctx, pi, usage, release, view.signal, shortcutConflict, tasks, worker.read, live);
+				const reader = createReader(ctx, pi, usage, release, view.signal, shortcutConflict, tasks, selectedScope, sharedTodo, todoPreference, detailed, worker.read, live);
 				lastDisk = 0;
 				tick();
 				await ctx.ui.custom<void>((host, _theme, _keymap, done) => {
 					const panel = createPanel(host, {
-						...reader, initial, help, release, shortcut: shortcutConflict ? undefined : SHORTCUT,
+						...reader, initial, initialTask, help, release, shortcut: shortcutConflict ? undefined : SHORTCUT, todoControl: changeTodo,
 						signal: view.signal, close: () => done(undefined), unavailable,
-						taskIds: () => tasks()?.tasks.map(task => task.id) ?? [],
+						changeLanguage: () => { selectLanguage(language() === "en" ? "zh-CN" : "en", ctx); badge.set(taskBadge(tasks())); },
 					});
 					sampleDashboard = panel.sample;
 					queueMicrotask(panel.sample);
@@ -521,6 +687,17 @@ export default function controlCenter(pi: ExtensionAPI) {
 			}
 		}
 		ctx.ui.setWidget(NS, () => collapsed);
+		ctx.ui.setWidget(`${NS}.todo`, host => new UiNode("col", { children: () => {
+			const preferences = todoPreference(), view = sharedTodo();
+			if (preferences.mode === "hidden" || !view) return [];
+			const { columns, rows } = host.size();
+			const tree = todoFrame(view, { groupBy: preferences.groupBy, mode: preferences.mode, collapsed: collapsedTasks(),
+				focusActive: true, width: Math.max(1, columns - 2), layout: { measure: visibleWidth, truncate, wrap },
+				maxRows: Math.max(2, Math.min(preferences.mode === "standard" ? 12 : 7, Math.floor(rows / 4))) });
+			const mail = preferences.mail ? tasks()?.collaboration?.recentMail?.filter(record => record.root === sessionId) : undefined;
+			return [...tree.lines.map((line, i) => textNode(line, i === 0 ? "accent" : undefined)),
+				...(mail?.length ? [textNode(tr`${mail.length} recent team messages · /research communication`, "dim")] : [])];
+		} }));
 		ctx.ui.setStatus(NS, shortcutConflict ? `RU ${release} /research` : `RU ${release} Alt+X`);
 
 		const toggle = () => {
@@ -545,22 +722,38 @@ export default function controlCenter(pi: ExtensionAPI) {
 			if (lifetime.signal.aborted) return;
 			const now = Date.now();
 			sampleDashboard?.();
+			if (!scopePending && now - lastScope >= DISK_MS) {
+				lastScope = now;
+				scopePending = true;
+				worker.read("scope", ctx.cwd, now, value => {
+					scopePending = false;
+					if (lifetime.signal.aborted || value.state === "same") return;
+					const next = value as Source<ProjectScope>;
+					selectedScope.set(next);
+					const candidate = resolve(next.state === "ready" ? next.value.root : ctx.cwd, ".ru-tasks", "view.json");
+					if (candidate !== path) { path = candidate; lastDisk = 0; tasks.set(undefined); sharedTodo.set(undefined); }
+				}, process.env.OMP_RU_CENTER_ROOT ?? process.env.OMP_RU_PROJECT_ROOT);
+			}
 			if (pending || now - lastDisk < (overlay ? TICK_MS : 3000)) return;
 			lastDisk = now;
 			pending = true;
-			void Bun.file(path).exists().then(exists => {
-				if (!exists || lifetime.signal.aborted) { pending = false; if (!exists) tasks.set(undefined); return; }
-				worker.read("tasks", path, now, value => {
-					pending = false;
-					if (lifetime.signal.aborted) return;
-					if (value.state === "ready") tasks.set(value.value as TaskSnapshot);
-					else if (value.state !== "same") tasks.set(undefined);
-				});
-			}).catch(() => { pending = false; });
+			const requestedPath = path;
+			worker.read("tasks", requestedPath, now, value => {
+				pending = false;
+				if (lifetime.signal.aborted || requestedPath !== path) return;
+				if (value.state === "ready") {
+					const next = value.value as TaskSnapshot;
+					tasks.set(next);
+					sharedTodo.set(next.collaboration ? todoView(next, taskOwners(ctx, next)) : undefined);
+				} else if (value.state === "same") {
+					const existing = tasks();
+					sharedTodo.set(existing?.collaboration ? todoView(existing, taskOwners(ctx, existing)) : undefined);
+				} else { tasks.set(undefined); sharedTodo.set(undefined); }
+			});
 			const view = tasks();
-			const selected = view?.tasks.find(row => row.state === "running" || row.state === "external");
+			const selected = view?.tasks.find(row => row.state === "running" || row.state === "external" || row.state === "claimed");
 			const stale = view?.scheduler?.state === "running" && now / 1000 - view.at > 4;
-			badge.set(`${stale ? "Last recorded: " : ""}${taskBadge(view)}`);
+			badge.set(`${stale ? tr("Last recorded: ") : ""}${taskBadge(view)}`);
 			const progress = selected?.telemetry?.progress;
 			activeLine.set(selected ? `${selected.id}${selected.telemetry?.phase ? `  ·  ${selected.telemetry.phase}` : ""}` +
 				(progress ? `  ·  ${progress.total === null ? `${progress.done} ${progress.unit}` : `${progress.done}/${progress.total} ${progress.unit}`}` : "") : undefined);
@@ -571,20 +764,45 @@ export default function controlCenter(pi: ExtensionAPI) {
 			if (!name) { toggle(); return; }
 			if (name === "close") { overlay?.abort(); return; }
 			if (name === "help") { void open("Overview", true); return; }
-			if (name === "run" || name.startsWith("run ")) { launchWave(ctx, name.split(/\s+/).slice(1)); return; }
+			if (name === "language" || name.startsWith("language ")) {
+				const requested = name.split(/\s+/)[1];
+				if (requested && requested !== "zh-cn" && requested !== "en") { ctx.ui.notify(tr("Use /research language [zh-CN|en]."), "info"); return; }
+				const value = requested === "en" || (!requested && language() === "zh-CN") ? "en" : "zh-CN";
+				selectLanguage(value, ctx);
+				tick();
+				ctx.ui.notify(tr`Control Center language: ${value === "en" ? "English" : "简体中文"}`, "info");
+				return;
+			}
+			if (name === "todo" || name.startsWith("todo ")) {
+				const option = name.split(/\s+/)[1];
+				if (!option || taskId.test(option) && !["compact", "standard", "hidden", "phase", "agent", "mail"].includes(option)) {
+					void open("Work", false, option);
+				} else if (option === "compact" || option === "standard" || option === "hidden") setTodoPreference({ mode: option }, ctx);
+				else if (option === "phase" || option === "agent") setTodoPreference({ groupBy: option }, ctx);
+				else if (option === "mail") setTodoPreference({ mail: !todoPreference().mail }, ctx);
+				else ctx.ui.notify(tr("Use /research todo [task-id|compact|standard|hidden|phase|agent|mail]."), "info");
+				return;
+			}
+			if (name === "run" || name.startsWith("run ")) {
+				const target = selectedScope();
+				const result = launchWave(ctx, name.split(/\s+/).slice(1), undefined, tr, target?.state === "ready" ? target.value.root : ctx.cwd);
+				observe(ctx, "task", "User workflow request", result.state, [], "user", "invoked");
+				return;
+			}
 			const page = PAGES.find(value => value.toLowerCase() === name);
 			if (page) void open(page);
-			else ctx.ui.notify(`/research [${PAGES.map(item => item.toLowerCase()).join("|")}|help|close|run]`, "info");
+			else ctx.ui.notify(tr`Use /research [${PAGES.map(item => item.toLowerCase()).join("|")}|help|close|run|language|todo]`, "info");
 		};
 		session = { command, dispose: () => {
 			lifetime.abort(); overlay?.abort(); worker.stop(); clearInterval(timer);
-			removeInput?.(); removeKey?.(); ctx.ui.setWidget(NS, undefined); ctx.ui.setStatus(NS, undefined);
+			removeInput?.(); removeKey?.(); ctx.ui.setWidget(NS, undefined); ctx.ui.setWidget(`${NS}.todo`, undefined); ctx.ui.setStatus(NS, undefined);
 		} };
 		queueMicrotask(tick);
 	}
 
-	pi.registerCommand("research", { description: "Toggle the read-only Research Ultra dashboard", handler: async (args, ctx) => {
+	pi.registerCommand("research", { description: "打开科研控制中心 / Toggle the Research Ultra Control Center", handler: async (args, ctx) => {
 		if (!runContext(ctx)) return;
+		await initialLanguage;
 		if (!session) start(ctx);
 		session?.command(args.trim().toLowerCase());
 	} });

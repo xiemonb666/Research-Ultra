@@ -71,7 +71,8 @@ export async function projectEvidence(cwd: string): Promise<Source<ProjectEviden
 				ids.add(id);
 				const task = token(item?.task);
 				// Details are locators only. No raw notes or evidence bodies are transmitted to the TUI.
-				const locator = typeof item?.path === "string" && /^research\/[a-z0-9_.\/-]{1,150}$/i.test(item.path) ? item.path : undefined;
+				const locator = typeof item?.path === "string" && /^research\/[a-z0-9_.\/-]{1,150}$/i.test(item.path)
+					&& item.path.split("/").slice(1).every(part => part && part !== "." && part !== "..") ? item.path : undefined;
 				const linked = locator ? await checkedLocal(root, locator).then(path => lstat(path)).catch(() => undefined) : undefined;
 				data.events.push({ id: `sci:${id}`, at, kind: "science", source: "project", label: `${kind} · ${id}`, state: status, task,
 					details: ["Operator-declared research metadata; not independently verified.",
@@ -105,7 +106,8 @@ export async function projectEvidence(cwd: string): Promise<Source<ProjectEviden
 					const result = await readJson(await checkedLocal(root, `${ref}/result.json`)).catch(() => undefined);
 					const record = result?.data;
 					const declaredSeal = record?.spec_sha256;
-					const bound = record !== undefined && record.id === spec.data.id && record.head === spec.data.head && record.seed === spec.data.seed;
+					const bound = record !== undefined && record.id === spec.data.id && typeof spec.data.head === "string" && spec.data.head.length > 0
+						&& record.head === spec.data.head && Number.isSafeInteger(spec.data.seed) && record.seed === spec.data.seed;
 					const sealOk = typeof declaredSeal === "string" && digest.test(declaredSeal) && createHash("sha256").update(spec.bytes).digest("hex") === declaredSeal;
 					const status = !record ? "incomplete" : !bound ? "binding mismatch" : declaredSeal && !sealOk ? "seal mismatch"
 						: ["succeeded", "failed", "timed_out", "timeout", "invalid_evidence", "launch_failed"].includes(record.status as string) ? String(record.status) : "unknown";

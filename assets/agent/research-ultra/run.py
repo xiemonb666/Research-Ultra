@@ -82,10 +82,19 @@ def gpu_lease(device):
     if device is None:
         yield
         return
-    # One lease per numeric device among cooperative runner processes of this Windows user.
-    leases = Path(__file__).resolve().parent / "leases"
+    # An installed release snapshot and its live profile share the old runner's lock.
+    module = Path(__file__).resolve().parent
+    release = module.parents[2]
+    if release.parent.name == "versions" and (release / "integrity.json").is_file():
+        module = release.parent.parent / "omp" / "agent" / "research-ultra"
+    leases = module / "leases"
+    if leases.resolve() != leases or leases.is_junction():
+        raise RunError("GPU lease directory is redirected")
     leases.mkdir(exist_ok=True)
-    with closing(sqlite3.connect(leases / f"gpu-{device}.sqlite", timeout=0)) as lock:
+    lock_path = leases / f"gpu-{device}.sqlite"
+    if lock_path.resolve() != lock_path:
+        raise RunError("GPU lease file is redirected")
+    with closing(sqlite3.connect(lock_path, timeout=0)) as lock:
         try:
             lock.execute("BEGIN EXCLUSIVE")
         except sqlite3.OperationalError as exc:

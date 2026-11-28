@@ -49,6 +49,8 @@ secrets:
   enabled: true
 task:
   maxConcurrency: 6
+  maxRecursionDepth: 3
+  autoParallel: "off"
   maxRuntimeMs: 1800000
   crossInstance: false
   isolation:

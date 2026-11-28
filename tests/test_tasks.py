@@ -1,10 +1,11 @@
 """Local command, authorization, recovery, telemetry and matched-policy acceptance."""
 
 import gzip
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 import hashlib
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -18,6 +19,7 @@ TOOLS = SOURCE / "assets/agent/research-ultra"
 PAYLOAD = SOURCE / "tests/task_payload.py"
 sys.path.insert(0, str(TOOLS))
 from gpu_telemetry import admission_devices, collect_gpu, new_frame
+from harness_operations import KEY as HARNESS_KEY
 from task_events import Events
 from task_schedule import Supply
 from task_protocol import Store, sha256
@@ -95,6 +97,86 @@ class Workflow(unittest.TestCase):
         self.assertEqual(self.call("run")["admitted"], 0)
         self.assertIn("lineage changed", self.rows()["child"]["reason"])
         self.assertFalse((self.project / "child.out").exists())
+
+    def test_operational_harness_validates_and_reuses_gate_advice_without_dispatch(self):
+        self.assertIn("no tasks registered", self.call("status", code=2))
+        self.assertFalse((self.project / ".ru-tasks").exists())
+        x = self.task("left", "total", "input.dat", "0", inputs=self.frozen())
+        y = self.task("right", "total", "input.dat", "0", inputs=self.frozen())
+        edges = [{"task": "left", "require": "acceptance"}, {"task": "right", "require": "decision"}]
+        first = self.task("first", "scale", "left.out", deps=edges)
+        second = self.task("second", "scale", "left.out", deps=edges)
+        negative = self.task("one-gap", "scale", "left.out", deps=edges)
+        self.record(x, y, first)
+        self.assertEqual(self.call("status")["harness"]["state"], "awaiting_evidence")
+        self.call("approve", "left", "right", "first")
+        original = self.call("run", "--until", "first")
+        self.assertEqual(original["targets"], {"first": "queued"})
+        self.assertNotIn("harness", original)
+        audit = self.call("audit")
+        trial, = audit["harness"]["trials"]
+        self.assertEqual(trial["outcome"], "retained")
+        self.assertEqual(trial["baseline"], ["left", "acceptance"])
+        self.assertEqual(trial["candidate"], [["left", "acceptance"], ["right", "decision"]])
+        self.assertEqual(trial["oracle_count"], 2)
+        events = {row["seq"]: row for row in audit["events"]}
+        self.assertEqual((events[trial["block"]]["task"], events[trial["block"]]["data"]["reason"]),
+                         ("first", "acceptance: left not signed or revoked"))
+        self.assertEqual(events[trial["wave"]]["name"], "supervisor_stopped")
+        self.assertFalse((self.project / "first.out").exists())
+        self.call("run", "--until", "first")
+        self.assertEqual(self.call("audit")["harness"]["trials"], [trial])
+
+        mismatch = self.task("different-kind", "scale", "left.out", kind="different-kind", deps=edges)
+        self.record(second, negative, mismatch)
+        self.assertEqual(self.call("status")["harness"]["actions"], [])
+        self.call("approve", "second", "different-kind")
+        suggested = self.call("status")["harness"]
+        self.assertEqual(suggested["actions"], [{"target": "second", "from_wave": trial["wave"],
+                         "from_task": "first", "review_gates": trial["candidate"]}])
+        self.assertEqual(len(suggested["trials"]), 1)
+        native_tasks = self.call("status")["tasks"]
+        # Match the full native snapshot; only the prior receipt is absent in the control.
+        with Store(self.project) as db:
+            saved = db.setting(HARNESS_KEY)
+            db.db.execute("DELETE FROM settings WHERE key=?", (HARNESS_KEY,))
+            try:
+                cold = self.call("status")
+                self.assertEqual(cold["harness"]["actions"], [])
+                self.assertEqual(cold["tasks"], native_tasks)
+            finally:
+                db.set(HARNESS_KEY, saved)
+        self.assertEqual(self.call("status")["harness"]["actions"], suggested["actions"])
+        self.call("run", "--until", "second")
+        reused = self.call("audit")["harness"]["trials"][-1]
+        self.assertEqual((reused["outcome"], reused["from_wave"], reused["target"]), ("reused", trial["wave"], "second"))
+        self.assertEqual(self.rows()["second"]["state"], "queued")
+
+        (self.project / "review.txt").write_text("Independently computed square sum: 203", encoding="ascii")
+        self.call("attest", "left", "acceptance", "review.txt")
+        self.call("approve", "one-gap")
+        self.call("revoke", "left", "acceptance")
+        self.assertEqual([action["target"] for action in self.call("status")["harness"]["actions"]], ["second", "one-gap"])
+        self.call("attest", "left", "acceptance", "review.txt")
+        self.assertEqual(self.call("status")["harness"]["actions"], [])
+        self.call("run", "--until", "one-gap")
+        no_gain = self.call("audit")["harness"]["trials"][-1]
+        self.assertEqual(no_gain["outcome"], "no_gain")
+        self.call("attest", "right", "decision", "review.txt")
+        self.assertEqual(self.call("run", "--until", "second")["targets"], {"second": "succeeded"})
+        expected = 2 * self.oracle()
+        self.assertEqual(int((self.project / "second.out").read_text()), expected)
+        (self.project / "second-review.txt").write_text(f"Independent result: {expected}", encoding="ascii")
+        self.call("attest", "second", "acceptance", "second-review.txt")
+        self.assertEqual(self.call("status")["harness"]["actions"], [])
+        self.assertEqual([row["outcome"] for row in self.call("status")["harness"]["trials"]], ["retained", "reused", "no_gain"])
+
+        copy = self.root / "other" / ".ru-tasks"
+        copy.mkdir(parents=True)
+        with Store(self.project) as source, closing(sqlite3.connect(copy / "state.sqlite")) as dest:
+            source.db.backup(dest)
+        foreign = subprocess.run(self.program("status", project=copy.parent), env=self.env, capture_output=True, text=True, check=True, timeout=6)
+        self.assertEqual(json.loads(foreign.stdout)["harness"], {"state": "observer_unavailable", "trials": [], "actions": [], "discarded": 0})
 
     def test_input_drift_cycle_and_DAG_extension(self):
         immutable = self.task("stale", "total", "input.dat", "0", inputs=self.frozen())

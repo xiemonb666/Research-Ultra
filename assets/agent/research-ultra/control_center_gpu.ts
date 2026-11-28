@@ -1,4 +1,5 @@
 import { dirname, isAbsolute, join } from "node:path";
+import { language, term, tr } from "./control_center_i18n";
 import type { Row, Section } from "./control_center_view";
 
 interface Query {
@@ -65,7 +66,10 @@ export async function readGpu(clocks: boolean, lifetime: AbortSignal): Promise<G
 
 const val = (n: number | null) => n === null ? "—" : String(n);
 const label = (x: string | null) => x?.replace(/[\p{Cc}\p{Cf}\p{Cs}]/gu, "") || "—";
-const caption = (q: Query) => `${q.state.replaceAll("_", " ")}${q.exit_code == null ? "" : `, exit ${q.exit_code}`}`;
+function caption(q: Query) {
+	const state = language() === "en" ? q.state.replaceAll("_", " ") : term(q.state);
+	return q.exit_code == null ? state : tr`${state}, exit ${q.exit_code}`;
+}
 
 export function gpuAge(sample: GpuSample, now: number) {
 	const elapsed = now / 1000 - sample.started_at;
@@ -74,28 +78,28 @@ export function gpuAge(sample: GpuSample, now: number) {
 }
 
 export function gpuSection(reading: GpuRead | undefined, now: number): Section {
-	const title = "GPU / physical devices";
+	const title = tr("GPU / physical devices");
 	if (!reading || reading.state !== "ready") {
-		const text = !reading ? "Reading the shared local sampler…" : reading.state === "unset"
-			? "Sampler not configured; launch from Research Ultra."
-			: `Sampler unavailable${reading.exit == null ? "" : ` (exit ${reading.exit})`}. Use tasks resources for diagnostics.`;
+		const text = !reading ? tr("Reading the shared local sampler…") : reading.state === "unset"
+			? tr("Sampler not configured; launch from Research Ultra.")
+			: tr`Sampler unavailable${reading.exit == null ? "" : tr` (exit ${reading.exit})`}. Use tasks resources for diagnostics.`;
 		return { title, rows: [{ text, tone: "warning" }] };
 	}
 	const { gpus, gpu_sample: sample } = reading.value;
 	const { age, stale } = gpuAge(sample, now);
-	const rows: Row[] = [{ text: `${sample.source} · #${sample.id} · ${age < 0 ? "clock changed" : `${age.toFixed(1)}s old`}${stale ? " · STALE" : ""}`,
+	const rows: Row[] = [{ text: `${sample.source} · #${sample.id} · ${age < 0 ? tr("clock changed") : tr`${age.toFixed(1)}s old`}${stale ? tr(" · STALE") : ""}`,
 		tone: stale ? "warning" : "dim" }];
-	if (sample.queries.device.state !== "ok") rows.push({ text: `Device query: ${caption(sample.queries.device)}`, tone: "warning" });
-	if (sample.queries.compute.state !== "ok") rows.push({ text: `Compute roster: ${caption(sample.queries.compute)}; not verified empty`, tone: "warning" });
+	if (sample.queries.device.state !== "ok") rows.push({ text: tr`Device query: ${caption(sample.queries.device)}`, tone: "warning" });
+	if (sample.queries.compute.state !== "ok") rows.push({ text: tr`Compute roster: ${caption(sample.queries.compute)}; not verified empty`, tone: "warning" });
 	for (const [uuid, d] of Object.entries(gpus).slice(0, 16)) {
 		rows.push({ text: `GPU ${val(d.index)} · ${label(d.name)} · ${label(d.driver_model)}${d.driver_version ? ` ${label(d.driver_version)}` : ""}`, tone: "accent" },
-			{ text: uuid }, { text: `${val(d.busy_pct)}% busy · ${val(d.used_mib)}/${val(d.total_mib)} MiB used · ${val(d.free_mib)} MiB free` },
+			{ text: uuid }, { text: tr`${val(d.busy_pct)}% busy · ${val(d.used_mib)}/${val(d.total_mib)} MiB used · ${val(d.free_mib)} MiB free` },
 			{ text: `${val(d.temperature_c)}°C · ${val(d.watts)}/${val(d.power_limit_w)} W · ${label(d.pstate)}` });
 		if (d.processes?.length) {
-			for (const p of d.processes.slice(0, 8)) rows.push({ text: `PID ${p.pid} · ${p.used_mib === null ? "VRAM N/A" : `${p.used_mib} MiB VRAM`}` });
-			if (d.processes.length > 8) rows.push({ text: `${d.processes.length - 8} more; use tasks resources`, tone: "dim" });
-		} else if (d.processes) rows.push({ text: stale ? "Last sample: no compute processes" : "Known empty compute roster" });
+			for (const p of d.processes.slice(0, 8)) rows.push({ text: `PID ${p.pid} · ${p.used_mib === null ? tr("VRAM N/A") : tr`${p.used_mib} MiB VRAM`}` });
+			if (d.processes.length > 8) rows.push({ text: tr`${d.processes.length - 8} more; use tasks resources`, tone: "dim" });
+		} else if (d.processes) rows.push({ text: stale ? tr("Last sample: no compute processes") : tr("Known empty compute roster") });
 	}
-	if (sample.queries.device.state === "ok" && !Object.keys(gpus).length) rows.push({ text: "No physical NVIDIA devices in the sample." });
+	if (sample.queries.device.state === "ok" && !Object.keys(gpus).length) rows.push({ text: tr("No physical NVIDIA devices in the sample.") });
 	return { title, rows };
 }

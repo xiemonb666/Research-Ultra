@@ -1,5 +1,87 @@
 # Research Ultra releases
 
+## 0.3.2 — GitHub release and verification timing
+
+- Document the bilingual Control Center, shared Todo, communications and installation for the public release.
+- Measure ConPTY opening from `Alt+X` to the first rendered fullscreen Overview, before capture or page and language changes.
+
+## 0.3.1 — Research activity attribution and Advisor details
+
+- Count research actions from task, collaboration and review evidence. Keep model selection, the main registry row and local planning as timeline metadata.
+- Open delivered Advisor notes from the current main branch through the Team page. Historical records show delivery metadata.
+
+## 0.3.0 — Research activity, shared Todo and communication
+
+- Add evidence-backed research and communications pages, scoped history, Simplified Chinese by default, English switching and persistent display preferences.
+- Show the project task tree, distinct owners and reviews above the conversation composer. Keep native session plans available through OMP.
+- Add bounded Markdown assignments, phase groups, revision checks, assignment offers, reopening and review history to the shared project ledger.
+- Keep direct peer message text within explicit authorization, with separate send, mailbox delivery, inbox return and acknowledgment records.
+
+## 0.2.2 — Persistent shared Todo descriptions
+
+- Preserve the exact `work` text for teammates reopening the shared Todo, including tasks declared without a title. An existing fingerprint-only task acquires its text when a matching declaration is resubmitted.
+
+## 0.2.1 — Research tool argument guidance
+
+- State the exact Todo dependency, work identity, message thread, and acknowledgment arguments in the model-facing tools. Production team traces identified retries at those boundaries.
+
+## 0.2.0 — Default research collaboration
+
+- Load project collaboration on interactive launch. Start a team's shared Todo when the main Agent joins, and preserve separate approval for executable plans.
+- Use the same Todo, current evidence, and direct or task-scoped team messaging for Sol MAX collaborators and Astra MAX challengers. Set native delegation depth to three and let the model decide when to form a team.
+
+## 0.2.0-rc.7 — Reviewed executable proposals and current recovery
+
+- Preserve all signed custodian review paths and digests in the project ledger. Switching or revoking the active gate retains earlier confidentiality protections.
+- Verify the current closure in both restore modes. When it grows, default restore can deliver the complete current evidence and withhold the obsolete checkpoint instructions in the same response.
+- Append an addressed unread-mail pointer on the recipient's next native prompt. Deduplicate it by message ID and let the recipient open and acknowledge the message.
+- Allow a preregistered wall-clock allowance for blind MAX calls. Keep observed stop reasons and usable length-stop usage for incomplete attempts.
+- Include public development studies that execute bounded MAX proposals through the task ledger and verify each selected action against independent exact refits.
+
+## 0.2.0-rc.6 — Sealed evidence packets
+
+- Check every record in an evidence packet against the registered custodian inventory before reading its text. Protect path and digest matches, including dependency records, across direct lookup, claim and restore carry, and model blind pair inputs. Preserve local custodian verification.
+
+## 0.2.0-rc.5 — Reviewed adaptive research
+
+- Select and run one approved local scientific or Harness² step through the native job owner. Check the selection against current evidence at launch and wait for independent scientific review before continuing.
+- Use qualified historical compositions and independently rejected probes when ordering matching development attempts. Reject legacy compositions missing their selected probe gates for new transfer and publication.
+- Discover audience-scoped scientific counterexamples from a registered question and pin an applicable design in a fresh approved experiment. Fence sealed material and its declared lineage from adaptive development and collaboration views.
+- Park a claim atomically with its checkpoint. Carry the current evidence closure on checkpoint restore when the active session has headroom.
+
+## 0.2.0-rc.4 — Evidence decisions and native maintenance
+
+- Redact invalid donor proof errors in receiving projects. Keep version diagnostics at the source. Preserve independently reviewed paired nulls as evidence and require a preregistered threshold crossing for a positive finding or transfer from a paired test.
+- Budget project evidence against the active OMP maintenance threshold and context window. Require a current claim, checkpoint revision and evidence closure when staging or applying historical packet offload.
+- Bind changed Harness² compositions to independently accepted probe tasks. Distinguish explicit transfer from a matching operation and keep ordinary scientific design rankings alongside the frontier that passes static ledger checks.
+- Deduplicate project work with reordered typed prerequisites. Checkpoint and release before spawning a child that needs the same Agent slot.
+
+## 0.2.0-rc.3 — Shared knowledge disclosures
+
+- Keep acquisition fingerprints, implementation digests and proof hashes private during method transfer. Use public revision identities for knowledge lookup, evidence packets, task carry and transfer events.
+
+## 0.2.0-rc.2 — RU-SKB
+
+- Add an installation-scoped, versioned scientific knowledge bank. Enrolled projects can release reviewed claims, scoped counterexamples and executable methods to an explicit audience.
+- Bind selected shared revisions to project evidence, using existing claim carry, scientific declarations, CPU/GPU admission, and acceptance. Recheck live source proofs and shared dependencies after revisions or withdrawal.
+- Bind Harness² operation identity to implementation inputs and check acquisition identity and source bytes separately. Support an approved cross-project method transfer with a fresh target oracle.
+- Expose knowledge lookup and binding receipts in Control Center. Limit prereveal blind status to roles and states, and suspend scientific claims with conflicting reviews.
+
+## 0.2.0-rc.1 — Shared research ledger
+
+- Add the `research_project` and `research_lookup` tools on ordinary project launches with an existing task ledger, plus a recursive native research collaborator role.
+- Persist exclusive claims, fenced handoffs, durable recipient acknowledgments, and versioned task checkpoints. Claims can return the full current evidence closure within the active model's headroom.
+- Add executable project development contrasts with ordinary task admission, independently reviewed composition, and explicit reuse of an accepted operation on fresh registered inputs.
+- Seal version-bound, independent Sol and Astra reports from separate tool-free OMP sessions. Publish both after the release check.
+- Add frozen scientific questions and hypotheses, experimental branches, six-axis scientific acceptance, Pareto selection, and paired-sign evidence. Add evaluator-controlled Ed25519 review seals and a ledger guard for older drivers.
+- Add scoped group mail, task subscriptions, and urgent hints admitted into eligible live turns. Add opt-in packet offload with original journal entries and tool pairs intact.
+- Surface shared state in Control Center Team, Work, Timeline, Context, Memory and Harness pages. Bind attestation versions to ledger sequence and recheck approval at external adoption.
+
+## 0.1.23 - Project-local operational Harness
+
+- At a naturally settled project wave, compare a recorded first blocker with a checked list of review-gate gaps. Save bounded, project-bound positive and negative results and reuse the diagnosis for applicable later tasks.
+- Separate operational evidence from the explicit development Lab in the Control Center. Do not create an evaluation database or change admission, approvals, model prompts, or promotion.
+
 ## 0.1.22 — Research observability and hardware
 
 - Add Context, Timeline, Memory, Harness and Hardware views. Reuse native journal, usage, task and development evidence with scoped filters, linked details and explicit coverage limits.

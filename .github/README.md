@@ -4,7 +4,7 @@
 
 **可复核、可迁移、可回滚的 OMP 科研工作环境**
 
-An independent research workspace for native OMP — versioned evidence, independent review, and reproducible experiments.
+An independent research workspace for native OMP with a bilingual Control Center, a shared project Todo tree, and versioned evidence.
 
 [![Release](https://img.shields.io/github/v/release/xiemonb666/Research-Ultra?label=Release)](https://github.com/xiemonb666/Research-Ultra/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue)](../LICENSE)
@@ -29,7 +29,8 @@ An independent research workspace for native OMP — versioned evidence, indepen
 | **可复现实验** | 以固定种子和版本运行可信 CPU／GPU 作业；用本地收据校验日志、参数和产物，不重跑旧命令。 |
 | **证据与费用** | 原生分组精读和确定性计算；按选定 profile 检查请求生命周期，把索引、实际扣费和合格产出分开。 |
 | **受控科研改进** | 使用项目级 Harness Lab 冻结对照，保留负结果和独立留出；候选不自动晋升。 |
-| **原生科研控制中心** | `Alt+X` 或 `/research` 查看作业、事件时间线、上下文、记忆、Harness² 证据和硬件状态。索引用量、模型估算和导入账单分开显示。 |
+| **双语控制中心** | `Alt+X` 或 `/research` 查看科研行为、用量和作业。`v` 切换简体中文与 English。 |
+| **共享 Todo 与通信** | 在对话输入区上方查看阶段、负责人、任务修订和验收。通信中心关联发送者、接收者、任务和收件回执。 |
 
 > [!NOTE]
 > **适合**有版本化数据、可核验假设和独立判据的科研任务。**不提供**权限沙箱、钱包硬上限、自动科研正确率认证或未经验证的自动换窗。实验性策略默认不加载。
@@ -62,9 +63,15 @@ python -B $ru launch -- config path
 python -B $ru launch -- --resume '<session-id>'
 ```
 
-交互会话按 `Alt+X` 或输入 `/research` 打开控制中心。`--no-tools`、`--no-extensions`、受信任扩展和显式非交互模式不注入面板。详见[控制中心手册](../CONTROL-CENTER.zh-CN.md)。
+交互会话按 `Alt+X` 或输入 `/research` 打开控制中心，按 `Esc` 或 `q` 返回草稿。`i` 查看科研行为，`a` 查看通信，`e` 打开时间线。协作页 `2` → `y` → `Enter` 展开当前主分支已交付的 Advisor 意见。 [控制中心手册](../CONTROL-CENTER.zh-CN.md)
 
 可显式使用 `--root <私有安装根>`（写在子命令之前），更新和回滚须指定同一根。Windows 上根目录须与 home 在同一卷。项目本身的 `.omp`、扩展和 CLI 覆盖仍可影响会话，请只在可信 checkout 中启动。[完整安装、迁移与恢复说明](../MANUAL.zh-CN.md)
+
+## 项目协作
+
+项目 Agent 在正常对话和作业页共用同一份 Todo。输入 `/research todo <task-id>` 查看工作原文与历史，用 `/research todo compact`、`standard` 或 `hidden` 调整显示。OMP 原生 `/todo` 将会话计划保存到当前分支。
+
+在通信中心按 `/` 筛选任务、发送者、收件人或主题。投递、收件箱返回、确认和显式回复各有记录。正文显示受项目和消息路线授权约束。 [共享任务与通信](../CONTROL-CENTER.zh-CN.md#正常对话中的共享-todo)
 
 ## 一次研究怎样运行
 
@@ -115,8 +122,8 @@ python -B "$tools\experiment_design.py" "$tools\examples\dev-rank-followup.json"
 
 | 观察 | 已验收 | 不能推出 |
 | --- | --- | --- |
-| Windows 安装与团队迁移 | 0.1.14 原生 doctor、同版本重装、前版更新与回滚；独立验证可迁移 CPU 收据。 | 所有操作系统或用户个性化配置均已验证。 |
-| 控制中心 | Windows ConPTY 验证 `Alt+X`、`/research`、草稿恢复和特殊启动模式。面板交互中观测到零模型请求，提示、工具定义和分支指纹不变。 | 不证明所有终端键位配置可用，也不代表生产缓存收益。 |
+| Windows 安装与团队迁移 | 核验原生 `doctor`、隔离升级、回滚、原生 Todo 阶段回放和共享账本。 | 其他平台及个人配置需独立核验。 |
+| 控制中心 | Windows ConPTY 核验中英切换、宽窄屏、草稿、授权消息与 Advisor 详情。浏览产生 0 次模型请求，提示、工具定义和分支指纹一致。 | 范围限于有见证的会话、账本和索引记录。 [发行验证](../RELEASE-VALIDATION.zh-CN.md) |
 | 关闭远程预测 | 同路由两短题，两臂均合格，少一笔预测；毛扣 2,180 → 1,226 quota，下一正常请求读缓存量不变。 | 生产缓存改善、长程提速或普遍节费。 |
 | Pontius 本地算术收据 | 一次两臂同等验收、保留原件，执行总 Token 4,522 → 3,825、实扣 2,437 → 1,432 quota。 | 跨任务迁移收益；提案成本未算入上述单对。 |
 | 短程换窗、首调携带 | 原生换窗后可精确回取；首调携带有一次少用 Token 却更贵。 | 越短越好，或候选应成为默认。 |

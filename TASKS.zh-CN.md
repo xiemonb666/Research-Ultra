@@ -44,6 +44,8 @@ python -B $ru tasks log report stdout
 
 `tasks attest <id> <门禁类型> <证明文件>` 绑定当前执行结果及证明字节。`tasks revoke <id> <类型>` 撤回门禁：未开始的后继不得推进；不抢占运行中任务，若版本变化，结束结果不放行后继。重新签署是新版本，先前依赖旧结论的后继不复活。任务开始和发布均校对祖先门禁，封存产物可直接复用；不自动用可疑文件顶替历史结果。不能写作普通字节的科学判断，先由人或独立 Agent 留下可验证记录再签署，不让调度器自行作结论。从可信 `run.py` 接入时沿用干净 Git checkout、明确 seed、独立收据根等协议；GPU `run.py --gpu` 使用独占 lease，应通过原生任务运行并以收据交接，不在已经持同一设备 lease 的编排子命令里套用。收据完整不等于验收。
 
+`tasks status` 的 `harness.actions` 仅给已经审批、在同一项目留存经验后登记且重新验证适用的任务。诊断只列同一账本快照中的直接评审标记缺口，不证明制品或祖先证据完好、不签署、不派发。`tasks audit` 的 `harness.trials` 把基线阻塞事件、波次、独立核对结果及复用来源连在一起；平常的 `tasks run` JSON 与 OMP 原生完成事件不变。缺少 `.ru-tasks` 时不会创建状态或 Lab。参见 [控制中心](CONTROL-CENTER.zh-CN.md#日常-harness²)。
+
 已有 Bash、Agent、科研脚本与远程结果：不填 `argv` 声明外部节点，`approve` 后用 `tasks adopt <id> <唯一原生或外部ID>` 登记**已知身份**，不会发起、抢占或终止它；有 GPU 时加每个 `--gpu <UUID>`。等原生完成后人工核对进程、产物和日志，`tasks finish-external <id>` / `--failed` 登记事实。需要先验保证资源时，在启动外部程序前由操作者单独核对；`adopt` 是保守会计，不是托管许可。用普通 OMP `/jobs`、`proc://`、`Alt+A`、`wait` 查在途任务；已经结束的旧任务尝试不以新的 ID 偷发。
 
 失败/超时保留退出状态、日志及落盘检查点（若已声明）。显式新 ID、新输出，使用已核对检查点作冻结输入，才续跑。不重新提交未知执行。Windows 由非继承的 Job Object 绑定启动及进程树，直到其清空才释放已知资源；不会用 GPU 采样 PID 杀进程。监督进程硬中断后留下工作站仲裁栅栏。先在原项目查原生 Job、操作系统及输出归属，确认旧进程树已停，才 `tasks recover --confirm-stopped`；未知任务变为中断、不重放。之后 `tasks run` 只推进未执行且仍有权的节点。Linux/macOS 可用普通新进程会话；没有声称 POSIX 脱离进程组的脚本得到 Windows 等价的保护。

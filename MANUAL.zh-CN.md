@@ -2,7 +2,7 @@
 
 ## 1. 选择发行包、验证、启动
 
-0.1.22 面向 Windows 原生 OMP 19.2.0。需要 Python **3.12+**、`omp.exe` 和 Git 在 PATH。Python 3.12 用户请用 0.1.19 或更新版运行任务编排：旧版可能在探测 CPU 容量时退出。解压已核查散列的 ZIP 到长期保留的工具目录，不覆盖旧包。GPU 遥测诊断见[指南](GPU-TELEMETRY.zh-CN.md)。避免使用已撤回的 0.1.16。首次安装从解压目录运行：
+0.3.2 使用 Windows 原生 OMP 19.2.0。安装需要 Python **3.12+**、PATH 上的 `omp.exe` 和 Git。解压已核查散列的 ZIP 到长期保留的工具目录，保留旧包和快照。GPU 遥测见 [GPU 指南](GPU-TELEMETRY.zh-CN.md)。首次安装从解压目录运行以下命令。
 
 ```powershell
 python -B research_ultra.py install
@@ -23,6 +23,37 @@ python -B $ru launch -- --max-time 20m --warn-cost 2 --max-cost 3
 最后一行只是 CLI 示例，不是推荐额度。`--max-cost` 是本地费用门，在途请求可超限；实际额度从网关确认，保留核心 MAX、必要反证和 Advisor 预留，不用并发限制充当硬钱包上限。现有普通 `omp`、全局配置及其数据库不迁入。所有团队新装要单独走上述检查；符号链接、项目 `.omp`/扩展与发布完整性并不能替代权限隔离。
 
 **Alt+X** 打开全屏控制中心，`←` / `→` 切页，`Esc` 或 `q` 返回原草稿。`/research work` 直达任务页。批量、训练、数据与分析任务通过通用编排显式登记和审批，`/research run <ID>` 复用原生后台完成唤醒。打开界面只读取本地状态。[控制中心](CONTROL-CENTER.zh-CN.md) · [通用编排](TASKS.zh-CN.md)
+
+### 共享研究项目
+
+在可信科研项目目录使用 `launch`。交互会话默认加载 `research_project` 与 `research_lookup`。复杂任务由主 Agent 按可拆分的研究问题和反证需要组队，首次加入时创建项目账本。简单任务可由主 Agent 直接完成。需要管理本机作业时，使用 `tasks submit <plan.json>` 登记资源，然后按作业审批。`launch --no-project-tools` 可停用项目协作。
+
+| 操作 | 输入与效果 |
+| --- | --- |
+| `join`、`board` | `join` 建立或加入当前项目账本。`board {}` 提供有界概览，`board {task}` 读取原文、任务规范、当前修订、所有者、依赖和证据。`board {task,revision}` 读取旧版，`before` 按序号续读修改记录。 |
+| `define` | 共享 `work` 支持最多 16,384 个 Unicode 字符及多行 Markdown。可选 `title`、`parent`、`phase`、`group`、`deps`、`evidence`、`replication`。`spec` 可写 `context`、`goal`、`constraints`、`deliverables`、`acceptance`。`group:true` 是阶段节点。为独立复现填写明确的 `replication`。 |
+| `assign`、`revise`、`reopen` | 分配给其他 Agent 时提交当前修订 `expected`、认领 `fence` 和 `to`。修订提交 `expected`、`reason` 和 `changes`，改动已认领任务还需现行 `fence`。`reopen` 保留旧交付和审核记录，受冻结的非盲科学任务以明确的 `successor` 和新 `science` 登记继续。 |
+| `claim`、`finish`、`transfer` | 用 `task` 认领并取得 `fence`。认领尝试携带已发布的完整证据，容量按活动窗口和原生维护阈值计算。`reserve` 预留输出与审查额度，省略时用模型输出上限。`carry:false` 仅认领。通过 `carry.status` 核对接纳结果，否则精确回取。子任务需要同一 Agent 槽时，先保存工作态并释放或完成父任务，再委派。交付和转交使用当前 `task` 与 `fence`。 |
+| `send`、`inbox`、`ack` | `send` 通过 `to`、幂等 `key` 和 `text` 投递，可附 `task`、`replyTo`、`priority` 和 `topic`。同根直投使用 `visibility:"operator"` 才向所属主会话的操作员显示原文。团队消息用 `to:"team"` 并指定任务。用 `subscribe` / `unsubscribe` 管理订阅，收件人从 `inbox` 取得数字 ID 后用 `ack {messages:[…]}` 确认。 |
+| `checkpoint`、`restore` | 所有者提供 `task`、`fence`、上一个修订号 `expected`、`action`、`focus`、`next`、`obligations`。恢复工具读取当前版本的已有义务和原件引用。`action` 记录模型的上下文决策。 |
+| `park` | 使用 `checkpoint` 的参数，在同一事务中保存工作态并释放认领。用原生 `wait` 收到子任务结果后，重新认领并记录新 `fence`。恢复时默认尝试携带现行证据闭包。`{task,carry:false}` 只返回已核验的检查点。闭包变化时，两种模式均以 `checkpoint_evidence_changed` 标识旧义务已经失效。默认模式尝试在同一结果带回现行正文。 |
+| `packet`、`knowledge` | `packet` 按任务或 `[[id,version]]` 完整取证，`reserve` 为预留的头寸估计。`knowledge` 用 `query` 查已发布元数据，收到命中后用精确包核对。 |
+| `deliverable` | 按 `task` 打开其他成员提交的发现及独立验收状态。用 `send` 把任务 ID、证据版本和争议点直接发给相关成员。 |
+| `run` | 主 Agent 以 `{"targets":["已获准任务"]}` 注册原生完成事件。调度器使用独立执行、证据和审核门禁。 |
+| `advance` | 主 Agent 提供 `{"kind":"science","data":{"question":"known-question","remaining":{"seconds":10,"quota":0,"gpu_seconds":0}}}` 或 `{"kind":"harness","data":{"episode":"dev-case","seconds":10}}`。返回原生作业 ID。以完成、产物及审查记录为准，再确认剩余授权。 |
+| `offload` | 从 `launch --context-offload` 启动。主 Agent 用当前认领保存 `action:offload` 检查点，再提交 `task`、`fence` 和 1–8 个早期 `packet` 调用 ID。每次投影核对当前认领、检查点修订、必需证据和在途工作。释放、改存检查点或原生维护边界结束投影，原文可从 journal 恢复。 |
+
+已加入项目的会话在下一次原生提示中收到未读消息定位。收件方通过 `inbox` 打开正文，处理后用 `ack` 和 `{"messages":[消息数字 ID]}` 确认。用 `replyTo` 回复时沿用原消息的 `task`。
+
+协作子 Agent 需要拆分新的独立问题时，先 `define`，再用原生 `task` 派遣。递归深度默认最多 3，主会话为第 0 层。使用共享 Todo 中的任务代次从 `park` 继续。严格盲审使用隔离的 `research-falsifier` 或封存首判入口。
+
+操作者用 `tasks evidence-publish <publication.json>` 发布已检查的证据。文件包含 `id`、`expected`（首次为 `0`）、`subject`、`acquisition`、`unit`、`category`、项目内 `path`、`sha256`、`lines` 和可选 `requires`。用 `tasks evidence-withdraw <id> <version> <reason>` 撤回。证明文件和 `tasks attest <id> acceptance <proof>` 记录独立验收。撤回以后，受影响的结论和后继须按现行证据重新登记。旧字节、事件和交付留档。
+
+普通协作成员可以访问项目已公开的材料。需要保护首判时，用 `tasks blind-enroll <spec.json>` 预登记共同问题和已发布证据。登记字段为 `id`、`question`、`evidence` 和每个 Agent 的 `outputTokens`，可选 `wallSeconds` 为 15–600 秒，默认 65 秒。有证据传输和两笔请求的授权后，运行 `tasks blind-run <id> --authorize-pixel`。Sol 和 Astra 使用独立的无工具 OMP 会话，从同一份冻结材料形成首判。`tasks blind-status` 显示封存状态。两份有效报告齐备且证据仍为现行版本时，`tasks blind-reveal` 发布报告。中断保留原尝试身份及已观测终止原因。
+
+登记科学问题、实验和独立审查按 [科学发现手册](SCIENTIFIC-DISCOVERY.zh-CN.md) 操作。安装候选后以 `tasks science-status` 查看当前判据和实验前沿。
+
+在同一安装根登记来源和接收项目后，普通协作工具可检索有明确受众的 RU-SKB 条目。选择确切版本和适用条件，以本地证据引用挂到任务上。读写例子、撤回和使用开关见 [RU-SKB 操作手册](RU-SKB.zh-CN.md)。
 
 ## 2. 沿科学问题工作，而非增加推理次数
 
@@ -72,3 +103,13 @@ python -B "$tools\run.py" verify '<已授权的收据副本目录>'
 在真实研究中记录一个高价值缺陷；冻结 stable 与候选、新鲜独立验收及安全边界。用对照确认行为，而不是接受模型自评。可组合的方案重新执行；把适用条件、反例、错误率/产出、时间、实际费用及尚不知晓的量一起记入经验。生产升版只能由独立证据和获批预算决定；有明确科研增益可接受小额增支，原来的正确项退化、重大泄漏或缓存系统性退化不能用便宜来抵账。无工具 Lab 仅晋升文本协议；宿主、模型和长任务的证据单独保留，详见 [成熟度范围](READINESS.md)。
 
 隔离的阶段视图对照使用 `launch --clm-manifest <审核过的阶段清单>`；按[清单版本](studies/context-research/PLAN.md)使用 `research_view`。阶段指针不代表已读、仍可见或未撤回；先回取有版本绑定的原件，再作依赖判断。`context_probe.py` 仅用开发对照选择下一对照，不接受留出答案，也无权修改生产或发付费请求。出现错证、错误续步或前缀改写，停止候选，另开原生精读会话；普通发行回滚仍用新管理器。
+
+### 可执行 Harness² 开发对照
+
+`tasks harness-enroll <spec.json>` 固定 `id`、`family`、`cue`、`context`、`reference`、`component` 和测量版本 `acquisitions`。任务 `inputs` 固定测量及脚本、配置和模型文件。先执行参考，再用 `tasks harness-stage` 以 `episode`、`lane`、`task`、`component`、`rationale` 登记两个不同的探测操作。两项都完成后登记组合。改动参考操作的组合在 `deps` 保留原依赖，并为采用的探测各增加 `{"task":"探测任务ID","require":"acceptance"}`。组合另跑并独立验收。`tasks harness-inspect <id>` 校验制品、依赖及审查。下一轮用 `parent` 沿用已验收的组合和采集。
+
+不同 `family` 的独立采集在 `cue`、`context` 匹配时才得到现行的迁移来源。两项新探测完成后，以 `tasks harness-transfer <spec.json>` 提交 `episode`、已审批目标 `task` 和 `rationale`。同名脚本内容变更视为新操作。重复采集身份或字节相同的副本拒绝计作独立来源。跨项目可在 `knowledge` 指定已链接的方法版本。随后用正常波次执行并独立验收。先有执行和验收，才能记录有效转用。对改进器的增量收益以同预算有无经验的独立对照判定。
+
+已登记候选的执行可用 `advance`。`experience:false` 冻结无先前经验的第一探针选择。同一已执行探针失败要由科学审查独立记录。旧组合在缺探针签署依赖时保留历史记录，重新迁移须登记新任务和当前依赖。
+
+本机实验通过项目账本接入。付费对照、严格盲审、自动改写生产和全局晋升采用独立的验证及授权。生产默认状态见[发行核验](RELEASE-VALIDATION.zh-CN.md)。

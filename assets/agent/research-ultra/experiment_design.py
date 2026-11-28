@@ -28,7 +28,38 @@ def dominates(a, b):
     return a != b and all(x <= y for x, y in zip(a, b))
 
 
-def evaluate(plan):
+def adaptive_choice(tests, rankable, hypotheses, budget):
+    """Choose the first action of a two-step minimax policy with componentwise budgets."""
+    order = sorted(rankable, key=lambda name: (*rankable[name], name))
+    groups = {}
+    for name in order:
+        outcomes = {}
+        for hypothesis in hypotheses:
+            for outcome in tests[name][0][hypothesis]:
+                outcomes.setdefault(outcome, set()).add(hypothesis)
+        groups[name] = outcomes
+    ranked = []
+    for first in order:
+        left = tuple(available - spent for available, spent in zip(budget, tests[first][1]))
+        followups = [name for name in order if name != first and all(cost <= cap for cost, cap in zip(tests[name][1], left))]
+        branches = {}
+        for outcome, possible in sorted(groups[first].items()):
+            worst, next_test = len(possible), None
+            if worst > 1:
+                for other in followups:
+                    risk = max(len(possible & subset) for subset in groups[other].values())
+                    if risk < worst:
+                        worst, next_test = risk, other
+            branches[outcome] = {"next": next_test, "worst_remaining": worst}
+        worst = max(branch["worst_remaining"] for branch in branches.values())
+        ranked.append((worst, *rankable[first], first, branches))
+    if not ranked:
+        return None
+    worst, immediate, *_, first, branches = min(ranked, key=lambda item: item[:-1])
+    return {"test": first, "worst_after_one": immediate, "worst_after_policy": worst, "branches": branches}
+
+
+def evaluate(plan, *, adaptive=False):
     """Rank only the supplied contrasts; the evaluator owns observed outcomes and hypotheses."""
     if plan["schema"] != 1:
         raise ValueError("expected experiment plan schema 1")
@@ -95,6 +126,7 @@ def evaluate(plan):
     frontier = [ident for ident, point in rankable.items()
                 if not any(dominates(other, point) for other in rankable.values())]
     return {"status": "compare_frontier" if frontier else "redesign_or_rebudget",
+            **({"adaptive": adaptive_choice(tests, rankable, plausible, budget)} if adaptive else {}),
             "remaining_hypotheses": sorted(plausible), "frontier": sorted(frontier), "tests": report}
 
 

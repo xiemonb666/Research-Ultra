@@ -202,6 +202,16 @@ class LabContract(unittest.TestCase):
         metered = summarize_rollouts([completed, empty[0]])
         self.assertEqual((metered["completed"], metered["usage_observations"], metered["observed_cache_write_tokens"],
                           metered["observed_estimated_usd"], metered["token_cache_read_rate_on_measured"]), (1, 1, 20, 0.02, 0.7))
+        for stop, usage in (("aborted", dict.fromkeys(("input", "output", "cacheRead", "cacheWrite"), 0)),
+                            ("length", row["message"]["usage"])):
+            with self.subTest(stop=stop):
+                event = {**row, "message": {**row["message"], "stopReason": stop, "usage": usage,
+                                            "requestId": "independent-attempt"}}
+                partial, answer = lab.parse_rollout(io.BytesIO(json.dumps(event).encode()), 1, "sol")
+                self.assertIsNone(answer)
+                self.assertEqual((partial["stop_reason"], partial["exit_code"], partial["provider_request_sha256"]),
+                                 (stop, 1, lab.digest("independent-attempt")))
+                self.assertEqual(summarize_rollouts([partial])["usage_observations"], int(stop == "length"))
 
     def test_cache_snapshot_weights_tokens_and_counts_write_in_denominator(self):
         a = dict.fromkeys(FIELDS, 0)

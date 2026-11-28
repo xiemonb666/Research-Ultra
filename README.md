@@ -1,21 +1,22 @@
 # Research Ultra
 
-Research Ultra 在原生 OMP 19.2.0 上提供独立研究配置、任务编排和全屏控制中心。**0.1.22** 新增科研事件时间线、上下文与记忆诊断、Harness² 评估，以及 CPU、RAM、GPU 与显存监控。
+Research Ultra `0.3.2` 在原生 OMP `19.2.0` 上提供研究协作、共享 Todo 和中英双语控制中心。用版本化证据、可复现实验和独立审查追踪从分工到科学验收的过程。Windows 为已验平台。
 
-[0.1.22 正式发行](https://github.com/xiemonb666/Research-Ultra/releases/tag/v0.1.22) · [安装包](https://github.com/xiemonb666/Research-Ultra/releases/download/v0.1.22/Research-Ultra-0.1.22.zip) · [SHA-256](https://github.com/xiemonb666/Research-Ultra/releases/download/v0.1.22/Research-Ultra-0.1.22.zip.sha256)
+[下载 v0.3.2](https://github.com/xiemonb666/Research-Ultra/releases/tag/v0.3.2) · [中文操作手册](MANUAL.zh-CN.md) · [控制中心](CONTROL-CENTER.zh-CN.md) · [架构](ARCHITECTURE.zh-CN.md) · [发行验证](RELEASE-VALIDATION.zh-CN.md) · [更新记录](CHANGELOG.md)
 
 ## 安装和使用
 
-需要 Python 3.12+、PATH 上的原生 `omp` 19.2.0（Windows 为 `omp.exe`）和 Git。下载 Release 中的 `Research-Ultra-0.1.22.zip` 和同名 `.sha256` 文件。核对散列后再解压安装：
+需要 Python 3.12+、PATH 上的原生 `omp` 19.2.0（Windows 为 `omp.exe`）和 Git。从可信 Release 下载所选版本的 ZIP 和同名 `.sha256` 文件，核对散列后再解压安装：
 
 ```powershell
-$zip = 'Research-Ultra-0.1.22.zip'
+$version = '0.3.2'
+$zip = "Research-Ultra-$version.zip"
 $expected = (Get-Content "$zip.sha256" -Raw).Trim().Split(' ')[0]
 if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $expected) {
     throw 'Release ZIP checksum mismatch'
 }
-Expand-Archive -LiteralPath $zip -DestinationPath 'Research-Ultra-0.1.22'
-Set-Location 'Research-Ultra-0.1.22'
+Expand-Archive -LiteralPath $zip -DestinationPath "Research-Ultra-$version"
+Set-Location "Research-Ultra-$version"
 python -B research_ultra.py install
 python -B research_ultra.py doctor
 python -B research_ultra.py status
@@ -24,7 +25,7 @@ python -B research_ultra.py status
 `doctor` 启动本机 OMP，不送提示，不使用你的真实 Pixel key。它验证发行版默认模型角色、Advisor、Skills、缓存和隔离设置；个性化改动有意不符合默认值时可使用 `status` 查文件完整性。为实际科研会话用你的终端凭据管理机制设置 `PIXEL_API_KEY`，不把 key 放进命令行、清单或共享目录。到研究项目目录运行：
 
 ```powershell
-$ru = "$HOME\.research-ultra\versions\0.1.22\research_ultra.py"
+$ru = "$HOME\.research-ultra\versions\$version\research_ultra.py"
 python -B $ru launch
 # 仅重开已授权的本发行会话，不恢复执行历史作业：
 python -B $ru launch -- --resume '<session-id>'
@@ -34,17 +35,26 @@ python -B $ru launch -- --resume '<session-id>'
 
 ## 控制中心
 
-在 OMP 按 `Alt+X` 或输入 `/research` 打开；`Esc` 或 `q` 返回聊天，保留原草稿。
+在 OMP 按 `Alt+X` 或输入 `/research` 打开。`Esc` 或 `q` 关闭并恢复草稿。默认简体中文，按 `v` 切换到 English，编辑筛选时按 `Alt+V`。语言和 Todo 布局偏好会保存在当前 profile。任务、消息、公式和路径保留原文。
 
 | 键 | 查看 |
 | --- | --- |
-| `2` / `3` | Agent 协作和 Advisor；按主 Agent、子 Agent、Advisor 及辅助请求拆分的索引统计 |
-| `4` / `t` | Work 页的作业、资源和队列；选中任务后按 `t` 追踪等待、准入、执行、交付和验收 |
+| `i` | 科研行为矩阵。区分安装、启用、调用、执行、来源核对、独立验证与已验证收益 |
+| `2` / `y` | 协作树与 Advisor。在协作页按 `y` 回查当前主分支已交付的意见 |
+| `3` | 按主 Agent、子 Agent、Advisor、Handoff 与其他辅助请求查看用量、缓存与参考估价 |
+| `4` / `t` | 作业、资源与共享 Todo。选中任务后按 `t` 查看历史 |
+| `a` | 通信中心。按任务、发送者和收件人筛选，区分投递、收件箱返回与确认 |
 | `e` | 事件时间线。`/` 筛选（如 `task:train` 或 `kind:model agent:advisor`），`Enter` 展开详情，`l` 看关联记录 |
-| `c` / `m` / `h` | 上下文预算、压缩和 CLM/Carry 结果；项目记忆记录；开发 Lab、经验及已保存的配对评估 |
+| `c` / `m` / `h` / `5` | 上下文与 CLM、项目记忆与 RU-SKB、日常 Harness² 与授权开发 Lab、科学决策与评审 |
 | `g` | CPU、RAM、GPU 利用率和趋势，频率、显存、GPU 温度与功率。没有可靠传感器数据时显示未知 |
 
-浏览不会启动模型请求或后台任务。索引不是完整账单，记忆被检索不等于被使用，开发对照不代表生产收益。Lab 只读取已授权的开发来源，详情见[控制中心手册](CONTROL-CENTER.zh-CN.md)、[作业编排](TASKS.zh-CN.md)和 [GPU 遥测](GPU-TELEMETRY.zh-CN.md)。
+浏览复用本地记录。Windows ConPTY 验收中的浏览操作产生 0 次模型请求，提示、分支和工具定义指纹一致。时间线提供当前会话树、项目历史及显式授权的跨项目元数据。缺失证据显示未知，索引用量与实扣分列。详见[控制中心手册](CONTROL-CENTER.zh-CN.md)、[作业编排](TASKS.zh-CN.md)和 [GPU 遥测](GPU-TELEMETRY.zh-CN.md)。
+
+## 正常对话中的共享 Todo
+
+项目 Agent 的任务树显示在对话输入区上方，与作业页和 `research_lookup board` 共用项目账本。任务可按阶段或 Agent 分组，保留 Markdown 工作原文、负责人、修订历史和独立验收。输入 `/research todo <task-id>` 查看详情，或用 `/research todo compact`、`standard`、`hidden` 调整显示。原生 `/todo` 继续管理当前会话的计划及分支恢复。
+
+发信、收件和确认使用同一项目账本。正文可由所属路线的参与者查看，获准的同根直投可显式授权面板展示原文。跨项目视图只读授权元数据。Advisor 意见原文仅在已收到该意见的当前主分支中显示。
 
 ## 分发、更新、回滚
 
@@ -59,7 +69,7 @@ python -B $ru launch -- --resume '<session-id>'
 - **更新**：从新的可信发布目录运行 `install`、`doctor` 和 `status`。安装器不会替换 OMP 或重启会话；新版从下次启动生效。保留前一个发行快照，不要并发运行安装器。
 - **回滚**：使用从新发行包解压的 `research_ultra.py` 执行 `python -B research_ultra.py rollback`，再用 `status` 确认。若管理文件已被手动修改，先另存差异并恢复发行原件。`config.yml`、`models.yml`、`overrides.yml` 不是受管理资源。
 - **卸载**：`python -B research_ultra.py uninstall` 仅移除校验一致的发布资源，停止激活；保留个人数据和快照，不删除 Python、OMP、原有 profile 或项目。该操作可回滚。
-- 用 `python -B research_ultra.py pack Research-Ultra-0.1.22.zip` 打包发行清单。不会覆盖已有 ZIP；通过可信渠道分发并核对散列。Windows 的 `--root` 需位于 home 所在卷。升级后的 `rollback` 和 `audit` 由新版本管理器执行。
+- `python -B research_ultra.py pack Research-Ultra-0.3.2.zip` 生成允许清单内的发布包。使用新目标路径。Windows 的 `--root` 需位于用户目录所在卷。用新版管理器执行升级后的 `rollback` 和 `audit`。
 
 ## 科研与改进流程
 
@@ -67,7 +77,7 @@ python -B $ru launch -- --resume '<session-id>'
 
 用 `python -B research_ultra.py audit lifecycle` 读取选定发行根的索引，执行**该根当前激活且通过完整性检查的审计器**。使用自定义安装根时将 `--root <私有安装根>` 放在 `audit` 前。未激活或升级未完成时拒绝执行；缺索引不退回旧库，可从同一发行根运行 `launch -- stats --json`。直接运行 0.1.3 的 `cache_audit.py` 时，离开发行启动环境须显式 `--db`。分享前脱敏实验日志和标识。
 
-详见 [CLM 研究与实验门槛](CLM-STUDY.md)。候选不默认启用；团队提案提交适用条件、版本、反例和脱敏结果，由不同参与者导出冻结输入并验收。只向发行版合入经过验证的机制或测量工具，不合并私有实验状态。以前个人目录安装保持独立；迁移时只选择授权的个人覆盖、项目收据或可验证知识，不整体复制用户 profile 或 DB。
+可信项目的交互 `launch` 默认加载科研协作。复杂任务可由 Agent 自行组队，通过 `research_lookup board` 查看同一份共享 Todo，再用 `research_project` 定义和认领任务、直接联系同伴并发布发现。`research-collaborator` 使用 Sol MAX，`research-challenger` 使用 Astra MAX。Native `task` 按实际子问题递归委派。`claim` 与 `restore` 默认尝试追加当前证据闭包。简单任务可直接完成。[团队工作流](MANUAL.zh-CN.md#共享研究项目)
 
 从 [中文使用手册](MANUAL.zh-CN.md) 开始。长期恢复先执行 `run.py verify <收据目录>`，再用原件确认版本和科学有效性；[成熟度报告](READINESS.md) 说明受控使用范围。 [上下文费用模型](CONTEXT-BUDGET.md) 仅离线建议，不改 live context；实验设计支持在额度内选科学价值更高、费用也略高的对照。
 
@@ -94,7 +104,7 @@ Windows 原生 OMP 是首要验收平台。管理器使用标准库和原生 OMP
 证据安全：不要用 0.1.0／0.1.1 的 `tests/verify_clm.ts` 验证科研原件。0.1.2 起，验证器只读外部输入；过期负对照只修改独立临时副本。
 
 ```powershell
-bun test ./tests/test_control_center.ts
+bun test ./tests/test_control_center.ts ./tests/test_control_center_journal.ts ./tests/test_control_center_research.ts ./tests/test_control_center_todo.ts
 python -B tests/test_gpu_telemetry.py
 python -B -m unittest discover -s tests -p test_release.py
 python -B tests/verify_carry.py

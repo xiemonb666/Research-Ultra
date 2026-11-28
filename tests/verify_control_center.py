@@ -1,6 +1,7 @@
 """Exercise the delivered Control Center in a Windows ConPTY, with local-only model routes."""
 import argparse
 from contextlib import ExitStack, closing
+from copy import copy
 import csv
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -28,19 +29,29 @@ class Screen(pyte.Screen):
     def __init__(self, columns, lines):
         super().__init__(columns, lines)
         self.alternate = False
+        self.primary = None
 
     def set_mode(self, *modes, **kwargs):
-        if kwargs.get("private") and 1049 in modes:
+        if kwargs.get("private") and 1049 in modes and not self.alternate:
+            # DECSET 1049 switches buffers and saves the primary cursor. Some ConPTY
+            # versions redraw only the changed rows after resetting the mode.
+            self.primary = (self.buffer, self.cursor, self.margins, self.savepoints, self.lines, self.columns)
+            self.buffer = copy(self.buffer)
+            self.buffer.clear()
+            self.cursor = copy(self.cursor)
+            self.savepoints = []
             self.alternate = True
-            self.erase_in_display(2)
             self.cursor_position()
         super().set_mode(*modes, **kwargs)
 
     def reset_mode(self, *modes, **kwargs):
-        if kwargs.get("private") and 1049 in modes:
+        if kwargs.get("private") and 1049 in modes and self.alternate:
+            dimensions = self.lines, self.columns
+            self.buffer, self.cursor, self.margins, self.savepoints, self.lines, self.columns = self.primary
+            self.primary = None
             self.alternate = False
-            self.erase_in_display(2)
-            self.cursor_position()
+            self.resize(*dimensions)
+            self.dirty.update(range(self.lines))
         super().reset_mode(*modes, **kwargs)
 
 
@@ -137,7 +148,10 @@ def capture(terminal, path):
     cell_x, cell_y, margin = 10, 20, 16
     image = Image.new("RGB", (columns * cell_x + 2 * margin, lines * cell_y + 2 * margin), "#151820")
     draw = ImageDraw.Draw(image)
-    font = ImageFont.truetype(str(Path(os.environ["WINDIR"]) / "Fonts" / "consola.ttf"), 15)
+    fonts = Path(os.environ["WINDIR"]) / "Fonts"
+    font = ImageFont.truetype(str(fonts / "consola.ttf"), 15)
+    cjk_path = fonts / "msyh.ttc"
+    cjk = ImageFont.truetype(str(cjk_path), 17) if cjk_path.is_file() else font
     palette = {"default": "#e5e9f0", "black": "#20242b", "red": "#ef6b75", "green": "#a9d67c",
                "yellow": "#eac571", "blue": "#81a9ed", "magenta": "#c99de7", "cyan": "#7fd4e3", "white": "#e5e9f0",
                "brightblack": "#8c96a8", "brightwhite": "#f5f5f5"}
@@ -160,7 +174,8 @@ def capture(terminal, path):
                     for dx in range(1 + dy % 2, cell_x, 3):
                         draw.point((left + dx, top + dy), fill=fg)
             else:
-                draw.text((left, top + 1), cell.data, font=font, fill=fg)
+                glyph_font = cjk if any("\u2e80" <= char <= "\uffef" for char in cell.data) else font
+                draw.text((left, top + 1), cell.data, font=glyph_font, fill=fg)
     image.save(path)
 
 
@@ -311,12 +326,34 @@ def main():
         assert (model_catalog.read_bytes(), overrides.read_bytes()) == personal
 
         plan = workspace / "workflow.json"
-        plan.write_text(json.dumps({"schema": 1, "limits": {"cpu": 1, "ram_mib": 128}, "tasks": [{
-            "id": "train", "kind": "linear-fit", "argv": [sys.executable, "-B", str(SOURCE / "tests/task_payload.py"), "train", "fit.txt", ".18"],
-            "resources": {"cpu": 1, "ram_mib": 64}, "artifacts": ["fit.txt"], "timeout": 12,
-        }]}), encoding="utf-8")
-        for options in (("submit", str(plan)), ("approve", "train")):
-            subprocess.run([*manager, "tasks", *options], cwd=workspace, env=env, capture_output=True, check=True, timeout=6)
+
+        def task_step(*options, expected=0, request=None):
+            result = subprocess.run([*manager, "tasks", *options], cwd=workspace, env=env, encoding="utf-8",
+                                    input=json.dumps(request) if request is not None else None, capture_output=True, timeout=8)
+            assert result.returncode == expected, result.stderr + result.stdout
+            return json.loads(result.stdout) if expected == 0 else result.stderr
+
+        def register(*tasks):
+            plan.write_text(json.dumps({"schema": 1, "limits": {"cpu": 1, "ram_mib": 128}, "tasks": tasks}), encoding="utf-8")
+            task_step("submit", str(plan))
+
+        def local_task(name, op, artifact, *params, **extra):
+            return {"id": name, "kind": op, "argv": [sys.executable, "-B", str(SOURCE / "tests/task_payload.py"), op, artifact, *params],
+                    "resources": {"cpu": 1, "ram_mib": 64}, "artifacts": [artifact], "timeout": 12, **extra}
+
+        review = [{"task": "producer", "require": kind} for kind in ("acceptance", "decision")]
+        register(local_task("train", "train", "fit.txt", ".18"), local_task("producer", "env", "source.txt"),
+                 local_task("review-one", "env", "first.txt", deps=review))
+        task_step("approve", "train", "producer", "review-one")
+        wave = task_step("run", "--until", "review-one")
+        assert wave["targets"] == {"review-one": "queued"} and "harness" not in wave
+        register(local_task("review-two", "env", "second.txt", deps=review))
+        task_step("approve", "review-two")
+        advice, = task_step("status")["harness"]["actions"]
+        assert advice["target"] == "review-two" and advice["from_task"] == "review-one"
+        task_step("run", "--until", "review-two")
+        harness_trials = task_step("audit")["harness"]["trials"]
+        assert [trial["outcome"] for trial in harness_trials] == ["retained", "reused"]
 
         def stop_broker():
             if not (broker / "token").exists():
@@ -358,7 +395,7 @@ def main():
 
         terminal = Terminal(command, workspace, env)
         try:
-            terminal.see("Alt+X open", timeout=16)
+            terminal.see("Alt+X 打开", timeout=16)
             terminal.see(f"/jobs · RU {current}")
             if args.screens:
                 args.screens.mkdir(parents=True, exist_ok=True)
@@ -369,10 +406,22 @@ def main():
             terminal.see("unsent draft")
             opening = monotonic()
             terminal.type("\x1bx")
-            terminal.wait(lambda: terminal.screen.alternate and "CONTROL CENTER" in terminal.visible, "fullscreen Control Center")
+            terminal.wait(lambda: terminal.screen.alternate and "控制中心" in terminal.visible, "default Chinese fullscreen Control Center")
+            terminal.see("上下文预算")
+            open_ms = (monotonic() - opening) * 1000
+            preference = agent / "research-ultra-ui.json"
+            assert not preference.exists(), "opening the panel created a preference"
+            if args.screens:
+                capture(terminal, args.screens / "control-center-zh-CN.png")
+            terminal.type("i")
+            terminal.see("科研行为")
+            terminal.type("?v")
+            terminal.see("Keyboard")
+            terminal.wait(lambda: preference.is_file() and json.loads(preference.read_bytes()) == {"locale": "en"}, "English preference persisted")
+            terminal.type("1")
+            terminal.see("CONTROL CENTER")
             assert "unsent draft" not in terminal.visible
             terminal.see("Context budget")
-            open_ms = (monotonic() - opening) * 1000
             terminal.type("\x1b[120;3:2u\x1b[D")
             terminal.see("CPU · host")
             terminal.type("\x1b[C")
@@ -390,7 +439,24 @@ def main():
             if args.screens:
                 capture(terminal, args.screens / "control-center-usage.png")
             terminal.type("h")
+            terminal.see("1 retained · 1 reused")
+            terminal.see("Review gates · review-two")
             terminal.see("Dev contrast · sol")
+            if args.screens:
+                capture(terminal, args.screens / "control-center-harness.png")
+            terminal.type("t")
+            terminal.see("Filter: kind:harness")
+            terminal.see("Review gates · review-two")
+            terminal.type("\r")
+            terminal.see("Earlier trial: review-one")
+            terminal.type("/\x1bv")
+            terminal.see("筛选：kind:harness")
+            terminal.type("\x1bv\x1b")
+            terminal.see("Filter: kind:harness")
+            terminal.see("Existing gate check: 2")
+            if args.screens:
+                capture(terminal, args.screens / "control-center-harness-detail.png")
+            print("PASS: project Harness and explicit Lab coexist; Timeline links issued advice to its prior checked wave.")
             start_close = monotonic()
             terminal.type("\x1b[120;3u")
             terminal.wait(lambda: not terminal.screen.alternate and "unsent draft" in terminal.visible,
@@ -445,6 +511,12 @@ def main():
             terminal.see("Keyboard")
             terminal.pty.setwinsize(16, 28)
             terminal.screen.resize(16, 28)
+            terminal.type("v")
+            terminal.see("快捷键")
+            terminal.wait(lambda: "Esc 关闭" in terminal.screen.display[-1], "Chinese narrow exit hint stays on the last line")
+            if args.screens:
+                capture(terminal, args.screens / "control-center-narrow-zh-CN.png")
+            terminal.type("v")
             terminal.wait(lambda: "Esc close" in terminal.screen.display[-1], "exit hint stays at the bottom in 28 columns")
             terminal.type("4")
             terminal.wait(lambda: "Background jobs · /jobs" in terminal.visible and "Project queue" in terminal.visible
@@ -464,7 +536,11 @@ def main():
             terminal.screen.resize(34, 120)
             terminal.type("!")
             terminal.see("unsent draft!")
-            terminal.type("\x15/ru-test-confirm\r")
+            terminal.type("\x7f" * len("unsent draft!"))
+            terminal.wait(lambda: "unsent draft!" not in terminal.visible, "clear the draft using ordinary editing keys")
+            terminal.type("/ru-test-confirm")
+            terminal.see("/ru-test-confirm")
+            terminal.type("\r")
             terminal.see("Release safety confirmation")
             terminal.type("\x1bx")
             terminal.wait(lambda: terminal.screen.alternate and "CONTROL CENTER" in terminal.visible,
@@ -486,11 +562,16 @@ def main():
             snapshot, final = map(json.loads, receipt.read_text().splitlines())
             assert snapshot == final and final["turns"] == final["requests"] == 0, (snapshot, final)
             assert not OfflineModel.hits and not control_requests, (control_requests, OfflineModel.hits)
-            for field in ("prompt", "tools", "requests", "turns"):
+            for field in ("prompt", "requests", "turns"):
                 assert control_fingerprint[field] == snapshot[field], field
+            # Keep the exact order in the same-session comparison, where a change can harm the cache.
+            assert sorted(control_fingerprint["tools"]) == sorted(snapshot["tools"]), (
+                list(set(map(tuple, control_fingerprint["tools"])) - set(map(tuple, snapshot["tools"]))),
+                list(set(map(tuple, snapshot["tools"])) - set(map(tuple, control_fingerprint["tools"]))))
             assert fingerprint(private) == before
+            assert json.loads(preference.read_bytes()) == {"locale": "en"}
             print(health)
-            print(f"ConPTY fullscreen open={open_ms:.1f} ms, Alt+X close after source reads={close_ms:.1f} ms")
+            print(f"ConPTY Alt+X to first fullscreen Overview={open_ms:.1f} ms, close after source reads={close_ms:.1f} ms")
             print("PASS: fullscreen Alt+X, arrows, Work, timeline drilldown, evidence pages, hardware, native confirmation, and draft editing.")
             print("PASS: no provider requests or turns from UI; prompt, journal, tool fingerprints and profile files match.")
             terminal.type("/research run train\r")
@@ -505,6 +586,10 @@ def main():
             terminal.type("/research work\r")
             terminal.see("bash  ·  completed")
             terminal.see("train  [succeeded]")
+            terminal.type("8")
+            terminal.see("▸ review-two")
+            terminal.type("8")
+            terminal.see("▸ train  [succeeded]")
             terminal.see("100%")
             assert len(OfflineModel.hits) == 1, OfflineModel.hits
             assert float((workspace / "fit.txt").read_text()) == 2.8125
@@ -518,13 +603,66 @@ def main():
             terminal.type("q")
             terminal.wait(lambda: not terminal.screen.alternate and f"/jobs · RU {current}" in terminal.visible,
                           "return to the main view before quitting")
+            terminal.type("/ru-test-identity\r")
+            identity = Path(str(receipt) + ".identity")
+            terminal.wait(identity.is_file, "capture the active native runtime identity")
+            lead = json.loads(identity.read_bytes())
+            lead.update(root=lead["session"], role="main", depth=0)
+            peer = {"session": "todo-peer", "root": lead["root"], "native": "0-Calibrate", "parent": lead["native"],
+                    "role": "research-collaborator", "depth": 1}
+            nested = {"session": "todo-nested", "root": lead["root"], "native": "0.0-Challenge", "parent": peer["native"],
+                      "role": "research-challenger", "depth": 2}
+
+            def collaborate(actor, action, **data):
+                return task_step("collaborate", request={"origin": actor, "action": action, "data": data})
+
+            collaborate(lead, "join")
+            owner = collaborate(peer, "join")["actor"]
+            recipient = collaborate(nested, "join")["actor"]
+            work = "缓存 Alpha-Raw\n\n" + "> Fix Δ under the independent negative control.\n" * 40 + "Exact tail 193 mm."
+            collaborate(peer, "define", tasks=[{"id": "theory-phase", "title": "理论研究", "work": "Group the proof and counterexample.", "group": True},
+                {"id": "theory-proof", "title": "Shared Δ check", "work": work, "parent": "theory-phase"}])
+            assert collaborate(nested, "board", task="theory-proof")["tasks"][0]["work"] == work
+            claim = collaborate(peer, "claim", task="theory-proof")
+            message = collaborate(peer, "send", to=recipient, key="control-chat", task="theory-proof", topic="falsification",
+                                  visibility="operator", text="反证：需保留 193 mm Δ control.")
+            assert message["recipients"] == [recipient]
+            assert collaborate(nested, "ack", messages=[message["message"]])["acked"] == [message["message"]]
+            terminal.see("RU shared Todo")
+            terminal.see("0-Calibrate")
+            terminal.type("/todo append Theory Shared Δ check\r")
+            terminal.see("Appended to Theory")
+            terminal.type("/todo expand\r")
+            terminal.see("Shared Δ check")
+            if args.screens:
+                capture(terminal, args.screens / "control-center-shared-todo-native.png")
+            terminal.type("/research communication\r")
+            terminal.see("Mailbox acknowledgment")
+            terminal.see("messages_acknowledged")
+            assert "message_read" not in terminal.visible
+            terminal.type("/state:message_committed route:direct\r\r")
+            terminal.see("反证：需保留 193 mm Δ control.")
+            terminal.see("Topic: falsification")
+            if args.screens:
+                capture(terminal, args.screens / "control-center-communication.png")
+            terminal.type("q")
+            terminal.wait(lambda: not terminal.screen.alternate, "return from communication detail")
+            terminal.type("/todo rm\r")
+            terminal.see("Cleared all todos.")
+            task = collaborate(nested, "board", task="theory-proof")["tasks"][0]
+            assert (task["owner"], task["fence"], task["state"]) == (owner, claim["fence"], "claimed")
+            assert len(OfflineModel.hits) == 1, OfflineModel.hits
+            print("PASS: the native phase plan and live shared tree coexist. An authorized peer message is visible and ack does not imply read.")
             terminal.type("/quit\r")
         finally:
             terminal.close()
 
         keybindings = agent / "keybindings.yml"
         keybindings.write_text("tui.editor.cursorLeft: [left, alt+x]\n", encoding="utf-8")
-        collision = Terminal(command, workspace, env)
+        empty = temp / "empty-project"
+        empty.mkdir()
+        no_lab = {k: v for k, v in env.items() if k != "OMP_RU_LAB_STATE"}
+        collision = Terminal(command, empty, no_lab)
         try:
             collision.see("/research open", timeout=12)
             collision.type("reserved draft")
@@ -534,21 +672,119 @@ def main():
             assert not collision.screen.alternate
             collision.type("\x1b[F\x15/research help\r")
             collision.see("Keyboard")
+            collision.type("i")
+            collision.see("Agent collaboration · Installed · Enabled · Unobserved")
+            if args.screens:
+                capture(collision, args.screens / "control-center-empty-activity.png")
+            collision.type("h")
+            collision.see("No project task ledger")
+            collision.see("No authorized development Lab selected")
+            assert not (empty / ".ru-tasks").exists() and not (empty / "research/lab.dev.sqlite").exists()
             collision.type("q")
             collision.wait(lambda: not collision.screen.alternate, "q closes the dashboard when Alt+X is reserved")
+            collision.type("/ru-test-advisor-delivery\r")
+            collision.see("Keep the matched control.")
+            collision.type("/research team\r")
+            collision.see("y opens delivered Advisor findings")
+            collision.type("y")
+            collision.see("Advisor delivery")
+            collision.type("\r")
+            collision.see("reviewer Offline Fixture")
+            collision.see("保留配对对照 Δ。")
+            if args.screens:
+                collision.type("v")
+                collision.see("审查员 Offline Fixture")
+                capture(collision, args.screens / "control-center-advisor-fixture.png")
+                collision.type("v")
+                collision.see("reviewer Offline Fixture")
+            collision.type("b")
+            collision.see("y opens delivered Advisor findings")
+            collision.type("q")
+            collision.wait(lambda: not collision.screen.alternate, "return from Advisor detail")
+            assert len(OfflineModel.hits) == 1, OfflineModel.hits
             collision.type("/quit\r")
         finally:
             collision.close()
         assert keybindings.read_text(encoding="utf-8") == "tui.editor.cursorLeft: [left, alt+x]\n"
         print("PASS: OMP's remapped Alt+X still edits the draft, and /research help opens the fullscreen dashboard.")
+        print("PASS: startup metadata stayed out of scientific activity. The current main branch exposed the delivered Advisor fixture without another request.")
 
-        if previous is not None:
+        if previous is not None and tuple(map(int, previous.split("-", 1)[0].split("."))) >= (0, 2, 0):
+            saved_preference = preference.read_bytes()
+            assert release_step(manager, "rollback") == {"active": previous, "previous": current}
+            assert release_step(manager, "status")["active"] == previous
+            assert preference.read_bytes() == saved_preference
+            assert model_catalog.read_bytes() == personal[0] and overrides.read_text(encoding="utf-8") == tui_settings
+            assert release_step(manager, "install") == {"active": current, "previous": previous}
+            persisted = Terminal(command, empty, no_lab)
+            try:
+                persisted.see("/research open", timeout=12)
+                persisted.type("/research help\r")
+                persisted.see("Keyboard")
+                persisted.type("q/research language zh-CN\r")
+                persisted.see("控制中心语言 简体中文")
+                persisted.wait(lambda: json.loads(preference.read_bytes()) == {"locale": "zh-CN"}, "Chinese preference persisted")
+                persisted.type("/quit\r")
+            finally:
+                persisted.close()
+            assert release_step(manager, "rollback")["active"] == previous
+            print(f"PASS: {previous} rollback preserved locale and user configuration, and reinstall read the preference.")
+        if previous is not None and tuple(map(int, previous.split("-", 1)[0].split("."))) < (0, 2, 0):
+            register(local_task("science-queued", "train", "science-queued.txt", ".01"),
+                     local_task("science-complete", "train", "science-complete.txt", ".01"))
+            task_step("approve", "science-queued", "science-complete")
+            declaration = workspace / "discovery.json"
+            declaration.write_text(json.dumps({"id": "rollback-probe", "question": "Can the old workflow bypass review?",
+                "scope": "isolated upgrade and rollback", "hypotheses": [
+                    {"id": "fenced", "mechanism": "ledger guard", "conditions": "old driver", "falsifier": "an old run starts"},
+                    {"id": "bypass", "mechanism": "legacy admission", "conditions": "old driver", "falsifier": "legacy admission fails"}]}),
+                encoding="utf-8")
+            task_step("science-question", str(declaration))
+            for target in ("science-queued", "science-complete"):
+                declaration.write_text(json.dumps({"id": target, "question": "rollback-probe", "task": target,
+                    "intervention": "run installed admission", "controls": {"positive": "candidate completes", "negative": "old driver blocked"},
+                    "stop": "one attempt per condition", "outcomes": ["ran", "refused"],
+                    "predictions": {"fenced": ["refused"], "bypass": ["ran"]},
+                    "upper": {"seconds": 12, "quota": 0, "gpu_seconds": 0}}), encoding="utf-8")
+                task_step("science-experiment", str(declaration))
+            assert task_step("run", "--until", "science-complete")["targets"] == {"science-complete": "succeeded"}
+            task_step("knowledge-enroll", "rollback-fixture")
+            register(local_task("linked-complete", "train", "linked-complete.txt", ".01"))
+            declaration.write_text(json.dumps({"id": "local-proof", "expected": 0, "category": "observation", "subject": "fit",
+                "unit": "weight", "acquisition": "isolated-fixture", "path": "fit.txt", "lines": [1, 1],
+                "sha256": hashlib.sha256((workspace / "fit.txt").read_bytes()).hexdigest()}), encoding="utf-8")
+            task_step("evidence-publish", str(declaration))
+            declaration.write_text(json.dumps({"id": "rollback-reference", "expected": 0, "kind": "evidence", "title": "Rollback witness",
+                "statement": "Fixture regression agrees with the observed fit.", "conditions": "original comparison only",
+                "falsifier": "measure a mismatched slope", "evidence": [["local-proof", 1]], "audience": ["rollback-fixture"]}), encoding="utf-8")
+            task_step("knowledge-publish", str(declaration))
+            declaration.write_text(json.dumps({"id": "rollback-reference", "version": 1, "local": "linked-proof", "expected": 0}), encoding="utf-8")
+            task_step("knowledge-link", str(declaration))
+            declaration.write_text(json.dumps({"task": "linked-complete", "evidence": [["linked-proof", 1]]}), encoding="utf-8")
+            task_step("knowledge-bind", str(declaration))
+            task_step("approve", "linked-complete")
+            assert task_step("run", "--until", "linked-complete")["targets"] == {"linked-complete": "succeeded"}
+            task_step("attest", "linked-complete", "acceptance", "fit.txt")
             restored = {"active": previous, "previous": current}
             rolled_back = release_step(manager, "rollback")
             assert rolled_back == restored
             assert release_step(manager, "status") == restored
             assert model_catalog.read_bytes() == personal[0] and overrides.read_text(encoding="utf-8") == tui_settings
-            print(f"PASS: rollback to {previous} verified the restored snapshot and preserved personal configuration.")
+            old_view = task_step("status")
+            assert "harness" not in old_view and old_view["counts"]["succeeded"] == 4
+            assert "IntegrityError" in task_step("run", "--until", "science-queued", expected=2)
+            assert task_step("inspect", "science-queued")["state"] == "queued" and not (workspace / "science-queued.txt").exists()
+            assert "IntegrityError" in task_step("attest", "science-complete", "acceptance", "source.txt", expected=2)
+            register(local_task("linked-child", "env", "linked-child.txt", deps=[{"task": "linked-complete", "require": "execution"}]))
+            task_step("approve", "linked-child")
+            assert "IntegrityError" in task_step("run", "--until", "linked-child", expected=2)
+            assert task_step("inspect", "linked-child")["state"] == "queued" and not (workspace / "linked-child.txt").exists()
+            assert "IntegrityError" in task_step("attest", "linked-complete", "acceptance", "fit.txt", expected=2)
+            with closing(sqlite3.connect(workspace / ".ru-tasks/state.sqlite")) as db:
+                saved = db.execute("SELECT data FROM settings WHERE key='harness_operational_v1'").fetchone()
+                assert json.loads(saved[0])["trials"] == harness_trials
+                assert db.execute("SELECT 1 FROM gates WHERE task='science-complete'").fetchone() is None
+            print(f"PASS: rollback to {previous} preserved personal configuration and fenced scientific and shared-knowledge dispatch and review.")
 
 
 if __name__ == "__main__":

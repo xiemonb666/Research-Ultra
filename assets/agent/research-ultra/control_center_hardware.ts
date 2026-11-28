@@ -2,6 +2,7 @@ import { dlopen, ptr } from "bun:ffi";
 import { cpus, freemem, totalmem, type CpuInfo } from "node:os";
 import type { GpuRead, GpuView } from "./control_center_gpu";
 import { gpuAge } from "./control_center_gpu";
+import { term, tr } from "./control_center_i18n";
 import type { Section } from "./control_center_view";
 
 const POINTS = 32;
@@ -24,7 +25,7 @@ function graph(series: readonly Point[]) {
 }
 
 function bar(point: Point) {
-	if (point === undefined || point < 0 || point > 1) return "unavailable";
+	if (point === undefined || point < 0 || point > 1) return term("unavailable");
 	const fill = Math.round(point * 16);
 	return `${"█".repeat(fill)}${"░".repeat(16 - fill)} ${(point * 100).toFixed(1)}%`;
 }
@@ -119,18 +120,18 @@ export class HardwareMonitor {
 		const reading = gpu?.state === "ready" ? gpu.value.cpu_clock : undefined;
 		const cpuClock = reading?.state === "ok" && now / 1000 - reading.at >= 0 && now / 1000 - reading.at < 7 ? reading : undefined;
 		const sections: Section[] = [
-			{ title: "CPU · host", rows: host ? [{ text: `${process.platform === "win32" && host.cores > 64 ? "CPU busy (thread group)" : "CPU busy"}  ${bar(host.cpu)}`, tone: "accent" },
-				{ text: `Load history  ${graph(this.#hostTrend.cpu)}` },
-				{ text: `${host.cores} logical processors · ${host.frequency === undefined ? "nominal clock unavailable" : `${(host.frequency / 1000).toFixed(2)} GHz OS-reported nominal`}` },
-				{ text: cpuClock ? `${cpuClock.current_mhz} MHz current mean · ${cpuClock.max_mhz ?? "—"} MHz max · Windows Power API` : `Current clock ${reading?.state === "ok" ? "stale" : reading?.state ?? "pending"}`, tone: "dim" },
-				{ text: "CPU temperature unavailable", tone: "dim" }] : [{ text: "Host sample pending", tone: "dim" }] },
-			{ title: "RAM · host", rows: host ? [{ text: bar(host.ram), tone: "accent" },
-				{ text: `Usage history  ${graph(this.#hostTrend.ram)}` },
-				{ text: `${(host.total / GIB).toFixed(1)} GiB total · ${(host.free / GIB).toFixed(1)} GiB free` },
-				{ text: `${((host.total - host.free) / GIB).toFixed(1)} GiB used · OMP resident ${(host.rss / 1024 ** 2).toFixed(0)} MiB`, tone: "dim" }] : [{ text: "Host sample pending", tone: "dim" }] },
+			{ title: tr("CPU · host"), rows: host ? [{ text: `${process.platform === "win32" && host.cores > 64 ? tr("CPU busy (thread group)") : tr("CPU busy")}  ${bar(host.cpu)}`, tone: "accent" },
+				{ text: tr`Load history  ${graph(this.#hostTrend.cpu)}` },
+				{ text: tr`${host.cores} logical processors · ${host.frequency === undefined ? tr("nominal clock unavailable") : tr`${(host.frequency / 1000).toFixed(2)} GHz OS-reported nominal`}` },
+				{ text: cpuClock ? tr`${cpuClock.current_mhz ?? "—"} MHz current mean · ${cpuClock.max_mhz ?? "—"} MHz max · Windows Power API` : tr`Current clock ${term(reading?.state === "ok" ? "stale" : reading?.state ?? "pending")}`, tone: "dim" },
+				{ text: tr("CPU temperature unavailable"), tone: "dim" }] : [{ text: tr("Host sample pending"), tone: "dim" }] },
+			{ title: tr("RAM · host"), rows: host ? [{ text: bar(host.ram), tone: "accent" },
+				{ text: tr`Usage history  ${graph(this.#hostTrend.ram)}` },
+				{ text: tr`${(host.total / GIB).toFixed(1)} GiB total · ${(host.free / GIB).toFixed(1)} GiB free` },
+				{ text: tr`${((host.total - host.free) / GIB).toFixed(1)} GiB used · OMP resident ${(host.rss / 1024 ** 2).toFixed(0)} MiB`, tone: "dim" }] : [{ text: tr("Host sample pending"), tone: "dim" }] },
 		];
 		if (gpu?.state !== "ready") {
-			sections.push({ title: "GPU · NVIDIA", rows: [{ text: gpu?.state === "unset" ? "Sampler not configured" : gpu ? "Sampler unavailable" : "Sample pending", tone: "warning" }] });
+			sections.push({ title: tr("GPU · NVIDIA"), rows: [{ text: gpu?.state === "unset" ? tr("Sampler not configured") : gpu ? tr("Sampler unavailable") : tr("Sample pending"), tone: "warning" }] });
 			return sections;
 		}
 		const { gpus, gpu_sample, clock_sample } = gpu.value;
@@ -141,21 +142,21 @@ export class HardwareMonitor {
 			const clocks = clock_sample?.devices[uuid];
 			const interactiveClock = clockAge !== undefined && clockAge >= 0 && clockAge <= 7 && clock_sample?.state === "ok";
 			const fresh = !stale && gpu_sample.queries.device.state === "ok";
-			const name = d.name?.replace(/[\p{Cc}\p{Cf}\p{Cs}]/gu, "").slice(0, 52) || "NVIDIA device";
+			const name = d.name?.replace(/[\p{Cc}\p{Cf}\p{Cs}]/gu, "").slice(0, 52) || tr("NVIDIA device");
 			const panel: Section = { title: `GPU ${d.index ?? "—"} · ${name}`, rows: [
-				{ text: `Engine  ${bar(fresh && d.busy_pct !== null ? d.busy_pct / 100 : undefined)}`, tone: "accent" },
-				{ text: `Engine history  ${graph(series?.busy ?? [])}` },
-				{ text: `VRAM  ${bar(fresh && d.total_mib && d.used_mib !== null ? d.used_mib / d.total_mib : undefined)}`, tone: "accent" },
-				{ text: `VRAM history  ${graph(series?.vram ?? [])}` },
-				{ text: `${d.used_mib ?? "—"} / ${d.total_mib ?? "—"} MiB · ${d.temperature_c ?? "—"} °C · ${d.watts ?? "—"} W${stale ? " · STALE" : ""}` },
-				{ text: `Thermal history (0–100 °C)  ${graph(series?.thermal ?? [])}` },
-				{ text: `GPU clock ${interactiveClock ? clocks?.graphics_mhz ?? "—" : "—"} MHz · VRAM clock ${interactiveClock ? clocks?.memory_mhz ?? "—" : "—"} MHz` },
-				{ text: `nvidia-smi #${gpu_sample.id} · ${Number.isFinite(age) ? age.toFixed(1) + "s" : "unknown age"} · clocks ${interactiveClock ? `${clockAge!.toFixed(1)}s` : clock_sample?.state === "ok" ? "stale" : clock_sample?.state ?? "pending"}`, tone: fresh ? "dim" : "warning" },
+				{ text: tr`Engine  ${bar(fresh && d.busy_pct !== null ? d.busy_pct / 100 : undefined)}`, tone: "accent" },
+				{ text: tr`Engine history  ${graph(series?.busy ?? [])}` },
+				{ text: tr`VRAM  ${bar(fresh && d.total_mib && d.used_mib !== null ? d.used_mib / d.total_mib : undefined)}`, tone: "accent" },
+				{ text: tr`VRAM history  ${graph(series?.vram ?? [])}` },
+				{ text: `${d.used_mib ?? "—"} / ${d.total_mib ?? "—"} MiB · ${d.temperature_c ?? "—"} °C · ${d.watts ?? "—"} W${stale ? tr(" · STALE") : ""}` },
+				{ text: tr`Thermal history (0–100 °C)  ${graph(series?.thermal ?? [])}` },
+				{ text: tr`GPU clock ${interactiveClock ? clocks?.graphics_mhz ?? "—" : "—"} MHz · VRAM clock ${interactiveClock ? clocks?.memory_mhz ?? "—" : "—"} MHz` },
+				{ text: tr`nvidia-smi #${gpu_sample.id} · ${Number.isFinite(age) ? age.toFixed(1) + "s" : tr("unknown age")} · clocks ${interactiveClock ? `${clockAge!.toFixed(1)}s` : term(clock_sample?.state === "ok" ? "stale" : clock_sample?.state ?? "pending")}`, tone: fresh ? "dim" : "warning" },
 			] };
 			if (sections.length === 2) sections.splice(1, 0, panel);
 			else sections.push(panel);
 		}
-		if (!Object.keys(gpus).length) sections.push({ title: "GPU · NVIDIA", rows: [{ text: `Device query: ${gpu_sample.queries.device.state} · no readings` }] });
+		if (!Object.keys(gpus).length) sections.push({ title: tr("GPU · NVIDIA"), rows: [{ text: tr`Device query: ${term(gpu_sample.queries.device.state)} · no readings` }] });
 		return sections;
 	}
 }

@@ -8,7 +8,7 @@ from argparse import Namespace
 from pathlib import Path
 from unittest.mock import patch
 
-from run import RunError, execute, sha256, verify_receipt
+from run import RunError, execute, gpu_lease, sha256, verify_receipt
 
 
 class RunContract(unittest.TestCase):
@@ -37,6 +37,17 @@ class RunContract(unittest.TestCase):
         args = Namespace(workspace=self.repo, out=self.out, id=ident, seed=11, timeout=timeout, input=["source.txt"],
                          artifact=artifacts, gpu=None, command=["--", sys.executable, "-c", code])
         return execute(args)
+
+    def test_snapshot_and_live_profile_share_the_gpu_exclusion(self):
+        live = self.root / "omp" / "agent" / "research-ultra"
+        live.mkdir(parents=True)
+        snapshot = self.root / "versions" / "0.2.0" / "assets" / "agent" / "research-ultra"
+        snapshot.mkdir(parents=True)
+        (snapshot.parents[2] / "integrity.json").write_text("{}", encoding="ascii")
+        with patch("run.__file__", str(live / "run.py")), gpu_lease(0):
+            with patch("run.__file__", str(snapshot / "run.py")):
+                with self.assertRaisesRegex(RunError, "lease is busy"), gpu_lease(0):
+                    self.fail("overlapping admission to the same device")
 
     def test_receipt_confirms_argv_artifacts_and_no_provider_env(self):
         source = ("import os,pathlib; assert 'PIXEL_API_KEY' not in os.environ; "

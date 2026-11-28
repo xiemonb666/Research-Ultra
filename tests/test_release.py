@@ -71,7 +71,8 @@ class ReleaseContract(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, patch.object(ru, "omp_binary", return_value="native-omp"):
             root = Path(directory).resolve()
             state = ru.install(root, ru.SOURCE)
-            center = str(ru.profile(root) / "research-ultra/control_center.ts")
+            center = str(root / "versions" / state["active"] / "assets/agent/research-ultra/control_center.ts")
+            collaboration = str(root / "versions" / state["active"] / "assets/agent/research-ultra/research_collaboration.ts")
             for args in ([], ["--no-skills", "--no-session"], ["--no-tools"], ["--no-extensions"],
                          ["--trusted-extension", "observer.ts"], ["--trusted-extension=observer.ts"], ["-p", "--mode=json"],
                          ["--print"], ["--mode", "rpc"], ["--mode=rpc-ui"]):
@@ -79,10 +80,29 @@ class ReleaseContract(unittest.TestCase):
                     call, env = ru.invocation(root, state, args)
                     enabled = not args or args[0] == "--no-skills"
                     self.assertEqual(center in call, enabled)
+                    self.assertEqual(collaboration in call, enabled)
                     self.assertEqual(env.get("OMP_RU_RELEASE"), state["active"] if enabled else None)
             call, env = ru.invocation(root, state, [], control_center=False)
             self.assertNotIn(center, call)
             self.assertNotIn("OMP_RU_RELEASE", env)
+            call, env = ru.invocation(root, state, [], project_tools=False)
+            self.assertNotIn(collaboration, call)
+            self.assertNotIn("OMP_RU_PROJECT_ROOT", env)
+
+    def test_launcher_binds_subdirectories_to_nearest_checkout_without_creating_tasks(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(ru, "omp_binary", return_value="native-omp"):
+            base = Path(directory).resolve()
+            installed, checkout = base / "profile", base / "checkout"
+            child = checkout / "src" / "notebooks"
+            child.mkdir(parents=True)
+            (checkout / ".git").mkdir()
+            state = ru.install(installed, ru.SOURCE)
+            with patch.object(Path, "cwd", return_value=child):
+                _, env = ru.invocation(installed, state, [])
+            self.assertEqual(Path(env["OMP_RU_PROJECT_ROOT"]), checkout)
+            self.assertEqual(Path(env["OMP_RU_CENTER_ROOT"]), checkout)
+            self.assertEqual(Path(env["OMP_RU_PROJECT_CWD"]), child)
+            self.assertFalse((checkout / ".ru-tasks").exists())
 
     def test_installed_tasks_resources_reports_cpu_capacity(self):
         with tempfile.TemporaryDirectory() as td:

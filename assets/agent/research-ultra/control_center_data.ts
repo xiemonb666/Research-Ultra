@@ -39,12 +39,12 @@ export interface UsageSummary {
 	recorded: number;
 	failed: number;
 	metered: number;
-	input: number;
-	read: number;
-	write: number;
-	output: number;
+	input?: number;
+	read?: number;
+	write?: number;
+	output?: number;
 	lastMinute: number;
-	tokensMinute: number;
+	tokensMinute?: number;
 	priced: number;
 	estimate: number;
 	cache?: number;
@@ -63,24 +63,27 @@ export function usageSummary(samples: readonly RequestSample[], now: number): Us
 	return MODELS.map(model => {
 		let recorded = 0, failed = 0, metered = 0, input = 0, read = 0, write = 0, output = 0;
 		let lastMinute = 0, tokensMinute = 0, priced = 0, estimate = 0, generationTokens = 0, generationMs = 0;
+		let minuteMeasured = 0, inputMeasured = 0, readMeasured = 0, writeMeasured = 0, outputMeasured = 0;
+		let promptInput = 0, promptRead = 0, promptWrite = 0;
 		const ttft: number[] = [];
 		const recent: number[] = [];
 		for (const row of samples) {
 			if (row.model !== model) continue;
 			recorded++;
 			if (row.failed) failed++;
-			const tokens = (row.input ?? 0) + (row.read ?? 0) + (row.write ?? 0) + (row.output ?? 0);
+			const { input: normal, read: cached, write: stored, output: completion } = row;
+			const prompt = normal !== undefined && cached !== undefined && stored !== undefined;
+			const measured = prompt && completion !== undefined;
+			if (normal !== undefined) { input += normal; inputMeasured++; }
+			if (cached !== undefined) { read += cached; readMeasured++; }
+			if (stored !== undefined) { write += stored; writeMeasured++; }
+			if (completion !== undefined) { output += completion; outputMeasured++; }
+			if (measured) metered++;
 			if (now - row.at < MINUTE) {
 				lastMinute++;
-				tokensMinute += tokens;
+				if (measured) { tokensMinute += normal + cached + stored + completion; minuteMeasured++; }
 			}
-			if (tokens > 0) {
-				metered++;
-				input += row.input ?? 0;
-				read += row.read ?? 0;
-				write += row.write ?? 0;
-				output += row.output ?? 0;
-			}
+			if (prompt) { promptInput += normal; promptRead += cached; promptWrite += stored; }
 			if (row.estimate !== undefined && row.estimate > 0) {
 				priced++;
 				estimate += row.estimate;
@@ -92,11 +95,13 @@ export function usageSummary(samples: readonly RequestSample[], now: number): Us
 					generationMs += row.duration - row.ttft;
 				}
 			}
-			const ratio = cacheShare(row.input ?? 0, row.read ?? 0, row.write ?? 0);
+			const ratio = prompt ? cacheShare(normal, cached, stored) : undefined;
 			if (ratio !== undefined) recent.push(ratio);
 		}
-		return { model, recorded, failed, metered, input, read, write, output, lastMinute, tokensMinute,
-			priced, estimate, cache: cacheShare(input, read, write), trend: recent.slice(-18),
+		return { model, recorded, failed, metered, input: inputMeasured ? input : undefined, read: readMeasured ? read : undefined,
+			write: writeMeasured ? write : undefined, output: outputMeasured ? output : undefined, lastMinute,
+			tokensMinute: minuteMeasured === lastMinute && lastMinute > 0 ? tokensMinute : undefined,
+			priced, estimate, cache: cacheShare(promptInput, promptRead, promptWrite), trend: recent.slice(-18),
 			ttftMedian: last(ttft, 0.5), ttftP95: last(ttft, 0.95), ttftN: ttft.length,
 			generationRate: generationMs > 0 ? 1000 * generationTokens / generationMs : undefined };
 	});
