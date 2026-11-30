@@ -7,10 +7,12 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import zipfile
+from contextlib import closing
 from pathlib import Path, PurePosixPath
 
 SOURCE = Path(__file__).resolve().parent
@@ -19,6 +21,7 @@ FIXED_EXPORT = (".gitignore", "release.json", "research_ultra.py", "README.md", 
                 "tests/test_release.py", "tests/verify_clm.ts", "assets/harness.yml", "assets/models.example.yml")
 PUBLIC_EXTRAS = ("CONTEXT-BUDGET.md", "READINESS.md", "MANUAL.zh-CN.md", "tests/verify_rollover.ts",
                  "CONTROL-CENTER.zh-CN.md", "TASKS.zh-CN.md", "tests/verify_control_center.py", "tests/control_center_probe.ts",
+                 "tests/verify_workstation_queue.py",
                  "tests/test_control_center.ts", "tests/test_tasks.py", "tests/task_payload.py",
                  "tests/test_control_center_journal.ts", "tests/test_control_center_research.ts", "tests/test_control_center_todo.ts",
                  "tests/verify_unified_todo.py", "tests/test_control_center_organization.ts", "tests/test_research_mail.py",
@@ -47,6 +50,9 @@ PUBLIC_EXTRAS += ("studies/core-mechanisms/influence_worker.py", "studies/core-m
                   "studies/core-mechanisms/transfer_study.py")
 PUBLIC_EXTRAS += ("COLLABORATION-IMPACT.zh-CN.md", "tests/test_research_network.py", "tests/test_research_impact.py",
                   "tests/verify_cross_session.py", "tests/verify_network_depth.py", "assets/docs/control-center-network.png")
+PUBLIC_EXTRAS += ("RPG-RKG.zh-CN.md", "tests/test_research_assets.py", "tests/test_research_principles.py",
+                  "tests/test_research_graph.py", "tests/test_graph_evidence.py", "tests/test_asset_migration.py",
+                  "tests/verify_research_assets.py", "tests/verify_research_assets_live.py", "tests/measure_research_assets.py")
 
 
 class ReleaseError(Exception):
@@ -265,6 +271,20 @@ def impact_file(root, project):
     return regular(root, f"impact-{scope}.sqlite")
 
 
+def asset_authority_present(registry, ledger):
+    if ledger.is_file():
+        return True
+    if not registry.is_file():
+        return False
+    try:
+        with closing(sqlite3.connect(registry.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
+            exists = db.execute("SELECT 1 FROM sqlite_schema WHERE name='asset_authorities' AND type='table'").fetchone()
+            return bool(exists and db.execute("SELECT 1 FROM asset_authorities WHERE locator=?",
+                                            (os.path.normcase(str(ledger)),)).fetchone())
+    except sqlite3.Error:
+        return True  # An unreadable registry cannot establish that the catalog is optional.
+
+
 def invocation(root, state, args, clm_manifest=None, *, carry_plan=None, control_center=True, project_tools=True,
                context_offload=False, knowledge=True, network=True, observatory=True):
     ident = state["active"]
@@ -280,9 +300,9 @@ def invocation(root, state, args, clm_manifest=None, *, carry_plan=None, control
         call += ["--config", str(overrides)]
     env = environment(root)
     env.pop("OMP_RU_RELEASE", None)
-    for key in ("OMP_RU_TASK_DRIVER", "OMP_RU_TASK_PYTHON", "OMP_RU_NATIVE_JOB", "OMP_RU_PROJECT_ROOT",
+    for key in ("OMP_RU_TASK_DRIVER", "OMP_RU_TASK_PYTHON", "OMP_RU_NATIVE_JOB", "OMP_RU_WAVE_OWNER", "OMP_RU_PROJECT_ROOT",
                 "OMP_RU_PROJECT_CWD", "OMP_RU_CENTER_ROOT", "OMP_RU_CONTEXT_OFFLOAD", "OMP_RU_NETWORK_DB",
-                "OMP_RU_NETWORK_STATUS", "OMP_RU_IMPACT_DB"):
+                "OMP_RU_NETWORK_STATUS", "OMP_RU_IMPACT_DB", "OMP_RU_ASSETS_DB", "OMP_RU_ASSETS_NETWORK"):
         env.pop(key, None)
     env.pop("OMP_RU_KNOWLEDGE_DB", None)
     assets = base / "assets" / "agent" / "research-ultra"
@@ -316,6 +336,17 @@ def invocation(root, state, args, clm_manifest=None, *, carry_plan=None, control
             except (ReleaseError, subprocess.SubprocessError, OSError):
                 env["OMP_RU_NETWORK_STATUS"] = "unavailable"
                 print("Research Ultra: local collaboration initialization unavailable.", file=sys.stderr)
+        if network and "research-ultra/research_assets.py" in inventory:
+            registry = regular(root, "collaboration.sqlite")
+            ledger = regular(root, "research-assets.sqlite")
+            env.update(OMP_RU_ASSETS_NETWORK=str(registry), OMP_RU_ASSETS_DB=str(ledger))
+            if not ledger.is_file() and registry.is_file():
+                try:
+                    subprocess.run([sys.executable, "-B", str(assets / "research_assets.py"), "--db", str(ledger),
+                                    "--network", str(registry), "--project", str(project), "prepare"],
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8, check=True)
+                except (OSError, subprocess.SubprocessError):
+                    print("Research Ultra: RPG and RKG initialization unavailable. Governed actions require current authority.", file=sys.stderr)
         if context_offload:
             env["OMP_RU_CONTEXT_OFFLOAD"] = "1"
     elif context_offload:
@@ -383,6 +414,7 @@ def main(argv=None):
     sub.add_parser("tasks", help="operate the selected release's local task ledger").add_argument("task_args", nargs=argparse.REMAINDER)
     sub.add_parser("network", help="authorize and inspect the local research network").add_argument("network_args", nargs=argparse.REMAINDER)
     sub.add_parser("impact", help="query or export this project's observatory").add_argument("impact_args", nargs=argparse.REMAINDER)
+    sub.add_parser("assets", help="manage RPG and RKG in the selected profile").add_argument("asset_args", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
     root = args.root.expanduser().resolve()
     try:
@@ -394,11 +426,24 @@ def main(argv=None):
             result = {"files": len(files)}
         elif args.action == "install":
             result = install(root, SOURCE)
-        elif args.action in ("audit", "budget", "tasks", "network", "impact"):
+        elif args.action in ("audit", "budget", "tasks", "network", "impact", "assets"):
             selected = state_at(root, recover=False)["active"]
             if selected is None:
                 raise ReleaseError("No active release; install a verified release first")
             snapshot, manifest = verified_release(root, selected)
+            if args.action == "assets":
+                entry = "assets/agent/research-ultra/research_assets.py"
+                if entry not in manifest:
+                    raise ReleaseError("The active release does not provide RPG and RKG")
+                apply_transition(root, selected, selected, write=False)
+                project = project_root(Path.cwd())
+                forwarded = args.asset_args[1:] if args.asset_args[:1] == ["--"] else args.asset_args
+                registry = regular(root, "collaboration.sqlite")
+                ledger = regular(root, "research-assets.sqlite")
+                env = {**os.environ, "PYTHONIOENCODING": "utf-8", "OMP_RU_NETWORK_DB": str(registry),
+                       "OMP_RU_KNOWLEDGE_DB": str(regular(root, "knowledge.sqlite"))}
+                return subprocess.call([sys.executable, "-B", str(snapshot / entry), "--db", str(ledger),
+                                        "--network", str(registry), "--project", str(project), *forwarded], env=env)
             if args.action in ("network", "impact"):
                 project = project_root(Path.cwd())
                 command = args.action
@@ -430,12 +475,17 @@ def main(argv=None):
                 env = dict(os.environ)
                 env.pop("OMP_RU_KNOWLEDGE_DB", None)
                 env.pop("OMP_RU_NETWORK_DB", None)
+                env.pop("OMP_RU_ASSETS_DB", None)
+                env.pop("OMP_RU_ASSETS_NETWORK", None)
                 if "assets/agent/research-ultra/research_knowledge.py" in manifest:
                     env["OMP_RU_KNOWLEDGE_DB"] = str(regular(root, "knowledge.sqlite"))
                 if "assets/agent/research-ultra/research_network.py" in manifest:
                     network_db = regular(root, "collaboration.sqlite")
                     if network_db.is_file():
                         env["OMP_RU_NETWORK_DB"] = str(network_db)
+                    asset_db = regular(root, "research-assets.sqlite")
+                    if "assets/agent/research-ultra/research_assets.py" in manifest and asset_authority_present(network_db, asset_db):
+                        env.update(OMP_RU_ASSETS_DB=str(asset_db), OMP_RU_ASSETS_NETWORK=str(network_db))
                 return subprocess.call([sys.executable, "-B", str(script_root / script), *forwarded], env=env)
             if args.action == "budget":
                 entry = "assets/agent/research-ultra/context_budget.py"
@@ -475,7 +525,7 @@ def main(argv=None):
                 result = state
         print(json.dumps(result, ensure_ascii=True))
         return 0
-    except (ReleaseError, OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:
+    except (ReleaseError, OSError, ValueError, TypeError, KeyError, sqlite3.Error, subprocess.SubprocessError) as error:
         print(str(error) if isinstance(error, ReleaseError) else f"{type(error).__name__}: local release operation failed", file=sys.stderr)
         return 2
 

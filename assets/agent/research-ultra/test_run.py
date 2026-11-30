@@ -8,7 +8,7 @@ from argparse import Namespace
 from pathlib import Path
 from unittest.mock import patch
 
-from run import RunError, execute, gpu_lease, sha256, verify_receipt
+from run import RunError, execute, exclusive_lease, gpu_lease, sha256, verify_receipt
 
 
 class RunContract(unittest.TestCase):
@@ -44,10 +44,22 @@ class RunContract(unittest.TestCase):
         snapshot = self.root / "versions" / "0.2.0" / "assets" / "agent" / "research-ultra"
         snapshot.mkdir(parents=True)
         (snapshot.parents[2] / "integrity.json").write_text("{}", encoding="ascii")
-        with patch("run.__file__", str(live / "run.py")), gpu_lease(0):
-            with patch("run.__file__", str(snapshot / "run.py")):
-                with self.assertRaisesRegex(RunError, "lease is busy"), gpu_lease(0):
-                    self.fail("overlapping admission to the same device")
+        uuid = "gpu-00000000-0000-0000-0000-000000000001"
+        other = self.root / "other" / "assets" / "agent"
+        other.mkdir(parents=True)
+        with patch.dict(os.environ, HOME=str(self.root), USERPROFILE=str(self.root)):
+            with patch("run.__file__", str(live / "run.py")), gpu_lease(uuid, 0):
+                with patch("run.__file__", str(snapshot / "run.py")):
+                    with self.assertRaisesRegex(RunError, "lease is busy"), gpu_lease(uuid, 0):
+                        self.fail("overlapping admission to the same device")
+                with patch("run.__file__", str(other / "run.py")):
+                    with self.assertRaisesRegex(RunError, "lease is busy"), gpu_lease(uuid, 7):
+                        self.fail("physical GPU reappeared at a new index while still leased")
+            with exclusive_lease(live / "leases", "gpu-0.sqlite"), patch("run.__file__", str(snapshot / "run.py")):
+                with self.assertRaisesRegex(RunError, "lease is busy"), gpu_lease(uuid, 0):
+                    self.fail("the new runner bypassed the legacy index reservation")
+            with patch("run.__file__", str(snapshot / "run.py")), gpu_lease(uuid, 0):
+                self.assertTrue((live / "leases/gpu-0.sqlite").is_file())
 
     def test_receipt_confirms_argv_artifacts_and_no_provider_env(self):
         source = ("import os,pathlib; assert 'PIXEL_API_KEY' not in os.environ; "

@@ -42,7 +42,8 @@ async function drive<T>(project: ProjectDriver, command: "collaborate" | "todo",
 		cwd: project.root, stdin: input === undefined ? "ignore" : new Blob([input]), stdout: "pipe", stderr: "pipe",
 		env: { PATH: process.env.PATH, SYSTEMROOT: process.env.SYSTEMROOT, HOME: process.env.HOME,
 			USERPROFILE: process.env.USERPROFILE, TEMP: process.env.TEMP, TMP: process.env.TMP, PYTHONIOENCODING: "utf-8",
-			OMP_RU_KNOWLEDGE_DB: project.knowledge, OMP_RU_NETWORK_DB: process.env.OMP_RU_NETWORK_DB },
+			OMP_RU_KNOWLEDGE_DB: project.knowledge, OMP_RU_NETWORK_DB: process.env.OMP_RU_NETWORK_DB,
+			OMP_RU_ASSETS_DB: process.env.OMP_RU_ASSETS_DB, OMP_RU_ASSETS_NETWORK: process.env.OMP_RU_ASSETS_NETWORK },
 		signal: signal ? AbortSignal.any([signal, bounded]) : bounded,
 	});
 	const [code, output, diagnostic] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);

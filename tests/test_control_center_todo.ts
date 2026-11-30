@@ -82,6 +82,41 @@ test("focus includes deep scoped work and exact dependency links without merging
 	expect(parseBranchPlan({ root: "project", placements: [{ task: "trace" }, { task: "trace" }] })).toBeUndefined();
 });
 
+test("Todo attribution distinguishes local steps, shared roles and execution evidence", () => {
+	const { snapshot, owners } = fixture();
+	snapshot.tasks.push(
+		task("runner", 11, { kind: "simulation", parent: "design", state: "running", started: 11 }),
+		task("queue", 12, { kind: "command", parent: "design" }),
+		task("adopted", 13, { kind: "simulation", parent: "design", state: "external", reference: "native-17" }),
+		task("unknown", 14, { kind: "simulation", parent: "design", state: "failed", creator: traceAgent }),
+		task("lost-claim", 15, { parent: "design", state: "claimed", owner: null, creator: traceAgent }),
+	);
+	snapshot.collaboration!.assignments.push({ task: "lost-claim", owner: studyAgent, fence: 1 });
+	snapshot.tasks.find(t => t.id === "runner")!.deps = [{ task: "approved", require: "acceptance" }];
+	const local = [{ name: "Local", tasks: [{ content: "Session step", status: "in_progress" as const }] }];
+	const plan = unifiedPlan(local, todoView(snapshot, owners), "session", { root: "project", placements: [] });
+	const rows = planBrowser(plan, undefined, [], [], name => name).rows;
+	const row = (id: string) => rows.find(item => item.id === id)!;
+	expect(row("local:0:0").label).toContain("[current session · no shared claim]");
+	expect(row("local:0:0").agent).toBeUndefined();
+	expect(row("task:trace").label).toContain("[claimed by 0-Trace]");
+	expect(row("task:offered").label).toContain("[assigned to 0-Trace]");
+	expect(row("task:approved").label).toContain("[finished by 1-Study]");
+	expect(row("dependency:runner:approved:acceptance:").label).toContain("[finished by 1-Study]");
+	expect(row("task:design").detail![0]!.rows.some(r => r.text.startsWith("Attribution"))).toBe(false);
+	expect(row("task:waiting").label).toContain("[unclaimed]");
+	expect(row("task:runner").label).toContain("[scheduler-managed]");
+	expect(row("task:queue").label).toContain("[awaiting queue]");
+	expect(row("task:adopted").label).toContain("[native adopted · native-17]");
+	for (const id of ["task:unknown", "task:lost-claim"]) {
+		expect(row(id).label).toContain("[attribution unavailable]");
+		expect(row(id).agent).toBeUndefined();
+	}
+	const native = unifiedPlan(local, undefined, "session", { placements: [] });
+	const layout = { measure: Bun.stringWidth, truncate: (s: string, w: number) => s.slice(0, w), wrap: (s: string) => [s] };
+	expect(planHud(native, 120, 14, false, false, layout, name => name)[0]?.text).toContain("[current session · no shared claim]");
+});
+
 test("review revocation and stale upstream evidence refresh the whole branch", () => {
 	const { snapshot, owners } = fixture();
 	const updated = { ...snapshot, tasks: snapshot.tasks.map(row => row.id === "approved"

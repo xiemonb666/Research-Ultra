@@ -6,13 +6,16 @@ import json
 import os
 import re
 import shutil
-import signal
 import sqlite3
 import subprocess
 import sys
 import time
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
+
+from gpu_telemetry import GPU_ID, MAX_AGE_S, admission_devices, age, collect_gpu
+from task_process import Child
+from task_schedule import GPU_LOAD, GPU_TELEMETRY, gpu_blocker
 
 RUNTIME_ENV = frozenset({
     "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC", "TEMP", "TMP", "TMPDIR",
@@ -78,20 +81,11 @@ def declared(root, names, must_exist):
 
 
 @contextmanager
-def gpu_lease(device):
-    if device is None:
-        yield
-        return
-    # An installed release snapshot and its live profile share the old runner's lock.
-    module = Path(__file__).resolve().parent
-    release = module.parents[2]
-    if release.parent.name == "versions" and (release / "integrity.json").is_file():
-        module = release.parent.parent / "omp" / "agent" / "research-ultra"
-    leases = module / "leases"
-    if leases.resolve() != leases or leases.is_junction():
+def exclusive_lease(folder, name):
+    if folder.resolve() != folder or folder.is_junction():
         raise RunError("GPU lease directory is redirected")
-    leases.mkdir(exist_ok=True)
-    lock_path = leases / f"gpu-{device}.sqlite"
+    folder.mkdir(exist_ok=True)
+    lock_path = folder / name
     if lock_path.resolve() != lock_path:
         raise RunError("GPU lease file is redirected")
     with closing(sqlite3.connect(lock_path, timeout=0)) as lock:
@@ -102,31 +96,54 @@ def gpu_lease(device):
         yield
 
 
+@contextmanager
+def gpu_lease(uuid, index):
+    if not GPU_ID.fullmatch(uuid) or type(index) is not int or not 0 <= index < 2**32:
+        raise RunError("GPU lease requires a valid physical UUID and driver index")
+    # An installed release snapshot and its live profile share the old runner's lock.
+    module = Path(__file__).resolve().parent
+    release = module.parents[2]
+    if release.parent.name == "versions" and (release / "integrity.json").is_file():
+        module = release.parent.parent / "omp" / "agent" / "research-ultra"
+    # The on-disk file is not a reservation. The legacy index transaction also excludes older runners.
+    station = Path.home().resolve() / ".research-ultra-workstation"
+    with (exclusive_lease(station, uuid.lower() + ".sqlite"),
+          exclusive_lease(module / "leases", f"gpu-{index}.sqlite")):
+        yield
+
+
 def run_command(argv, cwd, env, timeout, stdout, stderr):
-    group = ({} if os.name == "nt" else {"start_new_session": True})
-    with subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                          stdout=stdout, stderr=stderr, **group) as child:
+    child = Child(argv, cwd, env, stdout, stderr)
+    deadline = time.monotonic() + timeout
+    try:
         try:
-            code = child.wait(timeout=timeout)
-            return code, "succeeded" if code == 0 else "failed", None
-        except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
-            status = "interrupted" if isinstance(exc, KeyboardInterrupt) else "timeout"
-            if os.name == "nt":
-                try:
-                    result = subprocess.run(["taskkill", "/PID", str(child.pid), "/T", "/F"],
-                                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
-                    cleanup = "taskkill-tree-requested" if result.returncode == 0 else "parent-only"
-                except (OSError, subprocess.TimeoutExpired):
-                    cleanup = "parent-only"
-                if child.poll() is None:
-                    child.kill()
-            else:
-                try:
-                    os.killpg(child.pid, signal.SIGKILL)
-                    cleanup = "process-group-killed"
-                except ProcessLookupError:
-                    cleanup = "process-group-already-exited"
-            return child.wait(), status, cleanup
+            while True:
+                code = child.proc.poll()
+                if child.drained():
+                    return code, "succeeded" if code == 0 else "failed", None
+                if code not in (None, 0):
+                    status = "failed"
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    status = "timeout"
+                    break
+                if code is not None:
+                    time.sleep(min(.02, remaining))
+                else:
+                    try:
+                        child.proc.wait(timeout=min(.1, remaining))
+                    except subprocess.TimeoutExpired:
+                        pass
+        except KeyboardInterrupt:
+            status = "interrupted"
+        except BaseException:
+            child.stop()
+            raise
+        drained = child.stop()
+        return child.proc.poll(), status if drained else "uncertain", "owned-tree-stopped" if drained else "unconfirmed"
+    finally:
+        child.close()
 
 
 def execute(args):
@@ -160,15 +177,30 @@ def execute(args):
         raise RunError("trusted executable not found or is a Windows shell script; call its interpreter explicitly")
     argv = [str(Path(executable).resolve()), *argv[1:]]
     env = {key: value for key, value in os.environ.items() if key.upper() in RUNTIME_ENV}
-    env.update(OMP_RESEARCH_SEED=str(args.seed), PYTHONHASHSEED=str(args.seed), PYTHONIOENCODING="utf-8",
-               CUDA_VISIBLE_DEVICES="" if args.gpu is None else str(args.gpu))
-    with gpu_lease(args.gpu):
+    env.update(OMP_RESEARCH_SEED=str(args.seed), PYTHONHASHSEED=str(args.seed), PYTHONIOENCODING="utf-8", CUDA_VISIBLE_DEVICES="")
+    with ExitStack() as leases:
+        gpu_uuid = None
+        frame = None
+        if args.gpu is not None:
+            gpu_uuid = next((uuid for uuid, device in admission_devices(collect_gpu()).items() if device["index"] == args.gpu), None)
+            if gpu_uuid is None:
+                raise RunError(GPU_TELEMETRY)
+            leases.enter_context(gpu_lease(gpu_uuid, args.gpu))
+            frame = collect_gpu(fresh=True)
+            device = admission_devices(frame).get(gpu_uuid)
+            if device is None or device["index"] != args.gpu:
+                raise RunError(GPU_TELEMETRY)
+            reason = gpu_blocker(device)
+            if reason or device["free_mib"] < 1:
+                raise RunError(reason or GPU_LOAD)
+            env["CUDA_VISIBLE_DEVICES"] = "GPU-" + gpu_uuid[4:]
         folder = out / args.id
         folder.mkdir(parents=True, exist_ok=False)
         spec_path = folder / "spec.json"
         atomic_json(spec_path, {
             "schema": 1, "id": args.id, "workspace": str(root), "head": head, "clean_before": True,
             "seed": args.seed, "timeout_seconds": args.timeout, "gpu": args.gpu, "argv": argv,
+            **({"gpu_uuid": gpu_uuid, "gpu_sample": frame["id"]} if gpu_uuid else {}),
             "input_sha256": input_hashes, "required_artifacts": sorted(outputs),
             "platform": sys.platform, "runner_python": sys.version.split()[0], "started_at_unix_ns": time.time_ns(),
         })
@@ -177,6 +209,8 @@ def execute(args):
         stdout_path, stderr_path = folder / "stdout.log", folder / "stderr.log"
         with stdout_path.open("xb") as stdout, stderr_path.open("xb") as stderr:
             try:
+                if frame is not None and age(frame) >= MAX_AGE_S:
+                    raise RunError(GPU_TELEMETRY)
                 code, status, cleanup = run_command(argv, root, env, args.timeout, stdout, stderr)
             except OSError:
                 code, status, cleanup = None, "launch_failed", None

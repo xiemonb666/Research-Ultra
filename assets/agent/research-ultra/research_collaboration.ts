@@ -13,6 +13,7 @@ import { hasPendingContextWork, installProjection, packetReceipt, stageOffload }
 import { inProject, projectDriver, projectRequest, type ProjectActor, type ProjectDriver } from "./research_project_client";
 import { installNetwork } from "./research_network_runtime";
 import { registerSharedTodo } from "./shared_todo_native";
+import { installAssets } from "./research_assets_runtime";
 
 const TEAM_ROLES: Record<string, true> = { "research-collaborator": true, "research-challenger": true };
 const TOOL = "research_project";
@@ -190,6 +191,7 @@ export default function projectTools(pi: ExtensionAPI) {
 	const { root, knowledge } = project;
 	registerSharedTodo(pi, project, actor);
 	installNetwork(pi, project, actor);
+	const govern = installAssets(pi, project, actor);
 	const projectionEnabled = process.env.OMP_RU_CONTEXT_OFFLOAD === "1";
 	const waiting = new Set<string>();
 	const reply = (body: unknown, failed = false) => ({ content: [{ type: "text" as const, text: JSON.stringify(body) }], isError: failed });
@@ -235,6 +237,7 @@ export default function projectTools(pi: ExtensionAPI) {
 		try {
 			signal?.throwIfAborted();
 			if (!await inProject(project, ctx)) return reply({ error: "Session is outside the bound checkout." }, true);
+			await govern?.(ctx, origin, action, data, callId, signal);
 			if (action === "wait") {
 				const { seconds = 60, ...query } = data;
 				if (typeof seconds !== "number" || !Number.isSafeInteger(seconds) || seconds < 0 || seconds > 86400) {
@@ -257,7 +260,7 @@ export default function projectTools(pi: ExtensionAPI) {
 				const targets = data.targets;
 				if (origin.role !== "main" || !Array.isArray(targets) || !targets.length ||
 					!targets.every(id => typeof id === "string")) return reply({ error: "Select approved workflow targets from the main Agent." }, true);
-				const result = launchWave(ctx, targets, undefined, undefined, root);
+				const result = launchWave(ctx, targets, undefined, undefined, root, { wait: true });
 				return reply(result, result.state === "unavailable" || result.state === "refused");
 			}
 			if (action === "advance") {
@@ -371,7 +374,8 @@ export default function projectTools(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: TOOL, label: "Shared research Todo and team", approval: "write", loadMode: "essential", strict: false,
 		description: [
-			"Handle simple tasks directly. For complex research with separable or competing questions, form a team autonomously. Use join {} to create or join the shared Todo, then delegate distinct Todo items through native task in the same checkout. Choose research-collaborator (Sol MAX) or research-challenger (Astra MAX). Recurse only for a distinct unresolved question. Use research-falsifier for strict blind review.",
+			"Use the Research Ultra workstation queue for new local experiments, including a single CPU or GPU run. The owning main Agent submits the plan and records existing approval with the tasks CLI, uses run {targets:[...]} to dispatch approved IDs, and continues on native completion. Subagents hand their plan or approved task IDs to the main Agent for dispatch.",
+			"Handle read-only work directly. For complex research with separable or competing questions, form a team autonomously. Use join {} to create or join the shared Todo, then delegate distinct Todo items through native task in the same checkout. Choose research-collaborator (Sol MAX) or research-challenger (Astra MAX). Recurse only for a distinct unresolved question. Use research-falsifier for strict blind review.",
 			'Use {"operation":"define","data":{"tasks":[...]}} to declare 1–12 tasks atomically. Each task requires id and work. Put the full assignment in work as Markdown (1–16,384 Unicode characters), even when supplying spec.goal. Optional fields are title, parent, deps, evidence, spec, phase, group, and replication. Use spec {context?,goal?,constraints?,deliverables?,acceptance?} for sections up to 4,096 characters each. Use a replication label only for a genuinely independent check.',
 			"parent is a task ID in the ledger or this batch and only establishes hierarchy. group:true marks a non-claimable stage with neither dependencies nor evidence. deps:[{task,require}] sets work gates on existing or same-batch non-group tasks: execution for successful completion, acceptance/evidence/decision/authorization for the corresponding attestation, receipt for a declared receipt, or artifact with path for a declared output. evidence:[[id,version]] binds exact current records and their required sources.",
 			...(process.env.OMP_RU_NETWORK_DB ? ["When an addressed research_network inbox message directly informs a new task, set fromNetwork to its exact integer message ID on that task. Original evidence and local independent acceptance keep their separate gates."] : []),

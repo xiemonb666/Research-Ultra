@@ -72,6 +72,8 @@ def main(argv):
         subprocess.Popen([sys.executable, "-B", __file__, "late", target], stdin=subprocess.DEVNULL)
         if params:
             time.sleep(float(params[0]))
+        if len(params) > 1:
+            return int(params[1])
     elif op == "late":
         time.sleep(1.6)
         out.write_text("escaped", encoding="ascii")
@@ -79,6 +81,12 @@ def main(argv):
         gpu_memset(target)
     elif op == "env":
         out.write_text(str(sorted(k for k in os.environ if k.startswith("PIXEL_"))), encoding="ascii")
+    elif op == "barrier":
+        emit(phase="processing", progress={"done": 3, "total": 8, "unit": "records"},
+             metrics={"throughput": {"value": 4.5, "unit": "records/s"}})
+        while not Path("release").is_file():
+            time.sleep(.04)
+        out.write_text("released", encoding="ascii")
     else:
         raise ValueError(op)
     return 0

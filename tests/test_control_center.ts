@@ -10,6 +10,7 @@ import { HardwareMonitor } from "../assets/agent/research-ultra/control_center_h
 import { journalProjection } from "../assets/agent/research-ultra/control_center_journal";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent";
 import { gpuSection, type GpuView } from "../assets/agent/research-ultra/control_center_gpu";
+import { queueBrowser } from "../assets/agent/research-ultra/control_center_queue";
 import { eventText, readLanguage, saveLanguage, setLanguage, term, tr } from "../assets/agent/research-ultra/control_center_i18n";
 import { linkedProjects, projectScope } from "../assets/agent/research-ultra/control_center_scope";
 import { mechanismBrowser } from "../assets/agent/research-ultra/control_center_mechanisms";
@@ -340,10 +341,47 @@ test("GPU cards keep measured zero and visible PIDs while marking stale or unkno
 		queries: { device: { state: "ok" }, compute: { state: "partial", exit_code: 0 } } },
 		gpus: { "gpu-example": { index: 0, name: "NVIDIA GPU", driver_model: "WDDM", driver_version: "621.24", pstate: "P0",
 			busy_pct: 0, used_mib: null, total_mib: 49140, free_mib: 39158, temperature_c: 46, watts: 344, power_limit_w: 450,
-			processes: [{ pid: 3040, used_mib: null, memory_state: "unavailable" }] } } };
-	const output = gpuSection({ state: "ready", value: sample }, now).rows.map(r => r.text).join("\n");
+			processes: [{ pid: 3040, used_mib: null, memory_state: "unavailable" }, { pid: 3041, used_mib: null, memory_state: "unavailable" }] } } };
+	const rows = gpuSection({ state: "ready", value: sample }, now).rows.map(r => r.text);
+	const output = rows.join("\n");
 	expect(output).toContain("STALE");
 	expect(output).toContain("0% busy · —/49140 MiB used");
-	expect(output).toContain("PID 3040 · VRAM N/A");
+	expect(output.match(/WDDM/g)).toHaveLength(1);
+	expect(rows).toContain("WDDM 621.24 · per-process VRAM unavailable");
+	expect(rows).toContain("PID 3040");
+	expect(rows).toContain("PID 3041");
+	expect(output).toContain("39158 MiB free");
 	expect(output).toContain("not verified empty");
+
+	const device = sample.gpus["gpu-example"]!;
+	device.processes!.push({ pid: 3042, used_mib: 0, memory_state: "ok" });
+	const mixed = gpuSection({ state: "ready", value: sample }, now).rows.map(r => r.text);
+	expect(mixed).toContain("WDDM 621.24 · per-process VRAM unavailable for some PIDs");
+	expect(mixed).toContain("PID 3042 · 0 MiB VRAM");
+	device.driver_model = "TCC";
+	const other = gpuSection({ state: "ready", value: sample }, now).rows.map(r => r.text);
+	expect(other).toContain("PID 3040 · VRAM N/A");
+	expect(other.some(line => line.includes("WDDM"))).toBe(false);
+});
+
+test("an empty managed queue shows live local GPU processes once per PID", () => {
+	setLanguage("zh-CN");
+	const device: GpuView["gpus"][string] = { index: 0, name: "NVIDIA GPU", driver_model: "WDDM", driver_version: null, pstate: null,
+		busy_pct: 98, used_mib: 8000, total_mib: 16000, free_mib: 8000, temperature_c: null, watts: null, power_limit_w: null,
+		processes: [{ pid: 3040, used_mib: null, memory_state: "unavailable" }] };
+	const sample: GpuView = { gpu_sample: { schema: 1, source: "nvidia-smi", id: "fixture", started_at: now / 1000, max_age_s: 4,
+		queries: { device: { state: "ok" }, compute: { state: "ok" } } },
+		gpus: { "gpu-first": device, "gpu-second": { ...device, index: 1 } } };
+	const output = (at: number) => queueBrowser({ state: "ready", value: { schema: 1, waves: [] } }, at,
+		{ title: "Host", rows: [] }, { state: "ready", value: sample }).sections[0]!.rows.map(row => row.text);
+	expect(output(now)).toContain("托管批次 · 0 运行 · 0 待派发 · 0 待核对");
+	expect(output(now)).toContain("本机 NVIDIA GPU 计算进程 1 · g 硬件");
+	device.processes!.push({ pid: 17640, used_mib: null, memory_state: "unavailable", state: "idle_context" });
+	expect(output(now)).toContain("本机 NVIDIA GPU 计算进程 1 · 桌面上下文 1 · g 硬件");
+	const rendered = gpuSection({ state: "ready", value: sample }, now).rows.map(row => row.text);
+	expect(rendered).toContain("PID 17640 · 已核实空闲的桌面上下文");
+	device.processes!.pop();
+	expect(output(now + 4_000)).toContain("本机 NVIDIA GPU 计算进程 采样已过期 · g 硬件");
+	sample.gpu_sample.queries.compute.state = "partial";
+	expect(output(now)).toContain("本机 NVIDIA GPU 计算进程 ≥1（采样不全） · g 硬件");
 });

@@ -211,8 +211,9 @@ def compare_live_gpu(terminal, manager, cwd, env, home, tools, pid, screens):
     terminal.type("r")
     terminal.see(f"#{sid}", timeout=3)
     mib = process["used_mib"]
-    memory_label = "VRAM N/A" if mib is None else f"{mib:g} MiB VRAM"
-    terminal.see(f"PID {pid} · {memory_label}")
+    terminal.see(f"PID {pid}" if mib is None else f"PID {pid} · {mib:g} MiB VRAM")
+    if mib is None and row["driver_model"] == "WDDM":
+        terminal.see("per-process VRAM unavailable")
     terminal.see(f"{row['busy_pct']:g}% busy · {row['used_mib']:g}/{row['total_mib']:g} MiB used")
 
     # Feed that exact unmodified observation into the real admission policy, without a plan or dispatch.
@@ -225,7 +226,7 @@ def compare_live_gpu(terminal, manager, cwd, env, home, tools, pid, screens):
             frame = next(f for (text,) in db.execute("SELECT frame FROM samples") if (f := json.loads(text))["id"] == sid)
         devices = admission_devices(frame)
         key = uuid.lower()
-        assert pid in devices[key]["compute_pids"], devices
+        assert any(p["pid"] == pid and p["state"] == "compute" for p in devices[key]["processes"]), devices
         request = {"resources": {"cpu": 1, "ram_mib": 64}, "gpu": {"devices": [key], "count": 1, "slots": 1, "vram_mib": 64, "shared": False}}
         caps = {"limits": request["resources"], "gpus": {key: {"slots": 1, "vram_mib": 128}}}
         allocation, reason, _ = Supply(caps, snapshot["host"], devices, []).choose(request)
@@ -423,7 +424,7 @@ def main():
             assert "unsent draft" not in terminal.visible
             terminal.see("Context budget")
             terminal.type("\x1b[120;3:2u\x1b[D")
-            terminal.see("CPU · host")
+            terminal.see("RKG · Research knowledge graph")
             terminal.type("\x1b[C")
             terminal.see("Context budget")
             terminal.type("\x1b[C")
@@ -467,8 +468,8 @@ def main():
             terminal.type("\x7f\x1b[C\x1b[120;3u")
             terminal.wait(lambda: terminal.screen.alternate and "CONTROL CENTER" in terminal.visible, "CSI-u Alt+X opens")
             terminal.type("4")
-            terminal.see("Background jobs · /jobs")
-            terminal.wait(lambda: any("Background jobs · /jobs" in line and "│" in line and "Project queue" in line
+            terminal.see("Session jobs · /jobs")
+            terminal.wait(lambda: any("Session jobs · /jobs" in line and "│" in line and "Project queue" in line
                                       for line in terminal.screen.display), "Work shows jobs and project queue side by side")
             terminal.see("train  [queued]")
             if args.gpu_pid:
@@ -519,13 +520,13 @@ def main():
             terminal.type("v")
             terminal.wait(lambda: "Esc close" in terminal.screen.display[-1], "exit hint stays at the bottom in 28 columns")
             terminal.type("4")
-            terminal.wait(lambda: "Background jobs · /jobs" in terminal.visible and "Project queue" in terminal.visible
+            terminal.wait(lambda: "Session jobs · /jobs" in terminal.visible and "Project queue" in terminal.visible
                           and "│" not in terminal.visible, "narrow Work stacks jobs and queue")
             terminal.type("\x1b[6~")
-            terminal.wait(lambda: "Background jobs · /jobs" not in terminal.visible
+            terminal.wait(lambda: "Session jobs · /jobs" not in terminal.visible
                           and "Esc close" in terminal.screen.display[-1], "page scroll keeps the footer visible")
             terminal.type("\x1b[H")
-            terminal.see("Background jobs · /jobs")
+            terminal.see("Session jobs · /jobs")
             if args.screens:
                 capture(terminal, args.screens / "control-center-narrow.png")
             terminal.type("?")
@@ -647,6 +648,7 @@ def main():
             if args.screens:
                 capture(terminal, args.screens / "control-center-shared-todo-native.png")
             terminal.type("/research communication\r")
+            terminal.see("Project mailbox graph")
             terminal.wait(lambda: "0-Calibrate" in terminal.visible and "0.0-Challenge" in terminal.visible
                           and "193 mm Δ control" in terminal.visible
                           and "evidence request" in terminal.visible.casefold().replace("_", " "),
@@ -694,7 +696,7 @@ def main():
                 capture(collision, args.screens / "control-center-empty-activity.png")
             collision.type("h")
             collision.see("No project task ledger")
-            collision.see("No authorized development Lab selected")
+            collision.see("Optional · no Development Lab selected")
             assert not (empty / ".ru-tasks").exists() and not (empty / "research/lab.dev.sqlite").exists()
             collision.type("q")
             collision.wait(lambda: not collision.screen.alternate, "q closes the dashboard when Alt+X is reserved")

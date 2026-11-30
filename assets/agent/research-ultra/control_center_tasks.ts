@@ -84,7 +84,7 @@ const amount = (n: number) => Intl.NumberFormat("en", { maximumSignificantDigits
 const quant = (o: Record<string, number>) => Object.entries(o).map(([name, n]) => `${text(name)} ${amount(n)}`).join(" · ");
 const section = (title: string, ...rows: (string | Row)[]): Section => ({ title, rows: rows.map(x => typeof x === "string" ? { text: x } : x) });
 
-function progress(task: TaskRow) {
+function progress(task: Pick<TaskRow, "telemetry">) {
 	const p = task.telemetry?.progress;
 	if (!p) return tr("No declared progress");
 	if (p.total === null) return tr`${amount(p.done)} ${text(p.unit)} · total unknown`;
@@ -96,6 +96,21 @@ function progress(task: TaskRow) {
 function trend(values: number[]) {
 	const low = Math.min(...values), high = Math.max(...values);
 	return values.map(n => low === high ? "▄" : "▁▂▃▄▅▆▇█"[Math.round(7 * (n - low) / (high - low))]).join("");
+}
+
+export function progressRows(task: Pick<TaskRow, "state" | "telemetry" | "usage">, now: number, stale: boolean, compact = false): Row[] {
+	const data = task.telemetry;
+	const live = task.state === "running";
+	const silent = live && data?.last_event != null && now / 1000 - data.last_event >= 15;
+	const rows: Row[] = [];
+	if (data || live) rows.push({ text: `${data?.phase ? `${text(data.phase)} · ` : ""}${progress(task)}`, tone: stale || silent ? "dim" : undefined });
+	if (compact) return rows;
+	if (live && !stale && !silent && data?.progress?.eta_s != null) rows.push({ text: tr`Estimated remaining: ${time(data.progress.eta_s)} (observed pace)` });
+	if (data?.last_event != null) rows.push({ text: tr`Last event ${time(now / 1000 - data.last_event)} ago${data.invalid || data.skipped_windows ? tr`  ·  ${data.invalid} invalid / ${data.skipped_windows} skipped windows` : ""}`, tone: silent ? "warning" : "dim" });
+	if (task.usage?.cpu_s != null) rows.push({ text: tr`Owned tree: ${amount(task.usage.cpu_s)} CPU-s${task.usage.peak_commit_mib != null ? tr`  ·  ${amount(task.usage.peak_commit_mib)} MiB peak committed` : ""}${live && !stale && task.usage.cpu_pct_one_core != null ? tr`  ·  ${task.usage.cpu_pct_one_core}% of one CPU` : ""}` });
+	for (const [name, metric] of Object.entries(data?.metrics ?? {})) rows.push({ text: `${text(name)}  ${amount(metric.value)} ${text(metric.unit)}  ${trend(metric.trend)}`, tone: stale || silent ? "dim" : undefined });
+	for (const alert of data?.alerts ?? []) rows.push({ text: `${term(text(alert.level))}: ${text(alert.code)}`, tone: "warning" });
+	return rows;
 }
 
 export function taskBadge(view: TaskSnapshot | undefined) {

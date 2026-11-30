@@ -9,8 +9,9 @@ import { nativeEvidence } from "./control_center_native";
 import { researchEvidence } from "./control_center_research";
 import { linkedProjects, projectScope } from "./control_center_scope";
 import { knowledgeEvidence } from "./control_center_knowledge";
+import type { QueueSnapshot, QueueWave } from "./control_center_queue";
 
-export type DiskKind = "history" | "requests" | "lab" | "operations" | "project" | "memory" | "ledger" | "tasks" | "scope" | "research" | "native" | "linked" | "knowledge";
+export type DiskKind = "history" | "requests" | "lab" | "operations" | "project" | "memory" | "ledger" | "tasks" | "scope" | "research" | "native" | "linked" | "knowledge" | "queue";
 export interface DiskRequest { id: number; kind: DiskKind; path: string; now: number; scope?: string; rootFile?: string; session?: string }
 
 let observed: { path: string; inode: bigint; db: Database; version?: number } | undefined;
@@ -47,6 +48,23 @@ async function tasks(path: string) {
 	return { state: "ready", value: snapshot };
 }
 
+async function workstationQueue(path: string) {
+	if (!(await lstat(path)).isFile() || await realpath(path) !== path) return { state: "unavailable" };
+	const db = new Database(path, { readonly: true, create: false });
+	try {
+		db.exec("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=100");
+		const version = db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version;
+		if (version === 0) return { state: "unset" };
+		if (version !== 1) return { state: "unavailable" };
+		const rows = db.query<Omit<QueueWave, "data"> & { data: string }, []>(`SELECT * FROM waves
+			WHERE state IN ('waiting','running','fenced') OR id IN (SELECT id FROM waves WHERE state IN ('finished','withdrawn') ORDER BY at DESC LIMIT 12)
+			ORDER BY CASE WHEN state IN ('waiting','running') THEN 0 WHEN state='fenced' THEN 1 ELSE 2 END,
+			CASE WHEN state IN ('waiting','running') THEN position END, at DESC, id LIMIT 96`).all();
+		const waves = rows.map(row => ({ ...row, data: JSON.parse(row.data) }));
+		return { state: "ready", value: { schema: 1, waves } satisfies QueueSnapshot };
+	} finally { db.close(); }
+}
+
 self.onmessage = async ({ data }: MessageEvent<DiskRequest>) => {
 	const { id, kind, path, now, scope, rootFile, session } = data;
 	try {
@@ -65,6 +83,7 @@ self.onmessage = async ({ data }: MessageEvent<DiskRequest>) => {
 			case "native": value = scope ? await nativeEvidence(path, scope, now, rootFile) : { state: "unset" }; break;
 			case "linked": value = await linkedProjects(path, scope); break;
 			case "knowledge": value = scope ? await knowledgeEvidence(path, scope) : { state: "unset" }; break;
+			case "queue": value = await workstationQueue(path); break;
 		}
 		self.postMessage({ id, value });
 	} catch (error) {

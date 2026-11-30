@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Research Ultra · Asset Workbench</title>
+  <link rel="stylesheet" href="/assets_workbench.css">
+  <script src="/assets_workbench.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#workspace">Skip to workspace</a>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="#workspace">
+        <svg viewBox="0 0 28 28" aria-hidden="true"><path d="M14 3 25 9v10l-11 6L3 19V9Z"/><path d="m3 9 11 6 11-6M14 15v10M8.5 6l11 6v4"/></svg>
+        <span>Research Ultra<span class="brand-subtitle">Asset Workbench</span></span>
+      </a>
+      <nav class="primary-nav" aria-label="Research assets">
+        <button id="tab-principles" type="button" data-tab="rpg" aria-current="page">Principles</button>
+        <button id="tab-knowledge" type="button" data-tab="rkg">Knowledge</button>
+      </nav>
+      <div class="session-tools">
+        <span id="project-label" class="project-label"></span>
+        <button id="data-tools" class="top-button" type="button" disabled>Data tools</button>
+        <button id="stop-session" class="top-button" type="button" disabled>End session</button>
+      </div>
+    </div>
+  </header>
+  <main id="workspace" tabindex="-1" aria-busy="true">
+    <p class="initial-status">Connecting to the local workbench…</p>
+  </main>
+  <div id="announcement" class="announcement" role="status" aria-live="polite" hidden></div>
+  <dialog id="dialog" aria-labelledby="dialog-title">
+    <div class="dialog-head">
+      <h2 id="dialog-title"></h2>
+      <button id="close-dialog" type="button" class="button quiet" aria-label="Close dialog">Close</button>
+    </div>
+    <div id="dialog-content" class="dialog-content"></div>
+  </dialog>
+  <noscript><p>This local workbench requires JavaScript to access the research assets service.</p></noscript>
+</body>
+</html>

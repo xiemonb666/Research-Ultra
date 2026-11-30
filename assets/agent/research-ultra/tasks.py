@@ -16,7 +16,7 @@ from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 
 from run import gpu_lease, sha256
-from gpu_telemetry import MAX_AGE_S, admission_devices, age as gpu_age, collect_gpu, public as gpu_public
+from gpu_telemetry import MAX_AGE_S, REUSE_S, admission_devices, age as gpu_age, collect_gpu, public as gpu_public
 from harness_operations import read_snapshot, settle_wave, status as harness_status
 from harness_trials import Trials
 import research_blind as blind
@@ -31,9 +31,9 @@ from task_protocol import (ATTESTATIONS, COLLAB_KIND, COLLAB_SCOPE, SCHEMA, Stor
                            clean_label, gate_reason, ident, input_error, json_text, keys, project_file, receipt_seal, require,
                            safe_env, wall)
 from task_schedule import Supply, measured_profiles, order, paths
+from workstation_queue import Workstation, change_queue, external_reservation, queue_recover, queue_status, transaction
 
 RUN_TICK = .6
-DEVICE_TTL = 2.0
 FINISHED = {"succeeded", "failed", "timeout", "interrupted", "uncertain", "invalid_evidence", "launch_failed"}
 
 
@@ -66,10 +66,13 @@ def host_authority():
         yield marker
 
 
-def recover(store, marker):
-    require(marker.is_file(), "there is no outstanding workstation owner")
-    owner = json.loads(marker.read_bytes())
-    require(Path(owner["project"]) == store.project, "recover from the project recorded as workstation owner")
+def recover(store, marker=None):
+    if marker is not None:
+        require(marker.is_file(), "there is no outstanding workstation owner")
+        owner = json.loads(marker.read_bytes())
+        if owner == {"queue": 1}:
+            return queue_recover(store, marker, recover)
+        require(Path(owner["project"]) == store.project, "recover from the project recorded as workstation owner")
     with store.tx():
         current = store.tasks()
         now = wall()
@@ -80,7 +83,8 @@ def recover(store, marker):
             event = store.event(name, "recovered_without_replay")
             record_notice(store, event)
         store.set("supervisor", {"state": "recovered", "at": now})
-    marker.unlink()
+    if marker is not None:
+        marker.unlink()
     return names
 
 
@@ -127,9 +131,9 @@ class Attempt:
         with self.lock:
             return self.live
 
-    def own_pid(self, pid):
+    def own_pid(self, pid, created):
         with self.lock:
-            return self.child is not None and self.child.own_pid(pid)
+            return self.child is not None and self.child.own_pid(pid, created)
 
     def work(self):
         spec = self.spec
@@ -167,11 +171,19 @@ class Attempt:
                 operation = "claiming final authorization"
                 with store.tx():
                     current = store.tasks()
+                    reservation = current.get(self.name)
+                    if (not reservation or reservation["digest"] != self.row["digest"] or reservation["state"] != "running"
+                            or reservation["allocation"] != self.allocation):
+                        return "invalid_evidence", "task identity or reservation changed before dispatch", result
                     fresh, changed = bindings(store, self.row, current, store.gates())
-                    if not current[self.name]["approved"]:
+                    if not reservation["approved"]:
                         return "interrupted", "approval withdrawn before dispatch", result
                     if changed or fresh != recorded:
                         return "invalid_evidence", changed or "dependency version changed during admission", result
+                    if self.allocation.get("science_protocol"):
+                        _, blocker = Discovery(store).admission(reservation, verify_governance=True)
+                        if blocker:
+                            return "invalid_evidence", blocker, result
                     if self.stopping.is_set():
                         return "interrupted", "stopped before launch", result
                     if frame is not None and gpu_age(frame) >= MAX_AGE_S:
@@ -210,6 +222,10 @@ class Attempt:
                 if child.drained():
                     state = "succeeded" if code == 0 else "failed"
                     reason = None if code == 0 else "process exited non-zero"
+                    break
+                if code not in (None, 0):
+                    drained = child.stop()
+                    state, reason = "failed", "process exited non-zero"
                     break
                 events.read()
                 usage = child.sample()
@@ -308,7 +324,9 @@ def view(store, *, host=None, gpu_frame=None, attempts=None, chain=None, now=Non
                          **extra})
     observation = store.setting("observation") or {}
     if host is not None:
-        observation = {"at": now, "host": host, **gpu_public(gpu_frame), "critical_path": chain}
+        def owns(uuid, pid, created):
+            return any(uuid in attempt.allocation["gpus"] and attempt.own_pid(pid, created) for attempt in (attempts or {}).values())
+        observation = {"at": now, "host": host, **gpu_public(gpu_frame, owns=owns), "critical_path": chain}
     job_rows.sort(key=lambda row: (0 if row["state"] in ("running", "external", "claimed") else 1 if row["state"] == "queued" else 2,
                                    -(row["stopped"] or 0), row["created"]))
     snapshot = {"schema": SCHEMA, "at": wall(), "scheduler": store.setting("supervisor"), "observation": observation,
@@ -343,14 +361,16 @@ def publish(store, **opts):
 
 
 class Scheduler:
-    def __init__(self, store, marker, policy, wait, targets, *, advance=None):
+    def __init__(self, store, marker, policy, wait, targets, *, advance=None, strict_gpu=False):
         self.store, self.marker, self.policy, self.wait, self.targets = store, marker, policy, wait, targets
         self.advance = advance
+        self.strict_gpu = strict_gpu
         self.selection = None
         self.caps = store.setting("capacity")
         require(self.caps is not None, "register a plan before running it")
         self.host = host_capacity()
-        self.gpu_frame, self.gpu_at = None, 0.
+        self.gpu_frame, self.gpu_at, self.gpu_release_at = None, 0., 0.
+        self.foreign_gpus, self.gpu_refresh = set(), set()
         self.active, self.leases = {}, {}
         self.stop = threading.Event()
         self.wake = threading.Event()
@@ -360,17 +380,33 @@ class Scheduler:
         self.audit = {"passes": 0, "admission_s": 0., "view_s": 0., "admitted": 0}
         self.settled = {}
         self.reasons = {}
+        self.station = None
+        self.pending = {}
+        self.station_fenced = False
+        self.native = clean_label(os.environ.get("OMP_RU_NATIVE_JOB")) or None
 
-    def owner_pid(self, uuid, pid):
-        return any(uuid in a.allocation["gpus"] and a.own_pid(pid) for a, _ in self.active.values())
+    def owner_pid(self, uuid, pid, created):
+        return any(uuid in a.allocation["gpus"] and a.own_pid(pid, created) for a, _ in self.active.values())
+
+    def observe_gpu(self, frame):
+        stamp = frame["started_mono"]
+        if stamp >= self.gpu_release_at and stamp >= self.gpu_at:
+            self.gpu_frame, self.gpu_at = frame, stamp
+            self.gpu_refresh.clear()
+
+    def refresh_gpu(self, devices):
+        self.gpu_refresh.update(devices)
+        self.gpu_release_at = time.monotonic()
+        self.gpu_frame, self.gpu_at = None, 0.
+        self.wake.set()
 
     def gpu_gate(self, spec, allocated, prior):
         # Freeze the other reservations; a worker only reads the corresponding owned process handles.
         attempts = tuple(a for a, _ in self.active.values() if a.allocation["gpus"].keys() & allocated.keys())
         reservations = tuple(prior)
 
-        def owns(uuid, pid):
-            return any(uuid in a.allocation["gpus"] and a.own_pid(pid) for a in attempts)
+        def owns(uuid, pid, created):
+            return any(uuid in a.allocation["gpus"] and a.own_pid(pid, created) for a in attempts)
 
         def check():
             frame = collect_gpu(fresh=True)
@@ -382,66 +418,77 @@ class Scheduler:
 
         return check
 
-    def claim(self, row, allocation, pool, prior):
-        store, name = self.store, row["id"]
+    def claim(self, row, spec, allocation, pool, prior):
         leases = {}
-        try:
-            for uuid, device in allocation["gpus"].items():
-                if uuid in self.leases:
-                    continue
-                lease = gpu_lease(device["index"])
-                lease.__enter__()
-                leases[uuid] = lease
-        except (OSError, ValueError, sqlite3.Error):
-            for lease in leases.values():
-                lease.__exit__(None, None, None)
-            return "GPU is leased by another trusted runner"
-        try:
-            if not self.armed:
-                atomic(self.marker, {"project": str(store.project), "pid": os.getpid(), "at": wall()}, durable=True)
-                self.armed = True
-            with store.tx():
-                agent_slots = allocation["resources"].get("agent", 0)
-                if agent_slots and store.agent_slots_in_use() + agent_slots > self.caps["limits"]["agent"]:
-                    return "project Agent slots were reserved before dispatch"
-                if store.shared_tasks and store.db.execute("SELECT 1 FROM ru_skb_tasks WHERE task=?", (name,)).fetchone():
-                    _, stale = bindings(store, row, store.tasks(), store.gates(), verify=True)
-                    if stale:
-                        return stale
-                discovery = Discovery(store)
-                if discovery.ready():
-                    science, reason = discovery.admission(row)
-                    if reason:
-                        return reason
-                    if science:
-                        allocation["science_protocol"] = science
-                if self.selection is not None:
-                    allocation["research_step"] = self.selection
-                changed = store.db.execute("UPDATE tasks SET state='running',ready=?,reason=NULL,allocation=? WHERE id=? AND state='queued' AND approved=1",
-                                           (row["ready"], json_text(allocation), name)).rowcount
-                if changed != 1:
-                    return "approval or queue state changed"
-                store.event(name, "admitted", {"policy": self.policy, "allocation": allocation,
-                                               "wait_s": round(wall() - row["ready"], 4),
-                                               "native_job": clean_label(os.environ.get("OMP_RU_NATIVE_JOB")) or None})
-                if self.selection is not None:
-                    kind = self.advance["kind"]
-                    store.event(name, f"{kind}_step_selected", self.selection)
-            self.leases.update(leases)
-            leases.clear()
-            for ongoing, _ in self.active.values():
-                ongoing.overlap = True
-            gate = self.gpu_gate(row["spec"], allocation["gpus"], prior) if allocation["gpus"] else None
-            attempt = Attempt(store, row, allocation, any(item["gpus"] or "cpu" in item["resources"] for item in prior),
-                              self.stop, gate, advance=self.advance)
-            future = pool.submit(attempt.work)
-            future.add_done_callback(lambda _: self.wake.set())
-            self.active[name] = attempt, future
-            self.audit["admitted"] += 1
-        finally:
-            for lease in leases.values():
-                lease.__exit__(None, None, None)
+        with ExitStack() as acquired:
+            try:
+                for uuid, device in allocation["gpus"].items():
+                    index = device["index"]
+                    if uuid in self.leases:
+                        if self.leases[uuid][0] != index:
+                            return "GPU device index changed while leased"
+                        continue
+                    lease = gpu_lease(uuid, index)
+                    acquired.enter_context(lease)
+                    leases[uuid] = index, lease
+            except (OSError, ValueError, sqlite3.Error):
+                return "GPU is leased by another trusted runner or its lock is unavailable"
+            return self.claim_leased(row, spec, allocation, pool, prior, leases, acquired)
+
+    def claim_leased(self, row, spec, allocation, pool, prior, leases, acquired):
+        store, name = self.store, row["id"]
+        if not self.armed and self.station is None:
+            atomic(self.marker, {"project": str(store.project), "pid": os.getpid(), "at": wall()}, durable=True)
+            self.armed = True
+        with store.tx():
+            agent_slots = allocation["resources"].get("agent", 0)
+            if agent_slots and store.agent_slots_in_use() + agent_slots > self.caps["limits"]["agent"]:
+                return "project Agent slots were reserved before dispatch"
+            if store.shared_tasks and store.db.execute("SELECT 1 FROM ru_skb_tasks WHERE task=?", (name,)).fetchone():
+                _, stale = bindings(store, row, store.tasks(), store.gates(), verify=True)
+                if stale:
+                    return stale
+            discovery = Discovery(store)
+            if discovery.ready():
+                science, reason = discovery.admission(row, allocation=allocation)
+                if reason:
+                    return reason
+                if science:
+                    allocation["science_protocol"] = science
+            if self.selection is not None:
+                allocation["research_step"] = self.selection
+            if self.station:
+                allocation["workstation_job"] = self.station.ticket
+            if spec["gpu"] and spec["gpu"].get("strict"):
+                allocation["gpu_mode"] = "strict"
+            changed = store.db.execute("UPDATE tasks SET state='running',ready=?,reason=NULL,allocation=? WHERE id=? AND digest=? AND state='queued' AND approved=1",
+                                       (row["ready"], json_text(allocation), name, row["digest"])).rowcount
+            if changed != 1:
+                return "approval or queue state changed"
+            store.event(name, "admitted", {"policy": self.policy, "allocation": allocation,
+                                           "wait_s": round(wall() - row["ready"], 4),
+                                           "native_job": self.native, **({"workstation_job": self.station.ticket} if self.station else {})})
+            if self.selection is not None:
+                kind = self.advance["kind"]
+                store.event(name, f"{kind}_step_selected", self.selection)
+        self.leases.update(leases)
+        acquired.pop_all()  # The scheduler now owns these leases.
+        for ongoing, _ in self.active.values():
+            ongoing.overlap = True
+        gate = self.gpu_gate(spec, allocation["gpus"], prior) if allocation["gpus"] else None
+        attempt = Attempt(store, row, allocation, any(item["gpus"] or "cpu" in item["resources"] for item in prior),
+                          self.stop, gate, advance=self.advance)
+        if self.station:
+            self.pending[name] = attempt
+        else:
+            self.start_attempt(name, attempt, pool)
+        self.audit["admitted"] += 1
         return None
+
+    def start_attempt(self, name, attempt, pool):
+        future = pool.submit(attempt.work)
+        self.active[name] = attempt, future
+        future.add_done_callback(lambda _: self.wake.set())
 
 
     def collect(self):
@@ -467,10 +514,7 @@ class Scheduler:
                     # End this wave without selecting a replacement or retrying the reserved task.
                     self.advance_deferred = True
                     continue
-                frame = result["gpu_frame"]
-                if self.gpu_frame is None or frame["started_mono"] >= self.gpu_frame["started_mono"]:
-                    self.gpu_frame = frame
-                self.gpu_at = time.monotonic()
+                self.observe_gpu(result["gpu_frame"])
                 continue
             with store.tx():
                 if state == "succeeded":
@@ -484,11 +528,17 @@ class Scheduler:
             self.active.pop(name)
             if state == "uncertain":
                 self.stop.set()
+            elif attempt.started is not None and attempt.allocation["gpus"]:
+                self.refresh_gpu(attempt.allocation["gpus"])
+        if "uncertain" in self.settled.values():
+            return  # Publish the workstation fence before closing the last lease.
         in_use = {uuid for a, _ in self.active.values() for uuid in a.allocation["gpus"]}
         for uuid in self.leases.keys() - in_use:
-            self.leases.pop(uuid).__exit__(None, None, None)
+            self.leases.pop(uuid)[1].__exit__(None, None, None)
 
     def priority_scope(self, rows):
+        if self.station is not None:
+            return set(self.station.data["scope"])
         if self.advance is not None:
             return set(self.targets)
         if not self.targets:
@@ -513,7 +563,7 @@ class Scheduler:
         has_science = discovery.ready()
         ready, reasons = [], {}
         for name, row in rows.items():
-            if row["state"] != "queued":
+            if row["state"] != "queued" or self.station and name not in selected:
                 continue
             spec = row["spec"]
             if spec["kind"] == COLLAB_KIND:
@@ -529,30 +579,94 @@ class Scheduler:
             ready.append({**row, "ready": row["ready"] or now})
         ready.sort(key=lambda row: order(row, now, scores, chains, policy=self.policy))
         active = [r["allocation"] for r in rows.values() if r["state"] in ("running", "external", "claimed") and r["allocation"]]
+        foreign, ahead, fenced, present = self.station.competition() if self.station else ([], [], False, True)
+        self.station_fenced = fenced
+        if not present:
+            self.stop.set()
+            return None
+        foreign_gpus = {uuid for allocation in foreign for uuid in allocation["gpus"]}
+        released = self.foreign_gpus - foreign_gpus
+        self.foreign_gpus = foreign_gpus
+        if released and any(row["spec"]["gpu"] and released.intersection(row["spec"]["gpu"]["devices"]) for row in ready):
+            self.refresh_gpu(released)
         gpus = admission_devices(self.gpu_frame, monotonic=tick)
         measured = {uuid for uuid, device in gpus.items() if all(a.spawn_mono is not None and a.spawn_mono < device["sample_started"]
                     for a, _ in self.active.values() if uuid in a.allocation["gpus"])}
-        supply = Supply(self.caps, self.host, gpus, active, self.owner_pid, measured)
+        # Keep the existing rank during the post-release query. Strict jobs still need environmental proof.
+        supply = Supply(self.caps, self.host, gpus, active, self.owner_pid, measured, foreign_gpus | self.gpu_refresh)
+        machine_used = Counter()
+        for reservation in active + foreign:
+            machine_used.update(reservation["resources"])
+        machine_caps = {"cpu": self.host["cpu"], "ram_mib": self.host["ram_available_mib"]}
+        offers = []
+        owned = [attempt.allocation for attempt, _ in self.active.values()]
         protect = None
         started = 0
         for row in ready:
             spec, name = row["spec"], row["id"]
+            if self.strict_gpu and spec["gpu"]:
+                spec = {**spec, "gpu": {**spec["gpu"], "strict": True, "shared": False}}
             if self.stop.is_set() or (self.policy == "serial" and (self.active or started)):
                 reasons[name] = (row["ready"], "serial policy" if not self.stop.is_set() else "supervisor stopping")
                 continue
+            if fenced:
+                reasons[name] = (row["ready"], "workstation process ownership needs reconciliation")
+                continue
             allocation, reason, internal = supply.choose(spec, protect=protect)
+            if self.station:
+                eligible_gpu = {uuid for uuid, _ in supply.options(spec, static=True)}
+                requested = spec["resources"]
+                if allocation or internal:
+                    offers.append({"task": name, "resources": requested, "gpus": sorted(eligible_gpu)})
+                if allocation:
+                    for key, available in machine_caps.items():
+                        units = requested.get(key, 0)
+                        if units and available is not None and units > max(0, available - machine_used[key]):
+                            reason = f"workstation {key}: {units} requested, {max(0, available - machine_used[key])} unreserved"
+                            allocation, internal = None, bool(machine_used[key])
+                            break
+                if allocation:
+                    for project, prior_offers in ahead:
+                        if prior_offers is None:
+                            allocation, reason = None, "higher-ranked workstation job is planning its reservation"
+                            break
+                        for prior_offer in prior_offers:
+                            free = {key: max(0, cap - machine_used[key]) for key, cap in machine_caps.items() if cap is not None}
+                            if project == self.station.project:
+                                free = {key: min(supply.free(key), free.get(key, self.caps["limits"][key])) for key in requested}
+                            conflict = any(units > max(0, free[key] - prior_offer["resources"].get(key, 0))
+                                           for key, units in requested.items() if key in free and prior_offer["resources"].get(key, 0))
+                            if conflict or allocation["gpus"].keys() & set(prior_offer["gpus"]):
+                                allocation = None
+                                reason = f"workstation resources reserved for higher-ranked task {prior_offer['task']}"
+                                break
+                        if allocation is None:
+                            break
             if allocation:
-                reason = self.claim(row, allocation, pool, active)
+                reason = self.claim(row, spec, allocation, pool, active)
                 if reason is None:
                     supply.add(allocation)
                     active.append(allocation)
+                    if self.station:
+                        machine_used.update(allocation["resources"])
+                        owned.append(allocation)
+                        if offers and offers[-1]["task"] == name:
+                            offers.pop()
                     started += 1
                     continue
+                if self.station and offers and offers[-1]["task"] == name:
+                    offers.pop()
             reasons[name] = (row["ready"], reason)
             # The same transaction preserves queue age for work that did not start.
             if self.policy == "critical" and internal and protect is None:
                 resource, gpus = supply.protected(spec)
                 protect = (resource, gpus, name)
+        if self.station:
+            if offers:
+                next_task = offers[0]["task"]
+            else:
+                next_task = next((row["id"] for row in ready if row["id"] in reasons), next(iter(reasons), None))
+            self.station.reserve(offers[:1], owned, next_task)
         with store.tx():
             for name, (ready_at, reason) in reasons.items():
                 if rows[name]["reason"] != reason or rows[name]["ready"] != ready_at:
@@ -569,12 +683,15 @@ class Scheduler:
 
     def run(self):
         store = self.store
-        require(not self.marker.exists(), "previous owner unconfirmed; verify its processes, then recover the recorded project")
+        if self.station is None:
+            require(not self.marker.exists(), "previous owner unconfirmed; verify its processes, then recover the recorded project")
         initial = store.tasks()
-        require(not any(r["state"] in ("running", "uncertain") for r in initial.values()), "project needs process reconciliation")
+        if self.station is None:
+            require(not any(r["state"] in ("running", "uncertain") for r in initial.values()), "project needs process reconciliation")
         if self.advance is not None:
-            with read_snapshot(store):
-                self.selection = select_step(store, self.advance)
+            if self.selection is None:
+                with read_snapshot(store):
+                    self.selection = select_step(store, self.advance)
             self.audit["research_step"] = self.selection
             if self.selection["state"] != "selected":
                 return {"state": "quiescent", "counts": dict(Counter(row["state"] for row in initial.values())),
@@ -583,17 +700,19 @@ class Scheduler:
         runs = store.base / "runs"
         require(runs.resolve() == runs, "attempt directory is redirected")
         runs.mkdir(exist_ok=True)
-        review_scope = self.priority_scope(initial) if self.targets else None
+        review_scope = self.priority_scope(initial) if self.targets or self.station else None
         begun = time.monotonic()
-        native = clean_label(os.environ.get("OMP_RU_NATIVE_JOB")) or None
+        native = self.native
+        ownership = {"native_job": native, **({"workstation_job": self.station.ticket} if self.station else {})}
         with store.tx():
-            store.set("supervisor", {"state": "running", "at": wall(), "policy": self.policy, "native_job": native})
-            store.event(None, "supervisor_started", {"policy": self.policy, "targets": self.targets, "native_job": native})
+            store.set("supervisor", {"state": "running", "at": wall(), "policy": self.policy, **ownership})
+            store.event(None, "supervisor_started", {"policy": self.policy, "targets": self.targets, **ownership})
             start_seq = store.db.execute("SELECT max(seq) FROM events").fetchone()[0]
         cpu = min(self.caps["limits"]["cpu"], self.host["cpu"], 512)
         quiet_since = time.monotonic()
         chain = None
         gpu_future = None
+        failed_wave = False
         try:
             with ThreadPoolExecutor(max_workers=cpu + 1, thread_name_prefix="ru-owned") as pool:
                 try:
@@ -602,49 +721,67 @@ class Scheduler:
                         self.collect()
                         rows = store.tasks()
                         selected = self.priority_scope(rows)
-                        probe = any(r["spec"]["gpu"] and (r["state"] == "running" or r["state"] == "queued" and r["approved"]
-                                    and r["id"] in selected and r["spec"]["argv"] is not None) for r in rows.values())
+                        probe = any(r["spec"]["gpu"] and r["id"] in selected and (r["state"] == "running" or
+                                    r["state"] == "queued" and r["approved"] and r["spec"]["argv"] is not None) for r in rows.values())
                         now = time.monotonic()
                         if gpu_future and gpu_future.done():
                             sampled = gpu_future.result()
-                            if self.gpu_frame is None or sampled["started_mono"] >= self.gpu_frame["started_mono"]:
-                                self.gpu_frame = sampled
-                            self.gpu_at, gpu_future = now, None
-                        initial_gpu = probe and self.gpu_at == 0
-                        if probe and gpu_future is None and now - self.gpu_at >= DEVICE_TTL and not self.stop.is_set():
-                            gpu_future = pool.submit(collect_gpu)
+                            self.observe_gpu(sampled)
+                            gpu_future = None
+                        refresh = self.gpu_at < self.gpu_release_at
+                        initial_gpu = (probe or refresh) and self.gpu_at == 0
+                        if (probe or refresh) and gpu_future is None and now - self.gpu_at >= REUSE_S and (refresh or not self.stop.is_set()):
+                            gpu_future = pool.submit(collect_gpu, since=self.gpu_release_at)
                             gpu_future.add_done_callback(lambda _: self.wake.set())
                         self.host = host_capacity()
                         if not self.stop.is_set() and not self.advance_deferred:
-                            chain = self.admit(rows, pool)
+                            if self.station:
+                                with transaction(self.station.db):
+                                    chain = self.admit(store.tasks(), pool)
+                                for name, attempt in self.pending.items():
+                                    self.start_attempt(name, attempt, pool)
+                                self.pending.clear()
+                            else:
+                                chain = self.admit(rows, pool)
                         tick = time.monotonic()
                         publish(store, host=self.host, gpu_frame=self.gpu_frame, attempts={k: a for k, (a, _) in self.active.items()}, chain=chain, now=wall())
+                        if self.station and "uncertain" not in self.settled.values():
+                            rows = store.tasks()
+                            self.station.publish(rows, self.priority_scope(rows), {k: a for k, (a, _) in self.active.items()})
                         self.audit["view_s"] += time.monotonic() - tick
                         if self.active:
                             quiet_since = time.monotonic()
-                        elif (self.advance_deferred or self.stop.is_set() or not initial_gpu and
-                              (self.targets and all(rows[n]["state"] in FINISHED for n in self.targets) or time.monotonic() - quiet_since >= self.wait)):
+                        elif not self.gpu_refresh and (self.advance_deferred or self.stop.is_set() or self.station_fenced or not initial_gpu and (
+                              self.targets and all(rows[n]["state"] in FINISHED for n in self.targets) or
+                              self.wait is not None and time.monotonic() - quiet_since >= self.wait or
+                              self.wait is None and not any(rows[n]["state"] == "queued" for n in selected))):
                             break
                         self.wake.wait(RUN_TICK)
                 except BaseException:
+                    failed_wave = True
                     self.stop.set()
                     raise
         finally:
             self.collect()
-            uncertain = "uncertain" in self.settled.values()
-            status = "fenced" if uncertain else "interrupted" if self.stop.is_set() else "quiescent"
+            uncertain = "uncertain" in self.settled.values() or failed_wave and bool(self.pending)
+            status = "fenced" if uncertain else "interrupted" if self.stop.is_set() or self.station_fenced else "quiescent"
             self.audit.update({"wall_s": time.monotonic() - begun, "states": self.settled, "reasons": self.reasons})
             with store.tx():
-                store.set("supervisor", {"state": status, "at": wall(), "policy": self.policy, "native_job": native})
+                previous = store.setting("supervisor")
+                if not self.station or (previous or {}).get("workstation_job") == self.station.ticket:
+                    store.set("supervisor", {"state": status, "at": wall(), "policy": self.policy, **ownership})
                 store.set("last_run", self.audit)
                 store.set("observation", {"at": wall(), "host": self.host, **gpu_public(self.gpu_frame), "critical_path": chain})
-                store.event(None, "supervisor_stopped", {"state": status, "native_job": native, **self.audit})
+                store.event(None, "supervisor_stopped", {"state": status, **ownership, **self.audit})
                 stop_seq = store.db.execute("SELECT max(seq) FROM events").fetchone()[0]
             if self.armed and not uncertain:
                 self.marker.unlink()
-            for lease in self.leases.values():
-                lease.__exit__(None, None, None)
             snapshot = publish(store)
+            if self.station:
+                rows = store.tasks()
+                self.station.publish(rows, self.priority_scope(rows), {}, settled=True, fenced=uncertain, outcome=status)
+            for _, lease in self.leases.values():
+                lease.__exit__(None, None, None)
         self.harness_wave = (snapshot, review_scope, start_seq, stop_seq) if status == "quiescent" else None
         return {"state": status, "counts": snapshot["counts"], "targets": {n: next(r["state"] for r in snapshot["tasks"] if r["id"] == n)
                                                                           for n in self.targets}, **self.audit}
@@ -692,13 +829,16 @@ def external(store, name, *, reference=None, devices=(), failed=False):
         require(not slots or store.agent_slots_in_use() + slots <= caps["limits"]["agent"], "project Agent slots already reserved")
         discovery = Discovery(store)
         if discovery.ready():
-            science, reason = discovery.admission(row)
+            science, reason = discovery.admission(row, allocation=allocation)
             require(not reason, reason)
             if science:
                 allocation["science_protocol"] = science
         store.db.execute("UPDATE tasks SET state='external',ref=?,started=?,allocation=?,result=?,reason=? WHERE id=?",
                          (reference, wall(), json_text(allocation), json_text({"bindings": bound}), "observed only; never launched here", name))
         store.event(name, "external_adopted", {"reference": reference, "allocation": allocation})
+        # The legacy-exclusive admission lock is held by the caller. Preserve an observed reservation
+        # on the machine before committing project adoption so a crash can only overcount it.
+        external_reservation(store, name, allocation)
     return "external"
 
 
@@ -718,10 +858,22 @@ def cli():
         sub.add_parser(cmd).add_argument("ids", nargs="+", type=ident)
     run = sub.add_parser("run")
     run.add_argument("--policy", choices=("critical", "fifo", "serial"), default="critical")
+    run.add_argument("--strict-gpu", action="store_true", help="require strict benchmark admission for this wave's GPU tasks")
     run.add_argument("--wait", type=float, default=0., help="maximum idle seconds awaiting resource/gate changes")
+    run.add_argument("--queued", action="store_true", help="remain queued for approval, dependencies or resources")
+    run.add_argument("--priority", type=int, help="workstation queue priority from -100 to 100")
     run.add_argument("--until", type=ident, action="append", default=[], help="only run this task and ancestors; native completion is the wake signal")
     run.add_argument("--advance", help="JSON request selecting one approved local Harness or scientific experiment")
     sub.add_parser("status")
+    queue = sub.add_parser("queue", help="inspect and reorder this user's workstation queue")
+    queue_commands = queue.add_subparsers(dest="queue_cmd")
+    move = queue_commands.add_parser("move")
+    move.add_argument("job")
+    move.add_argument("position", choices=("top", "up", "down", "bottom", "withdraw"))
+    move.add_argument("--expected-rank", type=int)
+    priority = queue_commands.add_parser("priority")
+    priority.add_argument("job")
+    priority.add_argument("value", type=int)
     sub.add_parser("todo", help="read the current project ledger and full participant roster")
     sub.add_parser("collaborate", help="invoke the normal project tool bridge over stdin")
     sub.add_parser("knowledge-enroll").add_argument("id", type=ident)
@@ -785,6 +937,16 @@ def main(argv=None):
                 result["commands"] = trace
             print(json_text(result))
             return 0
+        if args.cmd == "queue":
+            if args.queue_cmd == "move":
+                output = change_queue(args.job, move=args.position, expected=args.expected_rank)
+            elif args.queue_cmd == "priority":
+                require(-100 <= args.value <= 100, "priority must be -100..100")
+                output = change_queue(args.job, priority=args.value)
+            else:
+                output = queue_status()
+            print(json_text(output))
+            return 0
         if args.cmd == "hash":
             print(sha256(project_file(args.project.resolve(strict=True), args.path)))
             return 0
@@ -816,23 +978,39 @@ def main(argv=None):
                 return 0
             if args.cmd == "run":
                 require(0 <= args.wait <= 86400, "wait must be 0..86400 seconds")
-                require(args.advance is None or (len(args.advance) <= 8192 and not args.until and args.wait == 0),
+                require(args.advance is None or (len(args.advance) <= 8192 and not args.until and not args.queued and args.wait == 0),
                         "select one bounded step without --until or a resource wait")
                 advance = json.loads(args.advance) if args.advance is not None else None
                 require(args.advance is None or isinstance(advance, dict), "expected an adaptive step request object")
-                with host_authority() as marker:
-                    scheduler = Scheduler(store, marker, args.policy, args.wait, args.until, advance=advance)
-                    with ExitStack() as handlers:
-                        def stop(_number, _frame):
-                            scheduler.stop.set()
-                            scheduler.wake.set()
-                        for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
-                            if hasattr(signal, name):
-                                sig = getattr(signal, name)
-                                handlers.callback(signal.signal, sig, signal.signal(sig, stop))
-                        output = scheduler.run()
-                if scheduler.harness_wave is not None:
-                    settle_wave(store, *scheduler.harness_wave)
+                require(not args.queued or bool(args.until) and args.wait == 0,
+                        "--queued requires explicit target IDs and cannot be combined with --wait")
+                rows = store.tasks()
+                priority = args.priority if args.priority is not None else max((rows[n]["spec"]["priority"] for n in args.until if n in rows), default=0)
+                require(-100 <= priority <= 100, "priority must be -100..100")
+                scheduler = Scheduler(store, None, args.policy, None if args.queued else args.wait, args.until,
+                                      advance=advance, strict_gpu=args.strict_gpu)
+                if advance is not None:
+                    with read_snapshot(store):
+                        scheduler.selection = select_step(store, advance)
+                    if scheduler.selection["state"] == "selected":
+                        scheduler.targets = [scheduler.selection["task"]]
+                scope = {name for name in scheduler.priority_scope(rows) if rows[name]["spec"]["argv"] is not None and rows[name]["state"] not in FINISHED}
+                owner = clean_label(os.environ.get("OMP_RU_WAVE_OWNER")) or None
+                with Workstation.join(store, scheduler.targets, scope, priority, scheduler.native, owner, atomic) as station, ExitStack() as handlers:
+                    scheduler.station = station
+                    def stop(_number, _frame):
+                        scheduler.stop.set()
+                        scheduler.wake.set()
+                    for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+                        if hasattr(signal, name):
+                            sig = getattr(signal, name)
+                            handlers.callback(signal.signal, sig, signal.signal(sig, stop))
+                    output = scheduler.run()
+                    if scheduler.harness_wave is not None:
+                        settle_wave(store, *scheduler.harness_wave)
+                    if scheduler.selection is not None and scheduler.selection["state"] != "selected":
+                        station.publish(rows, set(), {}, settled=True, outcome="quiescent")
+                    output["workstation_job"] = station.ticket
                 print(json_text(output))
                 return int(output["state"] != "quiescent" or any(s != "succeeded" for s in output["states"].values())
                            or any(s in FINISHED and s != "succeeded" for s in output["targets"].values()))
@@ -874,7 +1052,7 @@ def main(argv=None):
                     if action == "todo_create":
                         result = project.todo_create(actor, native_request, native_plan, initial, phases)
                     else:
-                        result = project.execute(actor, main_agent, action, data)
+                        result = project.execute(actor, main_agent, action, data, origin=request["origin"])
                 if not collaboration_read:
                     degraded = store.event_signal_failed
                     try:
@@ -932,6 +1110,16 @@ def main(argv=None):
                             snapshot["observation"] = cached["observation"]
                     except (OSError, ValueError, KeyError, TypeError):
                         pass  # The ledger is still authoritative; live telemetry is optional.
+                if any(r["state"] == "running" for r in snapshot["tasks"]):
+                    try:
+                        live = {r["id"]: r for wave in queue_status(str(store.project))["waves"]
+                                if wave["state"] == "running" and abs(wall() - wave["at"]) < 4
+                                for r in wave["data"]["tasks"] if r["state"] == "running"}
+                        for row in snapshot["tasks"]:
+                            if row["state"] == "running" and (sample := live.get(row["id"])) and sample["started"] == row["started"]:
+                                row.update(usage=sample["usage"], telemetry=sample["telemetry"])
+                    except (OSError, ValueError, sqlite3.Error):
+                        pass  # Queue telemetry is supplemental to the project ledger.
                 output = snapshot if args.cmd == "status" else next((r for r in snapshot["tasks"] if r["id"] == args.id), None)
                 require(output is not None, "unknown task ID")
             elif args.cmd == "audit":
@@ -998,6 +1186,7 @@ def main(argv=None):
                     output = {"id": args.id, "state": phase}
                 else:
                     phase = external(store, args.id, failed=args.failed)
+                    external_reservation(store, args.id)
                     output = {"id": args.id, "state": phase}
                 publish(store)
             print(json_text(output))

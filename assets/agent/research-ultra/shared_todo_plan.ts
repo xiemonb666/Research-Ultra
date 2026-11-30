@@ -2,7 +2,7 @@ import type { TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
 import { language, term, tr } from "./control_center_i18n";
 import type { PanelBrowser, PanelItem } from "./control_center_panels";
 import type { TaskRow } from "./control_center_tasks";
-import type { TodoNode, TodoOwner, TodoView } from "./control_center_todo";
+import type { TodoNode, TodoView } from "./control_center_todo";
 import type { Row, Section, Tone } from "./control_center_view";
 
 export const PLAN_ENTRY = "research-ultra:todo-plan:v1";
@@ -32,7 +32,7 @@ interface PlanNode {
 	children: PlanNode[];
 	shared?: TodoNode;
 	local?: TodoPhase["tasks"][number];
-	owner?: TodoOwner;
+	linkTarget?: TodoNode;
 	phase: boolean;
 	active: boolean;
 	done: number;
@@ -121,7 +121,7 @@ export function unifiedPlan(local: readonly TodoPhase[], view: TodoView | undefi
 	}
 	for (const name of included) {
 		const entry = view!.nodes.get(name)!;
-		if (entry.state === "running" || entry.state === "claimed" && entry.owner?.status === "running") active.add(name);
+		if (entry.state === "running" || entry.state === "claimed" && entry.ownerSource === "claim" && entry.owner?.status === "running") active.add(name);
 	}
 	const history: PlanNode[] = [];
 	const background = node("background", localize("后台实验", "Background experiments"), true);
@@ -131,7 +131,6 @@ export function unifiedPlan(local: readonly TodoPhase[], view: TodoView | undefi
 		const id = entry.task.id;
 		const result = node(`task:${id}`, entry.task.title || id, entry.state === "group");
 		result.shared = entry;
-		result.owner = entry.owner;
 		result.active = active.has(id) || liveComputations.has(id);
 		if (entry.state !== "group") {
 			result.total = 1;
@@ -170,7 +169,7 @@ export function unifiedPlan(local: readonly TodoPhase[], view: TodoView | undefi
 			if (!related) continue;
 			const reference = node(`dependency:${id}:${edge.task}:${edge.require}:${edge.path ?? ""}`, related.task.title || edge.task);
 			reference.link = edge;
-			reference.owner = related.owner;
+			reference.linkTarget = related;
 			item.children.push(reference);
 		}
 	}
@@ -231,14 +230,27 @@ function marker(item: PlanNode): string {
 	return item.active ? "●" : "☐";
 }
 
-function ownerText(item: PlanNode) {
-	if (item.owner) {
-		const name = clean(item.owner.label === item.owner.name ? item.owner.name : `${item.owner.name}#${item.owner.id.slice(-5)}`);
-		return item.shared?.task.finisher === item.owner.id && !item.shared.task.owner
-			? `${localize("交付", "by")} ${name}` : name;
+function attribution(item: PlanNode): string {
+	const entry = item.shared ?? item.linkTarget;
+	if (item.phase || entry?.state === "group") return "";
+	if (item.local) return localize("当前会话 · 无共享认领", "current session · no shared claim");
+	if (entry?.owner) {
+		const role = entry.ownerSource === "finish" ? localize("交付者", "finished by") : localize("认领者", "claimed by");
+		return `${role} ${clean(entry.owner.label)}`;
 	}
-	if (item.shared?.assignee) return `${localize("待接", "offered")} ${clean(item.shared.assignee.name)}`;
-	return item.shared?.task.kind === "research-agent" ? localize("未认领", "unclaimed") : localize("归属未知", "owner unknown");
+	if (entry?.assignee) return `${localize("指派给", "assigned to")} ${clean(entry.assignee.label)}`;
+	if (entry) {
+		const { task } = entry;
+		const queued = task.state === "queued" || task.state === "waiting" || task.state === "blocked";
+		if (task.kind === "research-agent") {
+			if (queued && (entry.state === "waiting" || entry.state === "blocked")) return localize("未认领", "unclaimed");
+		} else {
+			if (task.reference) return `${localize("已接纳原生作业", "native adopted")} · ${clean(task.reference)}`;
+			if (queued) return localize("等待队列调度", "awaiting queue");
+			if (task.state === "running" || task.state === "uncertain" || task.exit_code != null) return localize("调度器管理", "scheduler-managed");
+		}
+	}
+	return localize("缺少归属记录", "attribution unavailable");
 }
 
 function phaseTitle(item: PlanNode, index: number, count: number, formatPhase: FormatPhase) {
@@ -253,9 +265,10 @@ export function planHud(plan: UnifiedPlan, width: number, height: number, expand
 	const focus = plan.active ?? plan.background?.children[0];
 	if (height < 18 && !expanded) {
 		const title = `TODO ${plan.done}/${plan.total}`;
-		const suffix = focus ? `[${ownerText(focus)}]` : "";
+		const who = focus ? attribution(focus) : "";
+		const suffix = who ? ` [${truncate(who, Math.max(7, Math.floor(width / 3)))}]` : "";
 		const room = width - visibleWidth(title) - visibleWidth(suffix) - 7;
-		return [{ text: truncate(focus && room > 3 ? `${title} · ${marker(focus)} ${truncate(clean(focus.title), room)} ${suffix}` : title, width), tone: "accent" }];
+		return [{ text: truncate(focus && room > 3 ? `${title} · ${marker(focus)} ${truncate(clean(focus.title), room)}${suffix}` : title, width), tone: "accent" }];
 	}
 	const rows: Row[] = [{ text: truncate(header, width), tone: "accent" }];
 	const path = new Set<PlanNode>();
@@ -284,7 +297,8 @@ export function planHud(plan: UnifiedPlan, width: number, height: number, expand
 		const columnDepth = Math.max(0, Math.floor((width - 21) / 3));
 		const indent = "│  ".repeat(Math.min(depth, columnDepth)) + (depth > columnDepth ? "… " : "");
 		const branch = indent + (tail ? "└─ " : "├─ ") + (item.phase ? "" : `${marker(item)} `);
-		const owner = item.phase ? "" : `[${truncate(ownerText(item), Math.max(7, Math.floor(width / 3)))}]`;
+		const who = attribution(item);
+		const owner = who ? `[${truncate(who, Math.max(7, Math.floor(width / 3)))}]` : "";
 		const body = clean(item.title) + (item.link ? ` · ${term(item.link.require)} → ${item.link.task}` : "");
 		const count = item.phase ? ` · ${item.done}/${item.total}` : "";
 		const tone: Tone | undefined = item.active ? "accent" : item.shared?.state === "verified" ? "success"
@@ -334,16 +348,18 @@ export function planBrowser(plan: UnifiedPlan, selected: string | undefined, det
 			const { item } = entry;
 			const task = item.shared?.task ?? undefined;
 			const id = item.link?.task ?? task?.id;
-			const owner = item.owner ?? item.shared?.assignee;
+			const source = item.shared ?? item.linkTarget;
+			const owner = source?.owner ?? source?.assignee;
+			const who = attribution(item);
 			const subtitle = task?.blocked ?? (item.link ? `← ${item.link.task} (${term(item.link.require)})` : undefined);
-			rows.push({ id: item.id, parent: entry.parent, label: entry.label ?? `${item.phase ? "" : `${marker(item)} `}${clean(item.title)}${item.phase ? "" : ` [${ownerText(item)}]`}`,
+			rows.push({ id: item.id, parent: entry.parent, label: entry.label ?? `${item.phase ? "" : `${marker(item)} `}${clean(item.title)}${who ? ` [${who}]` : ""}`,
 				initialOpen: entry.initialOpen, subtitle, task: id, agent: owner?.id,
 				timeline: id ? `task:${id}` : undefined, tone: item.active ? "accent" : undefined,
 				search: owner?.id, detail: id && task ? [{ title: clean(task.title), rows: [
 					{ text: `${id} · ${term(item.shared!.state)}` },
-					{ text: `${localize("归属", "Attribution")} · ${ownerText(item)}${owner ? ` · ${owner.id}${owner.model ? ` · ${owner.model}` : ""}${owner.effort ? `/${owner.effort}` : ""}${owner.role ? ` · ${owner.role}` : ""}` : ""}` },
+					...(who ? [{ text: `${localize("归属", "Attribution")} · ${who}${owner ? ` · ${owner.id}${owner.model ? ` · ${owner.model}` : ""}${owner.effort ? `/${owner.effort}` : ""}${owner.role ? ` · ${owner.role}` : ""}` : ""}` }] : []),
 					...(task.creator ? [{ text: `${localize("创建者", "Creator")}: ${task.creator}` }] : []),
-					...(task.finisher ? [{ text: `${localize("交付者", "Delivered by")}: ${task.finisher}` }] : []),
+					...(!item.phase && task.finisher && source?.ownerSource !== "finish" ? [{ text: `${localize("交付者", "Delivered by")}: ${task.finisher}` }] : []),
 					...(task.reason ? [{ text: task.reason }] : []),
 				] }, ...(selected === id ? detail : [])] : undefined });
 			for (let i = item.children.length - 1; i >= 0; --i) {

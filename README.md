@@ -31,6 +31,7 @@ Research teams, shared work, and verifiable results in native OMP.
 | **版本化证据与独立验收** | 让协作者推导机制，让挑战者找反例。用确切证据版本约束实验，核对运行收据、产物和独立评审，证据撤回后重新核验下游。 [科学发现](SCIENTIFIC-DISCOVERY.zh-CN.md) |
 | **科研影响观测** | 回查一条消息或工具结果怎样进入任务，再追到独立验收与配对对照。影响等级 E1–E4 分别记录行为、下游采用、独立验收和签名对照。 [贡献观测](COLLABORATION-IMPACT.zh-CN.md#贡献记录) |
 | **有来源的知识复用** | 通过 RU-SKB 将获权的知识版本及其适用条件绑定到本地任务。恢复长程任务时可按版本取回原件和待完成的义务。 [RU-SKB](RU-SKB.zh-CN.md) |
+| **科研原则与知识图谱** | 控制中心按 `9` 查看 RPG 原则治理，按 `0` 查看 RKG 知识与关系，按 `z` 进入管理工作台。 [RPG 与 RKG 手册](RPG-RKG.zh-CN.md) |
 
 ## 快速开始
 

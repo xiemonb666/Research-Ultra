@@ -26,6 +26,7 @@ ATTESTATIONS = ("acceptance", "decision", "evidence", "authorization")
 DEP_KINDS = ("execution", "artifact", "receipt", *ATTESTATIONS)
 COLLAB_KIND = "research-agent"
 COLLAB_SCOPE = "collaboration_v1"
+COLLAB_PATH = "collaboration_path_v1"
 KNOWLEDGE_ENV = "OMP_RU_KNOWLEDGE_DB"
 NETWORK_ENV = "OMP_RU_NETWORK_DB"
 SECRET = re.compile(r"(^|_)(TOKEN|SECRET|PASSWORD|API_KEY|CREDENTIAL)(_|$)", re.I)
@@ -45,6 +46,10 @@ def json_text(value):
 
 def fingerprint(value):
     return hashlib.sha256(json_text(value).encode("ascii")).hexdigest()
+
+
+def checkout_digest(path):
+    return fingerprint(os.path.normcase(str(path)))
 
 
 def require(condition, message):
@@ -148,16 +153,18 @@ def normalize(raw, caps):
     require(kind != COLLAB_KIND or (argv is None and "gpu" not in raw and not r),
             "research-agent tasks use the collaboration tool, without process resources")
     if "gpu" in raw:
-        keys(gpu, "count vram_mib slots devices shared", "GPU request")
+        keys(gpu, "count vram_mib slots devices shared strict", "GPU request")
         devices = gpu.get("devices", list(caps["gpus"]))
         require(isinstance(devices, list) and devices and all(isinstance(d, str) and d.lower() in caps["gpus"] for d in devices),
                 "GPU request must name allowed device UUIDs")
         shared = gpu.get("shared", False)
         require(type(shared) is bool, "GPU sharing must be explicitly true or false")
+        strict = gpu.get("strict", False)
+        require(type(strict) is bool and not (strict and shared), "strict GPU benchmarks cannot use shared admission")
         gpu = {"count": bounded_int(gpu.get("count", 1), 1, 32, "GPU count"),
                "vram_mib": bounded_int(gpu.get("vram_mib"), 1, 2**31 - 1, "VRAM per device"),
                "slots": bounded_int(gpu.get("slots", 1), 1, 64, "compute slots per device"), "shared": shared,
-               "devices": sorted({d.lower() for d in devices})}
+               "devices": sorted({d.lower() for d in devices}), **({"strict": True} if strict else {})}
     deps = raw.get("deps", [])
     require(isinstance(deps, list) and len(deps) <= 64, "invalid dependency list")
     normalized = []
@@ -230,7 +237,7 @@ def safe_env():
 
 
 class Store:
-    def __init__(self, project, *, create=False, read_only=False):
+    def __init__(self, project, *, create=False, read_only=False, move_from=None):
         self.project = Path(project).resolve(strict=True)
         self.read_only = read_only
         base = self.project / STATE_DIR
@@ -251,7 +258,8 @@ class Store:
         self.knowledge_sources = None
         self._first_event = None
         self.event_signal_failed = False
-        self.db = sqlite3.connect(path.as_uri() + "?mode=ro" if read_only else path, uri=read_only,
+        mode = "ro" if read_only else "rw" if move_from is not None else None
+        self.db = sqlite3.connect(f"{path.as_uri()}?mode={mode}" if mode else path, uri=mode is not None,
                                   timeout=4, isolation_level=None)
         try:
             self.db.row_factory = sqlite3.Row
@@ -273,13 +281,9 @@ class Store:
                     COMMIT;
                 """)
             require(self.db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA, "unsupported task ledger version")
-            collaboration = self.setting(COLLAB_SCOPE)
-            self.collaboration = collaboration is not None
+            self.collaboration = self.checkout_binding(move_from=move_from)[0] is not None
             self.shared_tasks = self.db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='ru_skb_tasks'").fetchone() is not None
             self.network_tasks = self.db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='ru_network_tasks'").fetchone() is not None
-            if collaboration is not None:
-                require(collaboration == fingerprint(os.path.normcase(str(self.project))),
-                        "collaboration ledger belongs to a different checkout")
         except BaseException:
             self.db.close()
             raise
@@ -290,14 +294,23 @@ class Store:
     def __exit__(self, *_error):
         self.db.close()
 
+    def checkout_binding(self, *, move_from=None):
+        identity = self.setting(COLLAB_SCOPE)
+        path = self.setting(COLLAB_PATH)
+        if identity is None:
+            require(path is None, "checkout binding has no collaboration identity")
+            return None, None
+        require(isinstance(identity, str) and DIGEST.fullmatch(identity), "invalid collaboration identity")
+        current = path if path is not None else identity
+        require(current == checkout_digest(self.project) or move_from is not None and current == checkout_digest(move_from),
+                "collaboration ledger belongs to a different checkout")
+        return identity, current
+
     @contextmanager
     def tx(self):
         require(not self.db.in_transaction, "nested task ledger transaction")
         if self.knowledge_path is not None and not self.collaboration:
-            collaboration = self.setting(COLLAB_SCOPE)
-            self.collaboration = collaboration is not None
-            if self.collaboration:
-                require(collaboration == fingerprint(os.path.normcase(str(self.project))), "collaboration ledger belongs to a different checkout")
+            self.collaboration = self.checkout_binding()[0] is not None
         if self.knowledge_path is not None and self.collaboration:
             from research_knowledge import locked_bank
             authority = locked_bank(self)
@@ -308,6 +321,8 @@ class Store:
             try:
                 self.db.execute("BEGIN IMMEDIATE")
                 try:
+                    require(self.project.is_dir(), "task checkout is no longer at its open path")
+                    self.checkout_binding()
                     if bank is not None and not self.shared_tasks:
                         self.shared_tasks = self.db.execute("SELECT 1 FROM sqlite_schema WHERE name='ru_skb_tasks' AND type='table'").fetchone() is not None
                     if self.network_path is not None and not self.network_tasks:

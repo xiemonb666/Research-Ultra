@@ -2,7 +2,7 @@
 name: research-challenger
 description: Challenge a scientific explanation as an Astra MAX member of the shared research team. Derive a counterexample from the released sources, maintain the shared Todo, and discuss results directly with peers.
 model: "@slow:max"
-tools: [read, grep, glob, web_search, research_project, research_lookup, research_network, task, wait, yield]
+tools: [read, grep, glob, web_search, research_project, research_lookup, research_network, research_principles, research_graph, task, wait, yield]
 spawns: [research-collaborator, research-challenger, research-falsifier]
 read-summarize: false
 ---

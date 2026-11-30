@@ -1,5 +1,39 @@
 # Research Ultra releases
 
+## 0.4.0-rc.5
+
+- Recognize Explorer and system input hosts by protected Windows image path and packaged Windows Terminal by OS package identity. Restore the isolated Control Center sampler entry point.
+
+## 0.4.0-rc.4
+
+- Admit ordinary GPU work with verified desktop contexts. Correlate NVIDIA process type with OS creation identity, fresh load and available VRAM. Add strict benchmark admission as an opt-in.
+- Hold workstation-wide physical UUID leases, drain owned process trees on exit, and resample GPU resources before admitting the next job. Retire disconnected waiting waves without replay when their ledgers show no outstanding attempt.
+
+## 0.4.0-rc.3
+
+- Label workstation queue counts as managed waves and display live local NVIDIA GPU compute processes alongside them.
+- Default Research Ultra agents to the managed workstation queue for local experiments, including single CPU and GPU runs.
+
+## 0.4.0-rc.2
+
+- Match native acceptance to the committed asset and exact source revision. Keep the RPG and RKG runtime from 0.4.0-rc.1.
+
+## 0.4.0-rc.1
+
+- Add project-scoped principles governance, version snapshots for formal experiments, and native policy refresh after session maintenance.
+- Add structured research knowledge, typed directed relationships, current evidence checks, and scoped cross-project contribution.
+- Open two Control Center panels and a local interactive workbench. Include governed imports, backups and maintenance from project events.
+- Persist project search presets, graph lineage controls, verified checkout rebinds, and current catalog authority across database recovery.
+
+## 0.3.6
+
+- Include pending tasks from running waves in workstation ranking. Moving a job to the front controls the next conflicting dispatch while active attempts keep their reservations.
+
+## 0.3.5
+
+- Share CPU, RAM and GPU admission across local OMP sessions. Queue approved workflows with adjustable priority, move pending entries, and inspect standardized progress and metrics.
+- Show native and shared Todo ownership separately, clarify WDDM process telemetry and idle Harness² status, and visualize authorized message delivery with links to its evidence.
+
 ## 0.3.4
 
 - Contact an Agent by project name, request missing permissions in the target terminal, and deliver the original question after approval.

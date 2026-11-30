@@ -4,9 +4,47 @@ from collections import Counter
 from graphlib import TopologicalSorter
 from statistics import median
 
+from gpu_telemetry import IDLE_PCT
+
 AGE_INTERVAL = 5.0  # After one interval, accumulated ready time outranks estimated path length.
-EXCLUSIVE_IDLE_PCT = 5
 SHARED_IDLE_PCT = 70
+GPU_TELEMETRY = "GPU: awaiting fresh verified device telemetry and process roster"
+GPU_BENCHMARK = "GPU: strict benchmark requires no GPU processes and zero core/memory load"
+GPU_EXTERNAL = "GPU: external compute process observed on candidate devices"
+GPU_UNKNOWN = "GPU: unresolved process identity or type"
+GPU_STALE = "GPU: exited process still present in driver roster"
+GPU_LOAD = "GPU: waiting for utilization or VRAM headroom"
+GPU_OWNED = "GPU: waiting for managed compute slots"
+GPU_RESERVED = "GPU reserved by another workstation job"
+
+
+def gpu_blocker(device, *, strict=False, owns=None):
+    if device is None or device["processes"] is None or device["busy_pct"] is None:
+        return GPU_TELEMETRY
+    processes = device["processes"]
+    if strict:
+        if device["memory_busy_pct"] is None:
+            return GPU_TELEMETRY
+        return GPU_BENCHMARK if processes or device["busy_pct"] or device["memory_busy_pct"] else None
+    measured_owner = False
+    for process in processes:
+        state = process["state"]
+        if state in ("desktop", "idle_context"):
+            continue
+        if state == "stale":
+            return GPU_STALE
+        if state != "compute":
+            return GPU_UNKNOWN
+        if owns is None or not owns(process["pid"], process["created"]):
+            return GPU_EXTERNAL
+        measured_owner = True
+    if owns is not None and not measured_owner:
+        return GPU_OWNED
+    limit = IDLE_PCT if owns is None else SHARED_IDLE_PCT
+    memory_load = device["memory_busy_pct"]
+    if device["busy_pct"] > limit or memory_load is not None and memory_load > limit:
+        return GPU_LOAD
+    return None
 
 
 def measured_profiles(rows):
@@ -60,11 +98,12 @@ def order(row, now, scores, chains, *, policy):
 
 
 class Supply:
-    def __init__(self, caps, host, devices, active, own_pid=None, measured=()):
+    def __init__(self, caps, host, devices, active, own_pid=None, measured=(), foreign=()):
         self.caps, self.host, self.devices = caps, host, devices
         self.used = Counter()
         self.slots, self.vram = Counter(), Counter()
-        self.own_pid = own_pid or (lambda _uuid, _pid: False)
+        self.own_pid = own_pid or (lambda _uuid, _pid, _created: False)
+        self.foreign = foreign
         self.measured = set()
         for allocation in active:
             self.add(allocation)
@@ -85,11 +124,12 @@ class Supply:
             limit = min(limit, self.host["ram_total_mib"])
         return max(0, limit - self.used[key])
 
-    def options(self, spec, *, static=False):
+    def options(self, spec, *, static=False, blocked=None):
         ask = spec["gpu"]
         if ask is None:
             return []
         options = []
+        strict = ask.get("strict", False)
         for uuid in ask["devices"]:
             cap, obs = self.caps["gpus"][uuid], self.devices.get(uuid)
             slots = ask["slots"] if ask["shared"] else cap["slots"]
@@ -98,26 +138,30 @@ class Supply:
             if static:
                 options.append((uuid, {"slots": slots, "vram_mib": ask["vram_mib"]}))
                 continue
-            if obs is None or slots + self.slots[uuid] > cap["slots"]:
-                continue
-            reserved = self.vram[uuid]
-            free = min(cap["vram_mib"], int(obs["free_mib"])) - reserved
-            if ask["vram_mib"] > free:
-                continue
-            pids, busy = obs["compute_pids"], obs["busy_pct"]
-            # A paused external trainer can show 0% utilization. Unknown is not an empty roster.
-            if pids is None or busy is None:
-                continue
-            if self.slots[uuid]:
-                if (not ask["shared"] or uuid not in self.measured or not pids
-                        or busy > SHARED_IDLE_PCT or any(not self.own_pid(uuid, p) for p in pids)):
-                    continue
-            elif pids or busy > EXCLUSIVE_IDLE_PCT:
+            reason, internal = self.gpu_block(uuid, ask, obs, slots, cap, strict)
+            if reason:
+                if blocked is not None:
+                    blocked.append((reason, internal))
                 continue
             options.append((uuid, {"index": obs["index"], "slots": slots, "vram_mib": ask["vram_mib"]}))
         if not static:
             options.sort(key=lambda item: (-self.slots[item[0]], -self.vram[item[0]], item[0]))
         return options
+
+    def gpu_block(self, uuid, ask, obs, slots, cap, strict):
+        if strict and (reason := gpu_blocker(obs, strict=True)):
+            return reason, False  # An environmental blocker does not reserve resources ahead of training.
+        if uuid in self.foreign:
+            return GPU_RESERVED, True
+        active = self.slots[uuid]
+        if active and (slots + active > cap["slots"] or not ask["shared"] or uuid not in self.measured):
+            return GPU_OWNED, True
+        owns = (lambda pid, created: self.own_pid(uuid, pid, created)) if active else None
+        if not strict and (reason := gpu_blocker(obs, owns=owns)):
+            return reason, reason == GPU_OWNED
+        reserved = self.vram[uuid]
+        free = min(cap["vram_mib"], int(obs["free_mib"])) - reserved
+        return (GPU_LOAD, bool(reserved)) if ask["vram_mib"] > free else (None, False)
 
     def protected(self, spec):
         ask = spec["gpu"]
@@ -132,13 +176,13 @@ class Supply:
         eligible = self.options(spec, static=True) if ask is not None else []
         if ask is not None and len(eligible) < ask["count"]:
             return None, "GPU request exceeds authorized pool", False
-        options = self.options(spec) if ask is not None else []
+        blocked = []
+        options = self.options(spec, blocked=blocked) if ask is not None else []
         if ask is not None and len(options) < ask["count"]:
-            known = [uuid for uuid, _ in eligible if self.devices.get(uuid, {}).get("compute_pids") is not None]
-            if len(known) < ask["count"]:
-                return None, "GPU: awaiting verified compute-process roster", False
-            has_own_work = any(self.slots[uuid] for uuid in known)
-            return None, "GPU: waiting for telemetry, idle compute slots or VRAM", has_own_work
+            managed = [reason for reason, internal in blocked if internal]
+            if len(options) + len(managed) >= ask["count"]:
+                return None, managed[0], True
+            return None, next(reason for reason, internal in blocked if not internal), False
         for key, units in spec["resources"].items():
             if units > self.free(key):
                 return None, f"{key}: {units} requested, {self.free(key)} unreserved", True

@@ -4,6 +4,7 @@ from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 import json
+import os
 import sqlite3
 from uuid import uuid4
 
@@ -86,7 +87,8 @@ def locked_bank(store):
 
 def participant(db, store):
     scope = store.setting(COLLAB_SCOPE)
-    return db.execute("SELECT id,path FROM projects WHERE scope=?", (scope,)).fetchone() if scope else None
+    member = db.execute("SELECT id,path FROM projects WHERE scope=?", (scope,)).fetchone() if scope else None
+    return member if member is not None and os.path.normcase(member["path"]) == os.path.normcase(str(store.project)) else None
 
 
 def catalog_terms(query):
@@ -141,6 +143,7 @@ class Knowledge:
     def source_store(self, path, scope):
         from task_protocol import Store
         if path == str(self.store.project) and self.store.db.in_transaction:
+            require(local_scope(self.store) == scope, "source project identity changed")
             return self.store
         stack, sources, locked = self.store.knowledge_sources
         if path not in sources:

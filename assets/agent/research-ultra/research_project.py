@@ -1,13 +1,12 @@
 """Project collaboration on the workstation task ledger."""
 
 import json
-import os
 import re
 from contextlib import contextmanager
 
 from task_protocol import (
     COLLAB_KIND, COLLAB_SCOPE, MAX_TASKS, TaskError, artifact_inventory, bindings, bounded_int, clean_label,
-    fingerprint, gate_reason, ident, input_error, json_text, keys, normalize, receipt_seal, require, topology, wall,
+    checkout_digest, fingerprint, gate_reason, ident, input_error, json_text, keys, normalize, receipt_seal, require, topology, wall,
 )
 from harness_trials import Trials
 from research_evidence import Evidence
@@ -95,10 +94,6 @@ def definition_keys(value, allowed, path):
     for key in value:
         if key not in fields:
             raise DefineRejected(f"{path}: unknown field {json_text(key[:80])}. Allowed fields: {', '.join(fields)}")
-
-
-def scope(store):
-    return fingerprint(os.path.normcase(str(store.project)))
 
 
 def text(value, limit, name):
@@ -189,21 +184,20 @@ class Project:
         self.store = store
         self.db = store.db
         self.evidence = Evidence(store)
-        project = scope(store)
-        installed = store.setting(COLLAB_SCOPE)
+        installed, _ = store.checkout_binding()
         if installed is None and setup:
             for ddl in (*SCHEMA, *self.evidence.schema):
                 self.db.execute(ddl)
-            store.set(COLLAB_SCOPE, project)
+            installed = checkout_digest(store.project)
+            store.set(COLLAB_SCOPE, installed)
             store.event(None, "collaboration_opened")
-            installed = project
             store.collaboration = True
-        require(installed in (None, project), "collaboration ledger belongs to a different checkout")
+        self.scope = installed
         self.ready = installed is not None
 
     def participant(self, origin, *, join):
         session, root, name, role, depth, main, parent_name = validate_origin(origin)
-        actor = fingerprint([scope(self.store), session, name])[:24]
+        actor = fingerprint([self.scope, session, name])[:24]
         own = self.db.execute("SELECT * FROM ru_participants WHERE id=?", (actor,)).fetchone()
         if own is not None:
             require(own["root"] == root and own["role"] == role and own["depth"] == depth, "native session identity changed")
@@ -645,7 +639,7 @@ class Project:
                          {"actor": actor, "request": request_key, "fingerprint": digest, **result})
         return result
 
-    def update_task(self, action, actor, main, args):
+    def update_task(self, action, actor, main, args, *, origin=None):
         keys(args, "task expected reason changes" + (" fence" if action == "revise" else " successor science"), action)
         name = ident(args.get("task"))
         assignment = self.assignment(name)
@@ -694,7 +688,7 @@ class Project:
             superseded = self.db.execute("SELECT 1 FROM events WHERE task=? AND name='research_task_reopened' "
                                          "AND json_type(data,'$.successor')='text' LIMIT 1", (name,)).fetchone()
             require(superseded is None, "continue work on the preregistered successor")
-            return self.reopen_protocol(name, row, rows, assignment, actor, expected, reason, document, old, frozen, args)
+            return self.reopen_protocol(name, row, rows, assignment, actor, expected, reason, document, old, frozen, args, origin=origin)
 
         compiled = self.compile(name, document, evidence_changed="evidence" in changes, row=row)
         if action == "reopen":
@@ -732,7 +726,7 @@ class Project:
                 "completion": row["result"], "finding": assignment["result"], "evidence": evidence,
                 "gates": {kind: json.loads(data) for kind, data in self.db.execute("SELECT kind,data FROM gates WHERE task=?", (name,))}}
 
-    def reopen_protocol(self, name, row, rows, assignment, actor, expected, reason, document, old, frozen, args):
+    def reopen_protocol(self, name, row, rows, assignment, actor, expected, reason, document, old, frozen, args, *, origin=None):
         successor = ident(args.get("successor"))
         science = args.get("science")
         require(isinstance(science, dict) and not science.keys() & {"task", "parent", "evidence", "custodian"},
@@ -753,7 +747,7 @@ class Project:
         require(document["work"] is not None, "provide the exact work for the successor")
         require(self.store.register(None, [spec]) == [successor], "successor must use a new task ID")
         self.create_task(successor, actor, document, detail={"reopens": name})
-        registered = Discovery(self.store).experiment(science | {"task": successor, "parent": frozen["id"]})
+        registered = Discovery(self.store).experiment(science | {"task": successor, "parent": frozen["id"]}, origin=origin)
         self.db.execute("UPDATE tasks SET state='invalid_evidence',reason=? WHERE id=?", (f"reopened as {successor}", name))
         fence = assignment["fence"] + 1
         self.db.execute("UPDATE ru_assignments SET fence=? WHERE task=?", (fence, name))
@@ -844,7 +838,7 @@ class Project:
         allocation = {"resources": {"agent": 1} if slots is not None else {}, "gpus": {}}
         discovery = Discovery(self.store)
         if discovery.ready():
-            protocol, blocker = discovery.admission(row)
+            protocol, blocker = discovery.admission(row, allocation=allocation)
             require(not blocker, blocker)
             if protocol:
                 allocation["science_protocol"] = protocol
@@ -971,7 +965,7 @@ class Project:
             result["live_target"] = dict(target)
         return result
 
-    def execute(self, actor, main, action, args):
+    def execute(self, actor, main, action, args, *, origin=None):
         if action == "define":
             return self.defined(actor, args)
         require(isinstance(args, dict), "project tool arguments must be an object")
@@ -988,7 +982,7 @@ class Project:
         if action == "todo_create":
             return self.todo_create(actor, *todo_create_args(args))
         if action in ("revise", "reopen"):
-            return self.update_task(action, actor, main, args)
+            return self.update_task(action, actor, main, args, origin=origin)
         if action == "assign":
             return self.assign(actor, main, args)
         if action == "claim":
@@ -1081,7 +1075,7 @@ class Project:
         if action == "science_question":
             return Discovery(self.store).question(args)
         if action == "science_experiment":
-            return Discovery(self.store).experiment(args)
+            return Discovery(self.store).experiment(args, origin=origin)
         if action == "discovery":
             return Discovery(self.store).status(args, public_only=True)
         if action == "harness_enroll":

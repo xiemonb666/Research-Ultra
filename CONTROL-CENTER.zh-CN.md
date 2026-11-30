@@ -11,7 +11,7 @@
 | `1` | 概览 `overview` | 主会话模型、推理强度、上下文与作业 |
 | `2` | 协作 `team` | 原生 Agent 树、项目责任、Advisor 与封存评审对。按 `y` 回查 Advisor 意见，再按 `Enter` 展开 |
 | `3` | 用量 `usage` | 主会话消息、主 Agent、子 Agent、Advisor、Handoff 与其他侧调用的用量、缓存、首 Token 延迟和参考估价 |
-| `4` | 作业 `work` | 统一 Todo、后台作业及资源。`7` / `8` 跳转任务，`d` 查看原文，`l` 定位时间线 |
+| `4` | 作业 `work` | 统一 Todo、会话作业及资源。`7` / `8` 跳转任务，`d` 查看原文，`l` 定位时间线 |
 | `5` | 项目 `project` | 问题、竞争性假设、实验谱系、证据和验收 |
 | `6` | 运行状况 `health` | OMP/Bun、数据源、策略和前台耗时 |
 | `c` | 上下文 `context` | 原生窗口、维护阈值、CLM、Carry、卸载和恢复 |
@@ -19,16 +19,27 @@
 | `h` | Harness² `harness` | 日常门禁诊断、项目 Probe 与 Compose、跨任务复用和显式 Development Lab |
 | `e` | 时间线 `timeline` | 按事件来源和精确关联键回查 |
 | `i` | 科研行为 `intelligence` | 科研机制树、证据阶段、观测范围和七日记录趋势 |
-| `a` | 通信 `communication` | 按真实参与者或科研任务组织的对话、正文和消息记录 |
+| `a` | 通信 `communication` | 项目邮箱有向图、对话、逐条投递与确认记录 |
 | `g` | 硬件 `hardware` | CPU/RAM、GPU/显存、温度、功率、频率与短时曲线 |
-| `n` | 协作网络 `network` | 已授权会话、跨项目消息、委托和团队 |
+| `n` | 协作网络 `network` | 已授权跨会话通信图、消息、委托和团队 |
 | `f` | 科研影响 `impact` | 观测覆盖、科研贡献等级及来源链。`/` 筛选，`l` 打开事件或溯源 |
+| `u` | 本机队列 `queue` | 各会话的托管作业、优先级、等待原因、进度和资源。`[` / `]` 上移下移，`{` / `}` 置顶移底，`Enter` 查看详情 |
+| `9` | RPG `rpg` | 当前科研原则与适用范围，`z` 打开原则管理工作台 |
+| `0` | RKG `rkg` | 知识索引与摘要，`z` 打开分类、图谱及衍生工作台 |
 
 `←` / `→` 或 `Tab` 切页。结构化页面用 `↑` / `↓` 或 `j` / `k` 选择，`Enter` 展开，`d` 查看详情，`/` 搜索。`t` 跳转任务，`o` 跳转 Agent，`p` 按 Agent 打开对话，`l` 跳转关联时间线。`PgUp` / `PgDn` 滚动详情，`?` 帮助，`r` 刷新，`Space` 暂停显示。聊天中 `/research <页名>` 直达各页，`/jobs` 查看原生输出。`/research run [任务ID …]` 与主 Agent 的 `research_project run` 可执行获准作业。
+
+`👥` 是 OMP 状态栏的运行中子 Agent 计数。`Alt+A` 打开 Agent Hub 查看名单。`/research run --priority 90 report` 向本机队列提交已有授权的工作，`/research queue` 直接打开跨会话视图。已运行的作业继续执行，移位在下一次资源分配时生效。命令和资源语义见 [作业编排](TASKS.zh-CN.md#本机队列)。
+
+队列页的运行、待派发与待核对数字按托管批次统计。同页显示本机 NVIDIA GPU 计算进程数，按 PID 去重。采样不全时只显示已见进程数的下界，过期时标记样本状态。直接通过 `run.py` 执行的原生作业可到发起会话的 `/jobs` 查看。
+
+通信图的箭头按已披露的发件人和收件人绘制，箭头上的数字是记录数。展开通信关系可以追查确切消息编号、确认、收件箱返回和明确回复。可见范围由当前项目邮箱或已授权的 Network 视图决定。对科研影响的证明在 `f` 查看。
 
 ## 正常对话中的共享 Todo
 
 统一任务树使用 OMP 原生 Todo 位置。模型的 `todo init`、`todo append` 和界面的 `/todo append` 直接登记共享任务。它们返回稳定的任务 ID。会话分支保留计划引用和历史本地清单。当前负责人、认领代次、交付、依赖及验收均从 SQLite 读取。`todo view`、`/todo export` 和 `/todo copy` 使用同一份当前计划。
+
+Todo 对本地分支条目标示当前会话。共享任务区分委派、认领与交付，计算任务区分待入队、调度器托管和外部运行引用。
 
 `/todo focus <共享任务ID>` 选择当前计划。`/todo focus auto` 恢复自动选择。历史本地清单可用 `/todo bind <共享任务ID> [阶段序号] [清单项序号]` 换成共享任务引用。序号从 1 开始。`/todo unbind <共享任务ID>` 可以移除分支引用。`/todo history` 打开历史和并行任务。`/todo expand` 和 `/todo collapse` 调节展开程度。
 
@@ -58,6 +69,8 @@
 ## 日常 Harness²
 
 `h` 同时读取项目的 **运行闭环** 和 **显式开发 Lab**。启动器选择当前目录的现有账本，或最近的 Git 工作副本。首次有授权的 `join`、证据发布或计划登记可按正常流程创建账本。面板只读，空项目继续显示缺少账本。开发库从操作者的 `OMP_RU_LAB_STATE` 或项目 `research/observability.json` 显式选取。
+
+项目可读但没有符合条件的评审阻塞时，运行闭环显示正常待命。开发 Lab 只用于专项开发对照，日常科研可以在未选择开发 Lab 时运行。
 
 已审批且仍在等直接评审门禁的任务，只有遇到正常波次里的真实 `blocked` 事件才进入对照。基线是调度器当时记录的第一道门禁，候选列出已执行上游的评审缺口（`acceptance`、`decision`、`evidence`）；逐边交给既有门禁函数核对，不重新执行任务。多覆盖一道且没有误报才留存；两者相同记为 `no_gain`，校验失败记为 `rejected`。每个正常波次最多一条，保留最新 64 条。没有候选时保留原流程。
 
@@ -89,7 +102,7 @@ CLM 区分配置、指针和实际工具结果。Carry 决策收据只在显式�
 
 Windows 的 CPU 利用率来自 [GetSystemTimes](https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-getsystemtimes) 的忙碌时间增量；超过 64 个逻辑处理器时仅代表调用线程的处理器组。RAM 来自 OS 总/空闲内存，另显示 OMP 常驻内存。Windows 当前/最大 CPU 频率用 [CallNtPowerInformation](https://learn.microsoft.com/windows/win32/api/powerbase/nf-powerbase-callntpowerinformation) 报告，不代表实测有效频率。没有可靠渠道可读 CPU 温度。GPU 温度、功率、利用率、显存沿用[共享采样](GPU-TELEMETRY.zh-CN.md)，GPU/显存时钟单独按设备 UUID 读取，并带各自时间，不参与准入。非 NVIDIA、驱动缺列、过期和传输不完整明确显示未知；曲线不重复采同一个 GPU 样本。
 
-界面只读取已有数据库、会话和账本。历史查询在 Worker，开窗才读取深层来源；最多 2,048 个索引请求、2,048 个分支条目、384 个账本事件、32 个开发对照、48 个收据和每设备 32 点曲线。本会话额外原生决策只保留 128 条内存记录，不新增常驻数据库、服务、提示或 provider 请求。无可核验记录的范围统一标为缺失或不可归因，而不是零消耗。
+浏览面板只读取已有数据库、会话和账本。队列移位由操作者显式触发。Worker 每次展示最近 12 个已结束批次。历史查询最多读取 2,048 个索引请求、2,048 个分支条目、384 个账本事件、32 个开发对照、48 个收据和每设备 32 点曲线。本会话额外原生决策只保留 128 条记录。浏览不发起 provider 请求。缺少记录的范围显示为缺失或不可归因。
 
 设计参考：[OpenTelemetry 日志模型](https://opentelemetry.io/docs/specs/otel/logs/data-model/) 区分来源和关联键；[Grafana Explore](https://grafana.com/docs/grafana/latest/explore/logs-integration/) 的列表、筛选和详情。没有引入遥测后端。
 

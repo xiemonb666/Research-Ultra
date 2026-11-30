@@ -12,6 +12,7 @@ export interface PanelItem {
 	agent?: string;
 	timeline?: string;
 	replyTo?: string;
+	queueRank?: number;
 	tone?: Tone;
 	wrapLabel?: boolean;
 	initialOpen?: boolean;

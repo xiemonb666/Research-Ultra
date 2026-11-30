@@ -5,6 +5,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -34,11 +35,11 @@ class NetworkContracts(unittest.TestCase):
             self.peers[name] = self.actor(name, "touch")["actor"]
         self.network("alpha", "grant", "alpha", "beta", "--scopes", SCOPE)
 
-    def command(self, name, script, args, raw=None, *, status=0):
+    def command(self, name, script, args, raw=None, *, status=0, environment=None):
         process = subprocess.run([sys.executable, "-B", str(CORE / script), *map(str, args)], cwd=self.projects[name],
                                  input=json.dumps(raw).encode() if raw is not None else None, capture_output=True, timeout=8,
                                  env={**os.environ, "OMP_RU_NETWORK_DB": str(self.bank), "OMP_RU_KNOWLEDGE_DB": str(self.knowledge),
-                                      "PYTHONIOENCODING": "utf-8"})
+                                      "PYTHONIOENCODING": "utf-8", **(environment or {})})
         self.assertEqual(process.returncode, status, (script, args, process.stderr.decode()))
         return process.stderr.decode() if status else json.loads(process.stdout)
 
@@ -56,6 +57,117 @@ class NetworkContracts(unittest.TestCase):
         return self.actor(sender, "request", to=self.peers[receiver], key=key, question="Check a discrete update identity",
                           context="The reference is exact integer arithmetic.", deliverable="One counterexample",
                           acceptance="Independent rational recalculation", deps=list(deps))["request"]
+
+    def test_verified_checkout_rebind_preserves_authority_and_recovers_interruption(self):
+        original = self.projects["alpha"]
+        moved = self.root / "renamed-alpha"
+        catalog = self.root / "assets.sqlite"
+        fixture_home = self.root / "fixture-home"
+        fixture_home.mkdir()
+        environment = {"HOME": str(fixture_home), "USERPROFILE": str(fixture_home),
+                       "OMP_RU_ASSETS_DB": str(catalog), "OMP_RU_ASSETS_NETWORK": str(self.bank)}
+
+        def assets(name, domain, operation, payload=None):
+            args = ["--db", catalog, "--network", self.bank, "--project", self.projects[name], domain, operation]
+            if payload is not None:
+                declaration = self.root / "asset-input.json"
+                declaration.write_text(json.dumps(payload), encoding="utf-8")
+                args.append(declaration)
+            return self.command(name, "research_assets.py", args)
+
+        def rebind(name, *, status=0):
+            return self.command(name, "research_network.py", ("--db", self.bank, "--project", self.projects[name],
+                 "--knowledge", self.knowledge, "rebind", "alpha", "--from", original), status=status, environment=environment)
+
+        draft = assets("alpha", "rpg", "propose", {"id": "paired-units", "expected": 0, "title": "Use paired units",
+                      "summary": "Compare the recorded pairs.", "body": "Retain paired units in the experiment.", "scope": "project"})
+        assets("alpha", "rpg", "approve", {"id": draft["id"], "version": draft["version"], "expected": draft["head"], "reason": "Approved."})
+        policy = assets("alpha", "rpg", "effective")["pins"]
+        self.assertEqual(policy, [[draft["id"], 2]])
+        self.assertEqual(assets("beta", "rpg", "effective")["pins"], [])
+        for project in ("alpha", "beta"):
+            self.command(project, "tasks.py", ("knowledge-enroll", project))
+        data = b"The paired observation is 193 mm.\n"
+        (original / "source.txt").write_bytes(data)
+        digest = sha256(data).hexdigest()
+        observed = self.root / "observation.json"
+        observed.write_text(json.dumps({"id": "control", "expected": 0, "subject": "Paired observation", "acquisition": "procedure-v1",
+            "unit": "mm", "category": "result", "path": "source.txt", "lines": [1, 1], "sha256": digest}), encoding="utf-8")
+        self.command("alpha", "tasks.py", ("evidence-publish", observed))
+        published = self.root / "publish.json"
+        published.write_text(json.dumps({"id": "paired-release", "expected": 0, "kind": "diagnostic", "title": "Paired observation",
+            "statement": "The observed difference is 193 mm.", "conditions": "Compare the same paired units.",
+            "falsifier": "Repeat with the frozen control.", "audience": ["beta"], "evidence": [["control", 1]]}), encoding="utf-8")
+        self.command("alpha", "tasks.py", ("knowledge-publish", published))
+        mail = self.actor("alpha", "send", to=self.peers["beta"], key="before-move", text="Open the paired result.",
+                          evidence=[["paired-release", 1]])["message"]
+        publication = self.actor("beta", "inbox", message=mail)["message"]
+        evidence = assets("alpha", "evidence", "append", {"source": {"kind": "local", "path": "source.txt", "sha256": digest},
+                          "expected": 0, "audience": ["beta"]})
+        reference = {"id": evidence["id"], "version": 1}
+        assets("alpha", "rkg", "create", {"id": "paired-result", "title": "Paired result", "kind": "experiment_result",
+                                          "evidence": [[evidence["id"], 1]]})
+        actor = self.local("alpha", "join")["actor"]
+        self.local("alpha", "define", tasks=[{"id": "protocol-task", "work": "Compare the frozen paired observation."}])
+        self.local("alpha", "science_question", id="paired-question", question="Is the observation within the bound?",
+                   scope="Paired measurement", hypotheses=[
+                       {"id": "within", "mechanism": "Bounded response", "conditions": "Fixed pair", "falsifier": "Above 200 mm"},
+                       {"id": "above", "mechanism": "Unbounded response", "conditions": "Fixed pair", "falsifier": "At most 200 mm"}])
+        protocol = self.command("alpha", "tasks.py", ("collaborate",), {"origin": self.origins["alpha"], "action": "science_experiment", "data": {
+            "id": "paired-protocol", "question": "paired-question", "task": "protocol-task", "intervention": "Compare the paired control",
+            "controls": {"positive": "200 mm", "negative": "201 mm"}, "stop": "Read the pair once", "outcomes": ["pass", "fail"],
+            "predictions": {"within": ["pass"], "above": ["fail"]}, "upper": {"seconds": 5, "quota": 0, "gpu_seconds": 0}}}, environment=environment)
+        self.assertEqual(protocol["rpg"]["versions"], policy)
+
+        def frozen(path):
+            with closing(sqlite3.connect(path / ".ru-tasks/state.sqlite")) as db:
+                return (db.execute("SELECT body,digest FROM ru_experiments WHERE id='paired-protocol'").fetchone(),
+                        db.execute("SELECT spec,digest FROM tasks WHERE id='protocol-task'").fetchone())
+
+        snapshot = frozen(original)
+        grants = self.network("alpha", "inspect")["grants"]
+        self.projects["wrong"] = self.root / "wrong-ledger"
+        shutil.copytree(self.projects["beta"], self.projects["wrong"])
+        self.assertIn("different checkout", rebind("wrong", status=2))
+        self.assertIn("already registered", rebind("beta", status=2))
+        original.rename(moved)
+        self.projects["alpha"] = moved
+        self.assertIn("different checkout", self.local("alpha", "board", status=2))
+        ledger = moved / ".ru-tasks/state.sqlite"
+        moved.rename(original)
+        self.projects["alpha"] = original
+        self.local("alpha", "define", tasks=[{"id": "active-claim", "work": "Hold actual local collaboration work."}])
+        claim = self.local("alpha", "claim", task="active-claim")
+        original.rename(moved)
+        self.projects["alpha"] = moved
+        self.assertIn("claimed", rebind("alpha", status=2))
+        moved.rename(original)
+        self.projects["alpha"] = original
+        self.local("alpha", "release", task="active-claim", fence=claim["fence"])
+        original.rename(moved)
+        self.projects["alpha"] = moved
+        with closing(sqlite3.connect(ledger)) as db, db:
+            db.execute("""CREATE TRIGGER interrupt_rebind BEFORE INSERT ON settings WHEN new.key='collaboration_path_v1'
+                       BEGIN SELECT RAISE(ABORT,'interrupted'); END""")
+        self.assertIn("could not be verified", rebind("alpha", status=2))
+        self.assertFalse(self.network("alpha", "eligible")["eligible"])
+        self.network("alpha", "prepare-local", status=2)
+        with closing(sqlite3.connect(ledger)) as db, db:
+            db.execute("DROP TRIGGER interrupt_rebind")
+        self.assertEqual(rebind("alpha"), {"project_id": "alpha", "state": "rebound"})
+        self.assertEqual(rebind("alpha"), {"project_id": "alpha", "state": "already_rebound"})
+        self.assertEqual(frozen(moved), snapshot)
+        self.assertEqual(self.network("alpha", "inspect")["grants"], grants)
+        self.assertEqual(self.actor("alpha", "touch")["actor"], self.peers["alpha"])
+        self.assertEqual(self.local("alpha", "join")["actor"], actor)
+        self.assertEqual(assets("alpha", "rpg", "effective")["pins"], policy)
+        self.assertEqual(assets("alpha", "rkg", "get", {"id": "paired-result"})["kind"], "experiment_result")
+        self.assertEqual(assets("beta", "evidence", "open", reference)["status"], "verified")
+        self.assertEqual(self.actor("beta", "inbox", message=mail)["message"], publication)
+        original.mkdir()
+        self.projects["retired"] = original
+        self.assertFalse(self.network("retired", "eligible")["eligible"])
+        self.network("retired", "prepare-local", status=2)
 
     def test_terminal_access_decisions_are_exact_additive_and_fenced(self):
         def decide(name, request, answer, expected=0):

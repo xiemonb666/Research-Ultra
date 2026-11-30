@@ -1,7 +1,7 @@
 import { lstat, realpath } from "node:fs/promises";
-import { isAbsolute } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { withReadOnlyDb, type Source } from "./control_center_data";
-import { checkoutFingerprint, type EventSlice } from "./control_center_observation";
+import { checkoutFingerprint, ledgerIdentity, type EventSlice } from "./control_center_observation";
 
 const identity = /^[a-z0-9][a-z0-9_-]{0,71}$/;
 const types = ["finding", "theorem", "failure", "hypothesis", "mechanism", "diagnostic", "transfer", "literature",
@@ -11,7 +11,16 @@ const types = ["finding", "theorem", "failure", "hypothesis", "mechanism", "diag
 export async function knowledgeEvidence(path: string, root: string): Promise<Source<EventSlice>> {
 	try {
 		if (!isAbsolute(path) || !isAbsolute(root) || await realpath(path) !== path || !(await lstat(path)).isFile()) return { state: "unavailable" };
-		const scope = checkoutFingerprint(root);
+		let scope = checkoutFingerprint(root);
+		const ledger = join(root, ".ru-tasks", "state.sqlite");
+		try {
+			if (await realpath(ledger) !== ledger || !(await lstat(ledger)).isFile()) return { state: "unavailable" };
+			const bound = withReadOnlyDb(ledger, db => ledgerIdentity(db, root));
+			if (bound.state !== "ready") return { state: "unavailable" };
+			scope = bound.value ?? scope;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") return { state: "unavailable" };
+		}
 		return withReadOnlyDb(path, db => {
 			const member = db.query<{ id: string }, [string, string]>("SELECT id FROM projects WHERE scope=? AND path=?").get(scope, root);
 			if (!member || !identity.test(member.id)) throw new Error("knowledge audience not established");

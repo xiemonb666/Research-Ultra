@@ -4,6 +4,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 from fractions import Fraction
 from hashlib import sha256
@@ -44,6 +45,27 @@ TABLES = (
          AND EXISTS (SELECT 1 FROM ru_experiments WHERE task=new.id
                      AND digest IS NOT json_extract(new.allocation,'$.science_protocol'))
         BEGIN SELECT RAISE(ABORT,'scientific task requires the 0.2 discovery admission checks'); END""",
+)
+RPG_FENCES = (
+    """CREATE TRIGGER IF NOT EXISTS ru_rpg_admission BEFORE UPDATE OF state ON tasks
+        WHEN old.state='queued' AND new.state IN ('running','external','claimed')
+        AND EXISTS (SELECT 1 FROM ru_experiments WHERE task=new.id AND json_type(body,'$.rpg')='object'
+                    AND json_extract(body,'$.rpg.digest') IS NOT json_extract(new.allocation,'$.rpg_authority'))
+        BEGIN SELECT RAISE(ABORT,'governed experiments need the current RPG driver'); END""",
+    """CREATE TRIGGER IF NOT EXISTS ru_rpg_attestation BEFORE INSERT ON gates
+        WHEN new.kind IN ('acceptance','evidence') AND EXISTS (SELECT 1 FROM ru_experiments
+            WHERE task=new.task AND json_type(body,'$.rpg')='object'
+            AND json_extract(body,'$.rpg.digest') IS NOT json_extract(new.data,'$.rpg_authority'))
+        BEGIN SELECT RAISE(ABORT,'governed review needs the current RPG driver'); END""",
+    """CREATE TRIGGER IF NOT EXISTS ru_rpg_successor BEFORE INSERT ON ru_experiments
+        WHEN json_type(new.body,'$.rpg') IS NOT 'object' AND EXISTS (
+            SELECT 1 FROM ru_experiments WHERE id=new.parent AND json_type(body,'$.rpg')='object')
+        BEGIN SELECT RAISE(ABORT,'governed successor needs the current RPG driver'); END""",
+    """CREATE TRIGGER IF NOT EXISTS ru_rpg_registration BEFORE INSERT ON ru_experiments
+        WHEN json_type(new.body,'$.rpg') IS NOT 'object' AND json_type(new.body,'$.custodian') IS NOT 'object'
+            AND EXISTS (SELECT 1 FROM settings WHERE key='rpg_catalog') AND NOT EXISTS (
+                SELECT 1 FROM ru_experiments WHERE id=new.parent AND json_type(body,'$.rpg')='object')
+        BEGIN SELECT RAISE(ABORT,'governed registration needs the current RPG driver'); END""",
 )
 
 def verify_review_signature(public_key, signed, signature):
@@ -173,8 +195,8 @@ class Discovery:
         require(row is not None, "unknown research question")
         return row["parent"], json.loads(row["body"])
 
-    def experiment(self, data, *, allow_custodian=False):
-        keys(data, "id question task parent intervention controls stop outcomes predictions upper evidence pairedSign custodian design", "scientific experiment")
+    def experiment(self, data, *, allow_custodian=False, origin=None):
+        keys(data, "id question task parent intervention controls stop outcomes predictions upper evidence pairedSign custodian design knowledge", "scientific experiment")
         name, question, task = (ident(data.get(field)) for field in ("id", "question", "task"))
         _, design = self.load_question(question)
         shared_ref = data.get("design")
@@ -243,6 +265,7 @@ class Discovery:
         if shared_ref is not None:
             body["design"] = shared_ref
         if "custodian" in data:
+            require("knowledge" not in data, "sealed evaluator registration uses its own frozen evidence scope")
             require(allow_custodian, "register evaluator authority using the operator CLI")
             if self.db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='ru_harness_arms'").fetchone():
                 require(self.db.execute("SELECT 1 FROM ru_harness_arms WHERE task=?", (task,)).fetchone() is None,
@@ -251,17 +274,35 @@ class Discovery:
             require(self.db.execute("SELECT 1 FROM ru_experiments WHERE json_extract(body,'$.custodian.casesSha256')=?",
                                     (custodian["casesSha256"],)).fetchone() is None, "sealed case inventory has already been enrolled")
             body["custodian"] = custodian
+        else:
+            from research_assets import freeze_principles
+
+            pins = freeze_principles(self.store, task, origin, data.get("knowledge", []))
+            if pins is not None:
+                body["rpg"] = pins
+                for statement in RPG_FENCES:
+                    self.db.execute(statement)
         digest = fingerprint([self.store.setting(COLLAB_SCOPE), question, name, task, parent, body])
         self.db.execute("INSERT INTO ru_experiments VALUES(?,?,?,?,?,?,?)", (name, json_text(body), digest, question, task, parent, alpha))
         self.store.event(task, "science_experiment_registered", {"question": question, "experiment": name, "protocol": digest})
-        return {"experiment": name, "protocol": digest}
+        return {"experiment": name, "protocol": digest, **({"rpg": body["rpg"]} if "rpg" in body else {})}
 
-    def admission(self, row):
+    def admission(self, row, *, verify_governance=False, allocation=None):
         node = self.db.execute("SELECT body,digest FROM ru_experiments WHERE task=?", (row["id"],)).fetchone()
         if node is None:
             return None, None
         spec = row["spec"]
-        seconds, quota, gpu_seconds = resource_limits(json.loads(node["body"])["upper"], allow_unknown=True)
+        body = json.loads(node["body"])
+        if (verify_governance or allocation is not None) and "rpg" in body:
+            from research_assets import check_governed_experiment
+
+            try:
+                check_governed_experiment(self.store, body["rpg"])
+            except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as error:
+                return node["digest"], str(error)[:160] if isinstance(error, TaskError) else "governance authority could not be verified"
+            if allocation is not None:
+                allocation["rpg_authority"] = body["rpg"]["digest"]
+        seconds, quota, gpu_seconds = resource_limits(body["upper"], allow_unknown=True)
         if None in (seconds, quota, gpu_seconds):
             return node["digest"], "scientific resource ceiling is unverified"
         if spec["argv"] is not None and (seconds < spec["timeout"] or
@@ -350,6 +391,11 @@ class Discovery:
         if node is None:
             return None
         body = json.loads(node["body"])
+        if "rpg" in body:
+            from research_assets import check_governed_experiment
+
+            check_governed_experiment(self.store, body["rpg"])
+            mark["rpg_authority"] = body["rpg"]["digest"]
         self.evidence.check(body["evidence"], verify=True)
         verdict = self.parse_review(node, body, mark, completion, verify_seal=True)
         if kind == "acceptance":

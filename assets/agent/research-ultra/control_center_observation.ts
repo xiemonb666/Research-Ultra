@@ -51,12 +51,19 @@ export function checkoutFingerprint(root: string) {
 	return createHash("sha256").update(encoded).digest("hex");
 }
 
+export function ledgerIdentity(db: Database, root: string): string | undefined {
+	const rows = db.query<{ key: string; data: string | null }, []>(
+		"SELECT key,CASE WHEN length(data)<=128 THEN data END AS data FROM settings WHERE key IN ('collaboration_v1','collaboration_path_v1')").all();
+	const identity = rows.find(row => row.key === "collaboration_v1");
+	const binding = rows.find(row => row.key === "collaboration_path_v1");
+	if (!identity && !binding) return undefined;
+	if (!identity?.data || !/^"[a-f0-9]{64}"$/.test(identity.data) ||
+		(binding ?? identity).data !== JSON.stringify(checkoutFingerprint(root))) throw new Error("checkout scope");
+	return identity.data.slice(1, -1);
+}
+
 export function ledgerScope(db: Database, root: string): "scheduler" | "project" {
-	const record = db.query<{ data: string | null }, []>(
-		"SELECT CASE WHEN length(data)<=128 THEN data END AS data FROM settings WHERE key COLLATE BINARY='collaboration_v1'").get();
-	if (!record) return "scheduler";
-	if (record.data !== JSON.stringify(checkoutFingerprint(root))) throw new Error("checkout scope");
-	return "project";
+	return ledgerIdentity(db, root) === undefined ? "scheduler" : "project";
 }
 
 export function object(value: unknown): Record<string, unknown> | undefined {

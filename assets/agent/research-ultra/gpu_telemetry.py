@@ -6,20 +6,31 @@ import hashlib
 import io
 import json
 import math
+import ntpath
 import os
 import re
 import socket
 import sqlite3
 import subprocess
+import sys
 import time
+import xml.etree.ElementTree as ET
 from contextlib import closing
 from pathlib import Path
+
+if __name__ == "__main__" and sys.flags.isolated:
+    # Control Center runs this installed script with -I. Allow imports from its verified release directory only.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from task_process import process_identity, system_windows_directory
 
 SCHEMA = 1
 REUSE_S = 2.0
 MAX_AGE_S = 4.0
 QUERY_TIMEOUT = 1.5
 MAX_OUTPUT = 512 * 1024
+MAX_XML = 4 * 1024**2
+IDLE_PCT = 5
 GPU_ID = re.compile(r"GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\Z", re.I | re.ASCII)
 DECIMAL = re.compile(r"[0-9]+(?:\.[0-9]+)?\Z", re.ASCII)
 INTEGER = re.compile(r"[0-9]+\Z", re.ASCII)
@@ -29,10 +40,25 @@ GPU_FIELDS = {
     "driver_model.current": "driver_model", "pstate": "pstate", "utilization.gpu": "busy_pct", "memory.used": "used_mib",
     "memory.free": "free_mib", "memory.total": "total_mib", "temperature.gpu": "temperature_c", "power.draw": "watts",
     "power.limit": "power_limit_w",
+    "utilization.memory": "memory_busy_pct",
 }
 APP_FIELDS = ("gpu_uuid", "pid", "used_gpu_memory")
 HOST_ENV = frozenset({"PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "PROGRAMFILES", "PROGRAMFILES(X86)",
                       "PROGRAMW6432", "PROGRAMDATA", "TEMP", "TMP", "TMPDIR"})
+# Match the full Windows image path or a known signed desktop package, never an executable name alone.
+DESKTOP_IMAGES = (
+    r"SystemApps\ShellExperienceHost_cw5n1h2txyewy\ShellExperienceHost.exe",
+    r"SystemApps\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\StartMenuExperienceHost.exe",
+    r"System32\dwm.exe",
+    r"SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\TextInputHost.exe",
+    r"SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\SearchHost.exe",
+    r"System32\Taskmgr.exe",
+    "explorer.exe",
+)
+DESKTOP_PACKAGES = {
+    "microsoft.windowsterminal_8wekyb3d8bbwe": "windowsterminal.exe",
+    "microsoft.windowsterminalpreview_8wekyb3d8bbwe": "windowsterminal.exe",
+}
 
 
 def windows_program_files():
@@ -84,6 +110,12 @@ class Smi:
 
     def query(self, kind, fields, deadline):
         argv = [self.exe, f"--query-{kind}={','.join(fields)}", "--format=csv,noheader,nounits"]
+        return self.capture(argv, fields, deadline, MAX_OUTPUT)
+
+    def process_types(self, deadline):
+        return self.capture([self.exe, "-q", "-x"], (), deadline, MAX_XML)
+
+    def capture(self, argv, fields, deadline, limit):
         start = time.monotonic()
         started_at = time.time()
         stdout, stderr, exit_code, error = b"", b"", None, None
@@ -99,8 +131,8 @@ class Smi:
                 stdout, stderr, error = exc.output or b"", exc.stderr or b"", "timeout"
             except OSError:
                 error = "launch_failed"
-        too_long = len(stdout) > MAX_OUTPUT or len(stderr) > MAX_OUTPUT
-        text, err = decode(stdout[:MAX_OUTPUT]), decode(stderr[:MAX_OUTPUT])
+        too_long = len(stdout) > limit or len(stderr) > limit
+        text, err = decode(stdout[:limit]), decode(stderr[:limit])
         if too_long:
             error = "output_limit"
         elif error is None and exit_code != 0:
@@ -163,7 +195,7 @@ def value(token, style="text"):
 def parse_devices(text, fields):
     raw, complete = rows(text)
     built, conflicted = {}, set()
-    types = {"index": "index", "busy_pct": "busy_pct", **{n: "number" for n in
+    types = {"index": "index", "busy_pct": "busy_pct", "memory_busy_pct": "busy_pct", **{n: "number" for n in
              ("used_mib", "free_mib", "total_mib", "temperature_c", "watts", "power_limit_w")}}
     for row in raw:
         if len(row) != len(fields):
@@ -228,6 +260,70 @@ def parse_processes(text, fields, devices):
     return complete
 
 
+def typed_rosters(text):
+    if "<!ENTITY" in text:
+        raise ValueError("unexpected XML entity declaration")
+    root = ET.fromstring(text)
+    gpus = root.findall("gpu")
+    if root.tag != "nvidia_smi_log" or int(root.findtext("attached_gpus", "-1")) != len(gpus):
+        raise ValueError("incomplete physical GPU inventory")
+    found = {}
+    for gpu in gpus:
+        uuid = gpu.findtext("uuid", "").strip().lower()
+        processes = gpu.find("processes")
+        if not GPU_ID.fullmatch(uuid) or uuid in found or processes is None or (processes.text or "").strip() not in ("", "None"):
+            raise ValueError("incomplete process roster")
+        entries = found[uuid] = {}
+        for row in processes:
+            pid, state = value(row.findtext("pid", "").strip(), "pid")
+            if (row.tag != "process_info" or state != "ok" or pid in entries or
+                    any(row.findtext(field, "N/A").strip() not in ("N/A", "[N/A]")
+                        for field in ("gpu_instance_id", "compute_instance_id"))):
+                raise ValueError("ambiguous process mapping")
+            memory, memory_state = value(row.findtext("used_memory", "").strip().removesuffix(" MiB"), "number")
+            entries[pid] = (row.findtext("type", "").strip(), row.findtext("process_name", ""), memory, memory_state)
+    return found
+
+
+def correlate_processes(frame, typed, *, windows):
+    devices = frame["gpus"]
+    desktop = {ntpath.normcase(ntpath.join(windows, name)) for name in DESKTOP_IMAGES} if windows else set()
+    started = int(frame["started_at"] * 10_000_000)
+    identities = {}
+    for uuid, device in devices.items():
+        compute = {p["pid"]: p for p in device["processes"]}
+        records = typed.get(uuid, {})
+        # Disagreement on one card cannot establish absence there or invalidate a separately matched card.
+        matched = compute.keys() == {pid for pid, row in records.items() if row[0] in ("C", "C+G")}
+        device["process_state"] = "ok" if uuid in typed and matched else "partial"
+        for pid in compute.keys() | records.keys():
+            kind, reported, memory, memory_state = records.get(pid, ("", "", None, "unavailable"))
+            process = compute.get(pid) or {"pid": pid, "used_mib": memory, "memory_state": memory_state}
+            if pid not in identities:
+                identities[pid] = process_identity(pid, image=bool(desktop))
+            alive, created, image, family = identities[pid]
+            path = ntpath.normcase(image) if image else ""
+            packaged = bool(family and DESKTOP_PACKAGES.get(family.casefold()) == ntpath.basename(path))
+            if alive == "gone":
+                state = "stale"
+            elif alive != "live" or created is None or (windows and created > started):
+                state = "unknown"
+            elif kind == "G":
+                state = "desktop"
+            elif (kind == "C+G" and (device["driver_model"] or "").upper() == "WDDM"
+                  and (path in desktop or packaged) and ntpath.normcase(reported) == path
+                  and device["memory_busy_pct"] is not None):
+                idle = all(device[key] is not None and device[key] <= IDLE_PCT for key in ("busy_pct", "memory_busy_pct"))
+                state = "idle_context" if idle else "desktop"
+            else:
+                state = "compute" if kind in ("C", "C+G") else "unknown"
+            process.update(type=kind or None, state=state, created=created)
+            if pid not in compute:
+                device["processes"].append(process)
+        device["processes"].sort(key=lambda p: p["pid"])
+    return typed.keys() == devices.keys()
+
+
 def new_frame():
     return {"schema": SCHEMA, "id": f"{time.time_ns():x}", "source": "nvidia-smi", "started_at": time.time(),
             "started_mono": time.monotonic(), "max_age_s": MAX_AGE_S, "queries": {}, "gpus": {}}
@@ -237,11 +333,10 @@ def probe(smi):
     frame = new_frame()
     statuses = frame["queries"]
     if smi is None:
-        statuses.update(device={"state": "not_found"}, compute={"state": "not_found"})
+        statuses.update(device={"state": "not_found"}, compute={"state": "not_found"}, processes={"state": "not_found"})
         return frame
     deadline = frame["started_mono"] + MAX_AGE_S
-    # Reserve half the acquisition window for PID enumeration even if optional columns need retrying.
-    text, err, record = smi.supported("gpu", GPU_FIELDS, {"uuid", "index"}, deadline - MAX_AGE_S / 2)
+    text, err, record = smi.supported("gpu", GPU_FIELDS, {"uuid", "index"}, deadline - 2)
     statuses["device"] = record
     if record["state"] == "ok":
         devices, complete = parse_devices(text, record["fields"])
@@ -250,10 +345,21 @@ def probe(smi):
             record["state"] = "partial"
     else:
         devices = frame["gpus"]
-    text, err, apps = smi.supported("compute-apps", APP_FIELDS, {"gpu_uuid", "pid"}, deadline)
+    text, err, apps = smi.supported("compute-apps", APP_FIELDS, {"gpu_uuid", "pid"}, deadline - QUERY_TIMEOUT)
     statuses["compute"] = apps
     if apps["state"] == "ok" and (not parse_processes(text, apps["fields"], devices) or err.strip()):
         apps["state"] = "partial"
+    text, err, types = smi.process_types(deadline)
+    statuses["processes"] = types
+    rosters = {}
+    if types["state"] == "ok":
+        try:
+            rosters = typed_rosters(text)
+        except (ET.ParseError, ValueError):
+            types["state"] = "partial"
+    matched = correlate_processes(frame, rosters, windows=system_windows_directory())
+    if types["state"] == "ok" and (not matched or err.strip()):
+        types["state"] = "partial"
     return frame
 
 
@@ -268,20 +374,27 @@ def age(frame, *, now=None, monotonic=None):
 def admission_devices(frame, *, now=None, monotonic=None):
     if age(frame, now=now, monotonic=monotonic) >= MAX_AGE_S or frame["queries"]["device"]["state"] != "ok":
         return {}
-    known = frame["queries"]["compute"]["state"] == "ok"
+    known = all(frame["queries"][key]["state"] == "ok" for key in ("compute", "processes"))
     return {uuid: {"index": d["index"], "busy_pct": d["busy_pct"], "free_mib": d["free_mib"],
-                   "compute_pids": [p["pid"] for p in d["processes"]] if known else None,
+                   "memory_busy_pct": d["memory_busy_pct"],
+                   "processes": d["processes"] if known and d["process_state"] == "ok" else None,
                    "sample_started": frame["started_mono"]}
             for uuid, d in frame["gpus"].items() if d["index"] is not None and d["total_mib"] is not None
             and d["free_mib"] is not None and 0 <= d["free_mib"] <= d["total_mib"] and d["total_mib"] > 0}
 
 
-def public(frame):
+def public(frame, *, owns=None):
     if frame is None:
         return {"gpus": {}, "gpu_sample": None}
     elapsed = age(frame)
-    known = all(frame["queries"][name]["state"] == "ok" for name in ("device", "compute"))
-    gpus = {uuid: {**d, "processes": d["processes"] if known or d["processes"] else None} for uuid, d in frame["gpus"].items()}
+    known = all(q["state"] == "ok" for q in frame["queries"].values())
+    gpus = {}
+    for uuid, device in frame["gpus"].items():
+        processes = device["processes"]
+        if owns is not None and elapsed < MAX_AGE_S:
+            processes = [{**p, "state": "ru_compute"} if p.get("state") == "compute" and owns(uuid, p["pid"], p["created"]) else p
+                         for p in processes]
+        gpus[uuid] = {**device, "processes": processes if processes or known and device["process_state"] == "ok" else None}
     return {"gpus": gpus, "gpu_sample": {**{k: frame[k] for k in ("schema", "id", "source", "started_at", "max_age_s", "queries")},
                                          "age_s": elapsed if math.isfinite(elapsed) else None, "stale": elapsed >= MAX_AGE_S}}
 
@@ -298,7 +411,7 @@ def cache_scope(exe, env):
             return None
         session = data.value
     stat = Path(exe).stat()
-    context = [socket.gethostname(), session, exe, stat.st_size, stat.st_mtime_ns, sorted(env.items())]
+    context = ["typed-roster-v2", socket.gethostname(), session, exe, stat.st_size, stat.st_mtime_ns, sorted(env.items())]
     return hashlib.sha256(json.dumps(context).encode()).hexdigest()
 
 
@@ -319,7 +432,7 @@ def direct_cache_path(path):
     return legacy_name(target) == legacy_name(path)
 
 
-def collect_gpu(*, trace=None, fresh=False):
+def collect_gpu(*, trace=None, fresh=False, since=0.):
     env = nvidia_env()
     exe = nvidia_smi(env)
     if not exe:
@@ -340,7 +453,7 @@ def collect_gpu(*, trace=None, fresh=False):
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT frame FROM samples WHERE scope=?", (key,)).fetchone()
             prior = json.loads(row[0]) if row else None
-            if not fresh and prior and prior.get("schema") == SCHEMA and age(prior) < REUSE_S:
+            if not fresh and prior and prior.get("schema") == SCHEMA and prior["started_mono"] >= since and age(prior) < REUSE_S:
                 return prior
             frame = probe(source)
             db.execute("INSERT OR REPLACE INTO samples VALUES(?,?,?)", (key, frame["started_at"], json.dumps(frame)))

@@ -24,9 +24,11 @@ python -B $ru launch -- --max-time 20m --warn-cost 2 --max-cost 3
 
 **Alt+X** 打开全屏控制中心，`←` / `→` 切页，`Esc` 或 `q` 返回原草稿。`/research work` 直达任务页。批量、训练、数据与分析任务通过通用编排显式登记和审批，`/research run <ID>` 复用原生后台完成唤醒。打开界面只读取本地状态。[控制中心](CONTROL-CENTER.zh-CN.md) · [通用编排](TASKS.zh-CN.md)
 
+`/research rpg` 查看生效原则。`/research rkg` 查看知识索引。两页按 `z` 打开管理工作台。正式权限、收据和迁移操作见 [RPG 与 RKG](RPG-RKG.zh-CN.md)。
+
 ### 共享研究项目
 
-在可信科研项目目录使用 `launch`。交互会话默认加载 `research_project` 与 `research_lookup`。复杂任务由主 Agent 按可拆分的研究问题和反证需要组队，首次加入时创建项目账本。简单任务可由主 Agent 直接完成。需要管理本机作业时，使用 `tasks submit <plan.json>` 登记资源，然后按作业审批。`launch --no-project-tools` 可停用项目协作。
+在可信科研项目目录使用 `launch`。交互会话默认加载 `research_project` 与 `research_lookup`。复杂问题由主 Agent 按可拆分的问题和反证需要组队。首次加入时创建项目账本。单次训练、评估及多阶段本机实验均默认走[本机队列](TASKS.zh-CN.md#本机队列)。子 Agent 把计划或已审批任务 ID 交给所属项目的主 Agent 派发。`launch --no-project-tools` 可停用项目协作。
 
 同一安装根中的不同项目可按名称联系。向 Agent 说出目标项目和要核对的问题即可发起，接收端只对缺少的权限弹出确认。 [跨会话协作](COLLABORATION-IMPACT.zh-CN.md)
 
@@ -67,7 +69,7 @@ python -B $ru launch -- --max-time 20m --warn-cost 2 --max-cost 3
 1. 在 `research/STATE.md` 冻结问题、重要自然/负对照、可能改变科学结论的观测、数据/代码版本、资源上限及谁验收。原始结果、失败和反证保留在可回查位置。
 2. Sol 做推导与可测预测，Astra 用同版原件独立找反例；**先封存各自首判再交换争点**。条件式加入实验设计者或 Advisor，不广播完整对话。Advisor 检查关键主张、单位、缺控制、错引或复现；不能代替独立验收，也不把意见一致当成功。
 3. 若已有结果能区分假设，先验收并复用。否则选能改变下一步的最小试验，不按便宜程度单排。`experiment_design.py` 接受预冻结的假设、每项可能观察类别、重要竞争对、已独立验收的结果，以及扣除已扣/在途/核心预留后的秒数、quota、GPU 秒上限。它列出未被其它候选支配的试验，不执行实验、不判定假设真假，也不声称贝叶斯信息量。预算内有更高判别力和科研价值的方案可以有更高费用。
-4. 用可信 `run.py` 在干净 Git checkout 执行，输出根在 checkout 外。先小型 CPU/负对照，再按明确资源授权增加长程或 GPU。用 `run.py verify` 只读核对新收据，不把自动复述当数学证明。
+4. 用本机队列派发已授权的实验计划。在干净 Git checkout 冻结可信命令、种子和输入字节，并登记资源、超时及独立输出路径。先做小型 CPU 对照，再按明确授权申请长程或 GPU 资源。完成后核对执行记录、产物和验收，使用 `run.py verify` 只读核对已有收据。
 
 ```powershell
 $tools = "$HOME\.research-ultra\omp\agent\research-ultra"

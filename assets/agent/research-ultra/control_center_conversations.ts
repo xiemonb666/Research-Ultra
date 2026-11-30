@@ -227,7 +227,86 @@ function participantGroup(message: ResearchMessage): Omit<Group, "rows"> | undef
 	return { key: partial ? `partial:${message.id}` : `audience:${route}:${task}:${participants.join(":")}`, route, task, participants, partial };
 }
 
-interface Edge { sender: string; recipient: string; ids: number[]; task?: string }
+interface GraphMessage { id: number; item: PanelItem; replyTo?: number; ack?: boolean; inbox?: boolean }
+interface Edge { sender: string; recipient: string; messages: GraphMessage[]; task?: string }
+
+function compactNodeName(value: string) {
+	const name = value.replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, " ").trim();
+	if (Bun.stringWidth(name) <= 16) return name;
+	let cells = 0;
+	for (const { segment, index } of GRAPHEMES.segment(name)) {
+		cells += Bun.stringWidth(segment);
+		if (cells > 15) return name.slice(0, index) + "…";
+	}
+	return name;
+}
+
+/** Only disclosed delivery endpoints enter the graph. Each leaf opens the original message detail. */
+export class MailboxGraph {
+	private readonly edges = new Map<string, Edge>();
+	private deliveries = 0;
+
+	add(sender: string | undefined, recipient: string, message: GraphMessage) {
+		if (!sender || sender === recipient) return;
+		const key = `${sender}:${recipient}`, edge = this.edges.get(key);
+		if (edge) {
+			edge.messages.push(message);
+			if (edge.task !== message.item.task) edge.task = undefined;
+		} else this.edges.set(key, { sender, recipient, messages: [message], task: message.item.task });
+		this.deliveries++;
+	}
+
+	append(rows: PanelItem[], scope: "project" | "network", names: (id: string, exact?: boolean) => string,
+		canOpenAgent?: (id: string) => boolean): Row[] {
+		if (!this.edges.size) return [];
+		const zh = language() === "zh-CN", say = (en: string, cn: string) => zh ? cn : en;
+		const project = scope === "project", root = project ? "communication:edges" : "network:edges";
+		const unit = project ? say("recorded deliveries", "次已记录投递") : say("addressed messages", "条定向消息");
+		const ordered = [...this.edges].sort(([a, x], [b, y]) => y.messages.length - x.messages.length || a.localeCompare(b));
+		const listed = Math.min(ordered.length, INDEX_LIMIT), preview = Math.min(listed, 3);
+		const coverage = `${ordered.length} ${say("directed edges", "条有向关系")}${listed < ordered.length ? ` · ${say("showing", "显示")} ${listed}` : ""}`;
+		const total = project ? `${this.deliveries} ${say("identified mailbox deliveries", "次身份明确的邮箱投递")}`
+			: `${say("Message–recipient pairs", "消息与收件人对")} ${this.deliveries}`;
+		rows.push({ id: root, label: say("Communication relationships", "通信关系"), subtitle: `${coverage} · ${total}` });
+		const title = project ? say("Project mailbox graph", "项目邮箱图") : say("Addressed Network mail", "获准可见的网络邮件");
+		const graph: Row[] = [{ text: `${title} · ${preview}/${ordered.length} ${say("ties", "条关系")} · ${unit}`, tone: "dim" }];
+		const nodes = new Map<string, string>();
+		const node = (actor: string) => {
+			let label = nodes.get(actor);
+			if (label === undefined) {
+				label = `[${nodes.size + 1} ${compactNodeName(names(actor))}]`;
+				nodes.set(actor, label);
+			}
+			return label;
+		};
+		for (let i = 0; i < listed; i++) {
+			const [key, edge] = ordered[i]!, parent = `edge:${key}`, count = edge.messages.length;
+			const from = node(edge.sender), to = node(edge.recipient);
+			if (i < preview) graph.push({ text: `${from} ─${count}→ ${to}`, raw: true });
+			const subtitle = !project && count === 1 ? say("1 addressed message", "1 条定向消息") : `${count} ${unit}`;
+			const evidence: Row[] = [{ text: `${names(edge.sender, true)} → ${names(edge.recipient, true)}` }, { text: subtitle }];
+			rows.push({ id: parent, parent: root, label: `${from} → ${to}`, subtitle, task: edge.task,
+				search: `${key} ${names(edge.sender)} ${names(edge.recipient)}`, wrapLabel: true,
+				agent: canOpenAgent?.(edge.recipient) ? edge.recipient : undefined,
+				detail: [{ title: say("Directional mailbox deliveries", "有向邮箱投递"), rows: evidence }] });
+			let acked = 0, returned = 0, replies = 0;
+			for (const message of edge.messages) {
+				const { item, id, replyTo } = message, facts: string[] = [];
+				if (message.ack) { acked++; facts.push(say("Mailbox ack", "邮箱确认")); }
+				if (message.inbox) { returned++; facts.push(say("Inbox result", "收件箱返回")); }
+				if (replyTo !== undefined) { replies++; facts.push(`${say("Reply to", "回复")} #${replyTo}`); }
+				rows.push({ id: `${parent}:message:${id}`, parent, label: `#${id}`, subtitle: facts.join(" · ") || undefined,
+					detail: item.detail, task: item.task, timeline: item.timeline, replyTo: item.replyTo, agent: item.agent });
+			}
+			if (project) evidence.push({ text: `${say("Deliveries with mailbox ack", "有邮箱确认的投递")} ${acked}/${count}` },
+				{ text: `${say("Deliveries with matched inbox result", "有匹配收件箱返回的投递")} ${returned}/${count}` });
+			evidence.push({ text: `${say("Messages carrying an explicit reply ID", "带明确回复编号的消息")} ${replies}/${count}` },
+				{ text: edge.messages.map(message => `#${message.id}`).join(", ") },
+				{ text: say("Human reading and causal influence are unknown.", "是否有人阅读以及因果影响均未知。"), tone: "dim" });
+		}
+		return graph;
+	}
+}
 
 export function conversationBrowser(research: ResearchEvidence | undefined, events: readonly Observation[]): PanelBrowser {
 	const locale = language();
@@ -248,8 +327,8 @@ export function conversationBrowser(research: ResearchEvidence | undefined, even
 	const unknownMessages: PanelItem[] = [];
 	const pending: PanelItem[] = [];
 	const openReplies: PanelItem[] = [];
-	const edges = new Map<string, Edge>();
-	let pendingCount = 0, deliveryCount = 0;
+	const graph = new MailboxGraph();
+	let pendingCount = 0;
 	const recipientTitle = say("Recipient", "收件人");
 	const commitment = say("Ledger commitment", "账本提交");
 	const delivered = say("Mailbox delivery recorded", "已记录邮箱投递");
@@ -263,7 +342,6 @@ export function conversationBrowser(research: ResearchEvidence | undefined, even
 	const topicTitle = say("Topic", "主题");
 	const replyTo = say("Reply to", "回复");
 	const diagnosticsKey = "communication:diagnostics";
-	const edgeKey = "communication:edges";
 	const pendingKey = "communication:unacknowledged";
 	const replyKey = "communication:no-observed-reply";
 
@@ -365,14 +443,7 @@ export function conversationBrowser(research: ResearchEvidence | undefined, even
 				if (pending.length < INDEX_LIMIT) pending.push({ ...item, id: `pending:${item.id}:${recipient}`, parent: pendingKey,
 					label: `${recipientTitle} · ${names(recipient)} · ${item.label}`, agent: members.has(recipient) ? recipient : undefined });
 			}
-			if (!sender || sender === recipient) continue;
-			deliveryCount++;
-			const edgeId = `${sender}:${recipient}`;
-			const edge = edges.get(edgeId);
-			if (edge) {
-				edge.ids.push(id);
-				if (edge.task !== task) edge.task = undefined;
-			} else edges.set(edgeId, { sender, recipient, ids: [id], task });
+			graph.add(sender, recipient, { id, item, ack: ackAt !== undefined, inbox: returnRecipients.has(recipient), replyTo: message.replyTo });
 		}
 	}
 
@@ -389,18 +460,7 @@ export function conversationBrowser(research: ResearchEvidence | undefined, even
 	}
 
 	const indexCount = (total: number, shown: number, unit: string) => `${total} ${unit}${shown < total ? ` · ${say("showing", "显示")} ${shown}` : ""}`;
-	if (edges.size) {
-		const orderedEdges = [...edges].sort(([a, left], [b, right]) => right.ids.length - left.ids.length || a.localeCompare(b)).slice(0, INDEX_LIMIT);
-		rows.push({ id: edgeKey, label: say("Communication relationships", "通信关系"),
-			subtitle: `${indexCount(edges.size, orderedEdges.length, say("directed edges", "条有向关系"))} · ${deliveryCount} ${say("identified mailbox deliveries", "次身份明确的邮箱投递")}` });
-		for (const [id, edge] of orderedEdges) rows.push({ id: `edge:${id}`, parent: edgeKey, label: `${names(edge.sender)} → ${names(edge.recipient)}`,
-			subtitle: `${edge.ids.length} ${say("recorded deliveries", "次已记录投递")}`, task: edge.task, wrapLabel: true, search: id,
-			agent: members.has(edge.recipient) ? edge.recipient : undefined,
-			detail: [{ title: say("Directional mailbox deliveries", "有向邮箱投递"), rows: [
-				{ text: `${names(edge.sender, true)} → ${names(edge.recipient, true)}` },
-				{ text: edge.ids.map(id => `#${id}`).join(", ") },
-			] }] });
-	}
+	const diagram = graph.append(rows, "project", names, actor => members.has(actor));
 	if (pendingCount) rows.push({ id: pendingKey, label: say("No recorded acknowledgment", "未记录确认"),
 		subtitle: indexCount(pendingCount, pending.length, say("identified mailbox deliveries", "次身份明确的邮箱投递")) }, ...pending);
 	if (openReplies.length) rows.push({ id: replyKey, label: say("No observed reply", "未观察到明确回复"),
@@ -425,9 +485,10 @@ export function conversationBrowser(research: ResearchEvidence | undefined, even
 		sections: [{ title: say("Project conversations", "项目会话"), rows: [
 			{ text: `${messages.length} ${say("scoped messages", "条范围内消息")} · ${groups.size} ${say("conversation groups", "组会话")} · ${say("Local time", "本地时间")}` },
 			...(research?.messagesCapped || research?.team.capped ? [{ text: say("Mailbox coverage is bounded.", "邮箱记录范围受限。"), tone: "dim" as const }] : []),
+			...diagram,
 		] }],
 		rows, stacked: true,
 		empty: say("No project conversations in this mailbox scope.", "当前邮箱范围内无项目会话。"),
-		hint: say("Enter opens conversations or details · l opens Timeline evidence · t opens a linked task", "Enter 展开会话或详情 · l 打开对应时间线 · t 打开关联任务"),
+		hint: say("Enter expands groups and edges or opens a message · d details · l Timeline · t task", "Enter 展开会话或关系、查看消息 · d 详情 · l 时间线 · t 任务"),
 	};
 }

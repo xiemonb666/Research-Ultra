@@ -41,6 +41,7 @@ export interface TodoNode {
 	phase: string | null;
 	state: TodoState | "group";
 	owner?: TodoOwner;
+	ownerSource?: "claim" | "finish";
 	assignee?: TodoOwner;
 	counts: Readonly<Counts>;
 	total: number;
@@ -119,10 +120,11 @@ export function todoView(snapshot: TaskSnapshot | undefined, enrichment?: Readon
 		const liveOwner = task.owner === undefined ? assignments.get(task.id)?.owner : task.owner;
 		const state = workState(task, Boolean(task.assignee || liveOwner), legacyAccepted);
 		const owner = state === "group" ? undefined : actor(liveOwner || task.finisher);
+		const ownerSource = owner ? (liveOwner ? "claim" : "finish") : undefined;
 		const assignee = state === "group" ? undefined : actor(task.assignee);
 		if (owner) actualOwners.add(owner.id);
 		nodes.set(task.id, { task, parent: task.parent, children: [], depth: 0, phase: null, declaredPhase: null,
-			state, owner, assignee, counts: { ...zeroCounts }, total: 0 });
+			state, owner, ownerSource, assignee, counts: { ...zeroCounts }, total: 0 });
 	}
 	for (const owner of owners.values()) {
 		if (names.get(owner.name)! > 1) owner.label = `${owner.name} [${owner.id}]`;

@@ -5,7 +5,8 @@ import { isAbsolute } from "node:path";
 
 /** Start a workflow using the native owner/delivery path. The scheduler checks approval before launching. */
 export function launchWave(ctx: ExtensionContext, targets: string[], advance?: string, notifyText: (source: string | TemplateStringsArray, ...slots: unknown[]) => string = (source, ...slots) =>
-	typeof source === "string" ? source : source.reduce((text, part, index) => text + (index ? String(slots[index - 1]) : "") + part, ""), project = ctx.cwd) {
+	typeof source === "string" ? source : source.reduce((text, part, index) => text + (index ? String(slots[index - 1]) : "") + part, ""), project = ctx.cwd,
+	queue: { priority?: number; wait?: boolean } = {}) {
 	const python = process.env.OMP_RU_TASK_PYTHON;
 	const driver = process.env.OMP_RU_TASK_DRIVER;
 	const manager = AsyncJobManager.instance();
@@ -17,7 +18,8 @@ export function launchWave(ctx: ExtensionContext, targets: string[], advance?: s
 		ctx.ui.notify(notifyText("Use /research run [approved-task-id …]"), "warning");
 		return { state: "refused" } as const;
 	}
-	const id = `ru-wave-${createHash("sha256").update(project).digest("hex").slice(0, 12)}`;
+	const sessionId = ctx.sessionManager.getSessionId();
+	const id = `ru-wave-${createHash("sha256").update(JSON.stringify([project, sessionId, [...targets].sort(), advance])).digest("hex").slice(0, 12)}`;
 	const existing = manager.getJob(id);
 	if (existing?.status === "running") {
 		ctx.ui.notify(notifyText("An owning native workflow is already active; inspect Work or /jobs."), "info");
@@ -26,15 +28,16 @@ export function launchWave(ctx: ExtensionContext, targets: string[], advance?: s
 	const ownerId = ctx.agent.id;
 	try {
 		const name = manager.register("bash", "Research Ultra authorized workflow", async ({ signal, jobId }) => {
-			const argv = [python, "-B", driver, "run", ...(advance === undefined ? targets.flatMap(t => ["--until", t]) : ["--advance", advance])];
-			const child = Bun.spawn(argv, { cwd: project, env: { ...process.env, OMP_RU_NATIVE_JOB: jobId },
+			const argv = [python, "-B", driver, "run", ...(queue.priority === undefined ? [] : ["--priority", String(queue.priority)]),
+				...(queue.wait ? ["--queued"] : []), ...(advance === undefined ? targets.flatMap(t => ["--until", t]) : ["--advance", advance])];
+			const child = Bun.spawn(argv, { cwd: project, env: { ...process.env, OMP_RU_NATIVE_JOB: jobId, OMP_RU_WAVE_OWNER: sessionId },
 				stdin: "ignore", stdout: "pipe", stderr: "pipe", signal });
 			const [code, out, err] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
 			const text = `Research Ultra workflow ${jobId} (scheduler exit ${code})\n${(out || err).trim().slice(0, 8000)}`;
 			if (code !== 0) throw new Error(text);
 			return text;
 		}, { ownerId, id });
-		ctx.ui.notify(notifyText`Workflow ${name} registered with OMP. Check Work for progress; OMP will deliver completion.`, "info");
+		ctx.ui.notify(notifyText`Workflow ${name} registered with OMP. Check the workstation queue for progress.`, "info");
 		return { state: "registered", job: name } as const;
 	} catch {
 		ctx.ui.notify(notifyText("Native workflow registration failed; no new wave was accepted."), "warning");

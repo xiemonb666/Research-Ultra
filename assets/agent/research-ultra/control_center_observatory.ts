@@ -1,6 +1,7 @@
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { dirname, isAbsolute, join } from "node:path";
 import { inProject, projectDriver } from "./research_project_client";
+import { MailboxGraph } from "./control_center_conversations";
 import { language, term, tr, type Language } from "./control_center_i18n";
 import type { PanelBrowser, PanelItem } from "./control_center_panels";
 import type { Row, Section } from "./control_center_view";
@@ -154,7 +155,7 @@ function evidencePins(value: unknown): string | undefined {
 	return pins.length ? pins.join(" · ") : undefined;
 }
 
-function networkBrowser(data: Json): PanelBrowser {
+export function networkBrowser(data: Json): PanelBrowser {
 	const messages = entries(data.messages);
 	const requests = entries(data.requests);
 	const teams = entries(data.teams);
@@ -171,6 +172,26 @@ function networkBrowser(data: Json): PanelBrowser {
 		if (actorId && project) projectByActor.set(actorId, project);
 	}
 	const rows: PanelItem[] = [];
+	const graph = new MailboxGraph();
+	const networkActor = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{32}$/u.test(value);
+
+	function collectEnvelope(item: Json, row: PanelItem) {
+		const { id: message, sender, recipients } = item;
+		if (typeof message !== "number" || !Number.isSafeInteger(message) || message <= 0 || !networkActor(sender) || !Array.isArray(recipients)) return;
+		const author = text(item.sender_name);
+		if (author && !actorNames.has(sender)) actorNames.set(sender, author);
+		const labels = Array.isArray(item.recipient_names) && item.recipient_names.length === recipients.length ? item.recipient_names : [];
+		const reply = item.reply_to, replyTo = typeof reply === "number" && Number.isSafeInteger(reply) && reply > 0 && reply < message ? reply : undefined;
+		const seen = new Set<string>();
+		for (let index = 0; index < Math.min(recipients.length, ROW_LIMIT); index++) {
+			const recipient: unknown = recipients[index];
+			if (!networkActor(recipient) || seen.has(recipient)) continue;
+			seen.add(recipient);
+			const name = text(labels[index]);
+			if (name && !actorNames.has(recipient)) actorNames.set(recipient, name);
+			graph.add(sender, recipient, { id: message, item: row, replyTo });
+		}
+	}
 
 	function add(title: string, group: string, items: readonly Json[], details: (item: Json) => Section[], initialOpen = false) {
 		if (!items.length) return;
@@ -181,14 +202,16 @@ function networkBrowser(data: Json): PanelBrowser {
 			const label = text(item.title ?? item.topic ?? item.question ?? item.native) ?? identity;
 			const state = text(item.state ?? item.status);
 			const reply = group === "messages" ? id(item.reply_to) : undefined;
-			rows.push({
+			const row: PanelItem = {
 				id: `${group}:${identity}`, parent: group, label,
 				subtitle: [label === identity ? undefined : identity, state && term(state), text(item.sender)].filter(Boolean).join(" · ") || undefined,
 				search: [text(item.project), text(item.source_project), text(item.target_project), text(record(item.binding)?.task),
 					ids(item.recipients ?? item.recipient), ids(item.recipient_projects), text(item.sender_project)].filter(Boolean).join(" "),
 				replyTo: reply ? `messages:${reply}` : undefined,
 				detail: details(item),
-			});
+			};
+			rows.push(row);
+			if (group === "messages") collectEnvelope(item, row);
 		}
 	}
 
@@ -257,10 +280,15 @@ function networkBrowser(data: Json): PanelBrowser {
 	});
 	add("Authorized projects", "projects", projects, item => [{ title: tr("Project"), rows: fields(item, [["id", "Project"]]) }]);
 	const project = text(data.project);
+	const diagram = graph.append(rows, "network", (actor, exact) => {
+		const name = actorNames.get(actor) ?? (language() === "zh-CN" ? "参与者" : "Actor");
+		return exact ? [name, actor, projectByActor.get(actor)].filter(Boolean).join(" · ") : name;
+	});
 	return {
 		sections: [heading("Network", data, [
 			...(project ? [{ text: tr`Project: ${project}` }] : []),
 			{ text: tr`${messages.length} conversations · ${requests.length} requests · ${teams.length} teams · ${actors.length} actors` },
+			...diagram,
 			...(data.capped === true ? [{ text: tr("The source limited the returned records."), tone: "warning" as const }] : []),
 		])],
 		rows, stacked: true,

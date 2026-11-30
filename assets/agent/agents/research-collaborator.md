@@ -2,7 +2,7 @@
 name: research-collaborator
 description: Conduct a project research task, share verified evidence directly, and delegate independent project work within the authorized scope. Use for collaboration where participants can see the same project state.
 model: "@task:max"
-tools: [read, grep, glob, web_search, research_project, research_lookup, research_network, task, wait, yield]
+tools: [read, grep, glob, web_search, research_project, research_lookup, research_network, research_principles, research_graph, task, wait, yield]
 spawns: [research-collaborator, research-challenger, research-falsifier]
 read-summarize: false
 ---

@@ -2,7 +2,7 @@
 
 import argparse
 from contextvars import ContextVar
-from contextlib import contextmanager
+from contextlib import ExitStack, closing, contextmanager
 import json
 import os
 from pathlib import Path
@@ -15,9 +15,11 @@ from uuid import uuid4
 
 from network_task_binding import prepare_binding, registered_binding
 from research_project import Project, validate_origin
-from task_protocol import Store, TaskError, bindings, bounded_int, fingerprint, gate_reason, ident, json_text, keys, require
+from task_protocol import (COLLAB_PATH, STATE_DIR, Store, TaskError, bindings, bounded_int, checkout_digest,
+                           fingerprint, gate_reason, ident, json_text, keys, require)
 
-SCOPES = frozenset(("discover", "message", "delegation", "team", "knowledge", "impact"))
+INTERACTIVE_SCOPES = frozenset(("discover", "message", "delegation", "team", "knowledge", "impact"))
+SCOPES = INTERACTIVE_SCOPES | {"knowledge_contribute", "knowledge_review", "governance"}
 CONTACT_SCOPES = frozenset(("discover", "message"))
 TOPICS = frozenset(("coordination", "evidence_request", "evidence", "experiment_result", "disagreement", "falsification",
                     "correction", "dependency", "handoff", "review"))
@@ -66,6 +68,14 @@ ACCESS_SCHEMA = (
     "CREATE INDEX IF NOT EXISTS access_pending ON access_requests(recipient,id) WHERE state='pending'",
     "CREATE INDEX IF NOT EXISTS access_main_sessions ON actors(session) WHERE role='main'",
 )
+REBIND_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS checkout_rebinds(
+        old_path TEXT PRIMARY KEY,path TEXT NOT NULL UNIQUE,project TEXT NOT NULL REFERENCES projects(id),
+        scope TEXT NOT NULL,ledger TEXT NOT NULL,bank TEXT NOT NULL,done INTEGER NOT NULL DEFAULT 0)""",
+    """CREATE TRIGGER IF NOT EXISTS guard_checkout_rebind BEFORE INSERT ON projects
+        WHEN EXISTS(SELECT 1 FROM checkout_rebinds WHERE old_path=new.path OR (path=new.path AND done=0))
+        BEGIN SELECT RAISE(ABORT,'checkout path is retired or reserved for rebind'); END""",
+)
 
 
 def path_key(path):
@@ -89,6 +99,41 @@ def tokens(raw):
 
 def load(value, default=None):
     return json.loads(value) if value is not None else default
+
+
+@contextmanager
+def workstation_snapshot():
+    from workstation_queue import DB_NAME, regular, root_path
+
+    root = root_path()
+    marker, path = regular(root, "owner.json"), regular(root, DB_NAME)
+    with ExitStack() as stack:
+        db = None
+        if path.exists():
+            db = stack.enter_context(closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=1, isolation_level=None)))
+            db.execute("BEGIN IMMEDIATE")
+            require(db.execute("PRAGMA user_version").fetchone()[0] == 1, "unsupported workstation queue")
+        yield db, marker
+
+
+def require_quiescent_checkout(store, workstation, paths):
+    queue, marker = workstation
+    if marker.exists():
+        owner = json.loads(marker.read_bytes())
+        managed_queue = owner == {"queue": 1} and queue is not None
+        other_owner = isinstance(owner, dict) and isinstance(owner.get("project"), str) and os.path.normcase(owner["project"]) not in paths
+        require(managed_queue or other_owner, "checkout has an outstanding workstation owner")
+    if queue is not None:
+        for query in ("SELECT project FROM waves WHERE state IN ('waiting','running','fenced')", "SELECT project FROM external"):
+            require(not any(os.path.normcase(row[0]) in paths for row in queue.execute(query)),
+                    "checkout has staged or active workstation work")
+    require(not store.db.execute("SELECT 1 FROM tasks WHERE state IN ('claimed','running','external','uncertain') LIMIT 1").fetchone(),
+            "checkout has claimed, running, external or uncertain tasks")
+    require((store.setting("supervisor") or {}).get("state") not in ("running", "fenced"), "checkout has an outstanding task supervisor")
+    for table, condition in (("ru_assignments", "owner IS NOT NULL"), ("ru_blind_pairs", "state='running'")):
+        if store.db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (table,)).fetchone():
+            require(not store.db.execute(f"SELECT 1 FROM {table} WHERE {condition} LIMIT 1").fetchone(),
+                    "checkout has an active project lease or blind dispatch")
 
 
 class Network:
@@ -136,9 +181,11 @@ class Network:
         self.db.close()
 
     @contextmanager
-    def transaction(self, *, write=False):
+    def transaction(self, *, write=False, verify_binding=True):
         self.db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
         try:
+            if verify_binding and self.project_id is not None:
+                self.enrolled()
             yield
             self.db.commit()
         except BaseException:
@@ -171,7 +218,105 @@ class Network:
         return event
 
     def enrolled(self):
-        require(self.project_id is not None, "this checkout is outside the authorized research network")
+        require(self.project_id is not None and self.db.execute("SELECT 1 FROM projects WHERE id=? AND path=?",
+                (self.project_id, self.project)).fetchone(), "this checkout is outside the authorized research network")
+        if self.has_rebinds():
+            require(not self.db.execute("SELECT 1 FROM checkout_rebinds WHERE project=? AND done=0", (self.project_id,)).fetchone(),
+                    "checkout rebind pending; repeat the operator command")
+
+    def has_rebinds(self):
+        return self.db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='checkout_rebinds'").fetchone() is not None
+
+    def historical_checkout(self, project, path):
+        return bool(self.has_rebinds() and self.db.execute(
+            "SELECT 1 FROM checkout_rebinds WHERE project=? AND old_path=? AND done=1", (project, os.path.normcase(path))).fetchone())
+
+    def rebind(self, project_id, source):
+        """Bind a moved, quiescent checkout without changing recorded identities."""
+        from research_knowledge import checked_path, connection
+
+        checkout = Path.cwd().resolve(strict=True)
+        require(self.project == path_key(checkout), "run rebind from the moved checkout root")
+        require(source.is_absolute(), "supply the old absolute checkout path")
+        old, destination = os.path.normcase(os.path.abspath(source)), self.project
+        require(old != destination, "the old and moved checkout paths must differ")
+        require(self.project_id in (None, project_id), "destination checkout is already registered")
+        ledger = checkout / STATE_DIR / "state.sqlite"
+        require(ledger.is_file(), "cannot verify a move without its collaboration ledger")
+        for path in (ledger, *(ledger.with_name(ledger.name + suffix) for suffix in ("-wal", "-shm", "-journal"))):
+            require(not path.is_symlink() and not path.is_junction() and (not path.exists() or path.is_file()),
+                    "redirected task ledger or sidecar")
+        bank_path = checked_path(self.knowledge or self.path.with_name("knowledge.sqlite"))
+        with ExitStack() as stack:
+            workstation = stack.enter_context(workstation_snapshot())
+            bank = None
+            if bank_path.exists():
+                bank = stack.enter_context(closing(connection(bank_path, write=True)))
+                bank.execute("BEGIN IMMEDIATE")
+                require(bank.execute("PRAGMA user_version").fetchone()[0] == 1, "unsupported RU-SKB bank")
+            store = stack.enter_context(Store(checkout, move_from=old))
+            store.db.execute("BEGIN IMMEDIATE")
+            scope, binding = store.checkout_binding(move_from=old)
+            require(scope is not None, "cannot verify a move without a collaboration identity")
+            metadata = ledger.stat()
+            require(metadata.st_nlink == 1, "moved task ledger has multiple links")
+            ledger_id = f"{metadata.st_dev}:{metadata.st_ino}"
+            member = None
+            if bank is not None:
+                for row in bank.execute("SELECT id,scope,path FROM projects"):
+                    member_path = os.path.normcase(row["path"])
+                    if row["scope"] == scope or member_path in (old, destination):
+                        require(row["scope"] == scope and member_path in (old, destination), "RU-SKB project or checkout is already bound")
+                        member = row
+            membership = [bank.execute("SELECT id FROM collection").fetchone()[0], member["id"]] if member else None
+            bank_id = json_text([str(bank_path), membership])
+            new_binding = checkout_digest(destination)
+
+            # Hold workstation, bank and task locks while committing the move intent.
+            with self.transaction(write=True, verify_binding=False):
+                for statement in REBIND_SCHEMA:
+                    self.db.execute(statement)
+                prior = self.db.execute("SELECT * FROM checkout_rebinds WHERE old_path=?", (old,)).fetchone()
+                registered = self.db.execute("SELECT path FROM projects WHERE id=?", (project_id,)).fetchone()
+                require(registered is not None, "unknown stable Network project ID")
+                if prior is not None:
+                    require((prior["project"], prior["path"], prior["scope"], prior["ledger"], prior["bank"]) ==
+                            (project_id, destination, scope, ledger_id, bank_id), "a different checkout rebind is recorded")
+                    if prior["done"]:
+                        require(registered[0] == destination and binding == new_binding and
+                                (member is None or os.path.normcase(member["path"]) == destination), "recorded rebind no longer matches current authority")
+                        return {"project_id": project_id, "state": "already_rebound"}
+                require(registered[0] == old, "old path does not match the stable Network project")
+                require(not self.db.execute("SELECT 1 FROM projects WHERE path=?", (destination,)).fetchone() and
+                        not self.db.execute("SELECT 1 FROM checkout_rebinds WHERE old_path=? OR (path=? AND old_path<>?)",
+                                            (destination, destination, old)).fetchone(), "destination checkout is already registered or reserved")
+                require(not os.path.lexists(old), "old checkout still exists; move it before rebinding")
+                if prior is None:
+                    preceding = self.db.execute("SELECT scope FROM checkout_rebinds WHERE path=? AND project=? AND done=1",
+                                                (old, project_id)).fetchone()
+                    require(scope == (preceding[0] if preceding else checkout_digest(old)) and binding == checkout_digest(old),
+                            "moved collaboration identity does not match the old checkout")
+                    require(member is None or os.path.normcase(member["path"]) == old, "RU-SKB source path does not match the old checkout")
+                require_quiescent_checkout(store, workstation, (old, destination))
+                require(not self.db.execute("""SELECT 1 FROM actors WHERE project=? AND status IN ('running','waiting')
+                    AND seen>=? LIMIT 1""", (project_id, time.time() - 900)).fetchone(), "checkout has a running or waiting Network actor")
+                if prior is None:
+                    self.db.execute("INSERT INTO checkout_rebinds(old_path,path,project,scope,ledger,bank) VALUES(?,?,?,?,?,?)",
+                                    (old, destination, project_id, scope, ledger_id, bank_id))
+            if bank is not None:
+                if member is not None and os.path.normcase(member["path"]) == old:
+                    bank.execute("UPDATE projects SET path=? WHERE id=?", (str(checkout), member["id"]))
+                bank.commit()
+            if binding != new_binding:
+                store.set(COLLAB_PATH, new_binding)
+            store.db.commit()
+            with self.transaction(write=True, verify_binding=False):
+                moved = self.db.execute("UPDATE projects SET path=? WHERE id=? AND path=?", (destination, project_id, old))
+                require(moved.rowcount == 1, "Network checkout binding changed before publication")
+                self.db.execute("UPDATE checkout_rebinds SET done=1 WHERE old_path=?", (old,))
+                self.event("project_rebound", None, data={"project": project_id, "old": old, "path": destination})
+        self.project_id = project_id
+        return {"project_id": project_id, "state": "rebound"}
 
     def project_key(self, name):
         if self.local_projects:
@@ -516,8 +661,9 @@ class Network:
         keys(data, "session scopes key", "cross-project authorization request")
         session = label(data.get("session"), 80, "target session ID")
         requested = data.get("scopes")
-        require(isinstance(requested, list) and 0 < len(requested) <= len(SCOPES) and
-                all(isinstance(scope, str) and scope in SCOPES for scope in requested), "choose valid network scopes")
+        require(isinstance(requested, list) and 0 < len(requested) <= len(INTERACTIVE_SCOPES) and
+                all(isinstance(scope, str) and scope in INTERACTIVE_SCOPES for scope in requested),
+                "choose interactive scopes; asset contribution, review and governance grants require the operator CLI")
         scopes = set(requested)
         key, digest, previous = self.prior_intent(actor["id"], "access", {**data, "scopes": sorted(scopes)})
         if previous is not None:
@@ -1057,7 +1203,8 @@ class Network:
 def eligible(db_path, project):
     try:
         with Network(db_path, project, read_only=True) as network:
-            return network.project_id is not None
+            network.enrolled()
+            return True
     except (OSError, ValueError, sqlite3.Error):
         return False
 
@@ -1097,6 +1244,8 @@ def reconcile_network(db_path, knowledge_path, project=None):
     with Network(db_path, project, knowledge_path) as network, network.transaction(write=True):
         if project is not None and network.project_id is None:
             return {"notices": 0}
+        if network.has_rebinds() and network.db.execute("SELECT 1 FROM checkout_rebinds WHERE done=0 LIMIT 1").fetchone():
+            return {"notices": 0}
         has_bank = network.knowledge is not None and network.knowledge.is_file()
         if has_bank:
             for row in network.db.execute("SELECT id,sender,recipients,pins FROM messages WHERE valid=1 AND pins<>'[]'"):
@@ -1130,6 +1279,9 @@ def main(argv=None):
     parser.add_argument("--knowledge", type=Path)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("enroll").add_argument("project_id", type=ident)
+    rebind = commands.add_parser("rebind", help="verify and bind a moved checkout at the current directory")
+    rebind.add_argument("project_id", type=ident)
+    rebind.add_argument("--from", dest="old_path", type=Path, required=True)
     for action in ("grant", "revoke"):
         grant = commands.add_parser(action)
         grant.add_argument("left", type=ident)
@@ -1167,6 +1319,8 @@ def main(argv=None):
                     result = dispatch(request["origin"], request["action"], request.get("data", {}))
                 elif args.command == "enroll":
                     result = network.enroll(args.project_id)
+                elif args.command == "rebind":
+                    result = network.rebind(args.project_id, args.old_path)
                 elif args.command in ("grant", "revoke"):
                     result = network.grant(args.left, args.right, set(args.scopes.split(",")) if args.command == "grant" else set(),
                                            revoke=args.command == "revoke")
@@ -1174,7 +1328,7 @@ def main(argv=None):
                     network.enrolled()
                     project = network.project_id
                     name = network.project_name(project)
-                    result = {"schema": 1, "project": name, "grants": []}
+                    result = {"schema": 1, "project": name, "project_id": project, "grants": []}
                     for row in network.db.execute("SELECT * FROM grants WHERE a=? OR b=? ORDER BY a,b", (project, project)):
                         a, b = sorted((network.project_name(row["a"]), network.project_name(row["b"])))
                         result["grants"].append(dict(row) | {"a": a, "b": b, "scopes": load(row["scopes"])})

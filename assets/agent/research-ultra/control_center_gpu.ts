@@ -16,7 +16,7 @@ export interface GpuSample {
 	age_s?: number | null;
 	stale?: boolean;
 	max_age_s: number;
-	queries: { device: Query; compute: Query };
+	queries: { device: Query; compute: Query; processes?: Query };
 }
 
 interface Device {
@@ -32,7 +32,8 @@ interface Device {
 	temperature_c: number | null;
 	watts: number | null;
 	power_limit_w: number | null;
-	processes: { pid: number; used_mib: number | null; memory_state: string }[] | null;
+	process_state?: string;
+	processes: { pid: number; used_mib: number | null; memory_state: string; state?: string }[] | null;
 }
 
 export interface GpuView {
@@ -91,14 +92,34 @@ export function gpuSection(reading: GpuRead | undefined, now: number): Section {
 		tone: stale ? "warning" : "dim" }];
 	if (sample.queries.device.state !== "ok") rows.push({ text: tr`Device query: ${caption(sample.queries.device)}`, tone: "warning" });
 	if (sample.queries.compute.state !== "ok") rows.push({ text: tr`Compute roster: ${caption(sample.queries.compute)}; not verified empty`, tone: "warning" });
+	if (sample.queries.processes && sample.queries.processes.state !== "ok") {
+		rows.push({ text: tr`Process types: ${caption(sample.queries.processes)}`, tone: "warning" });
+	}
+	const labels: Record<string, string> = {
+		compute: tr("Compute context"), ru_compute: tr("RU compute"), desktop: tr("Desktop graphics"),
+		idle_context: tr("Verified idle desktop context"), unknown: tr("Unverified process"), stale: tr("Exited process in driver roster"),
+	};
 	for (const [uuid, d] of Object.entries(gpus).slice(0, 16)) {
-		rows.push({ text: `GPU ${val(d.index)} · ${label(d.name)} · ${label(d.driver_model)}${d.driver_version ? ` ${label(d.driver_version)}` : ""}`, tone: "accent" },
+		const driver = `${label(d.driver_model)}${d.driver_version ? ` ${label(d.driver_version)}` : ""}`;
+		const wddmGap = d.driver_model?.toUpperCase() === "WDDM" && d.processes?.some(p => p.used_mib === null);
+		rows.push({ text: `GPU ${val(d.index)} · ${label(d.name)}${wddmGap ? "" : ` · ${driver}`}`, tone: "accent" },
 			{ text: uuid }, { text: tr`${val(d.busy_pct)}% busy · ${val(d.used_mib)}/${val(d.total_mib)} MiB used · ${val(d.free_mib)} MiB free` },
 			{ text: `${val(d.temperature_c)}°C · ${val(d.watts)}/${val(d.power_limit_w)} W · ${label(d.pstate)}` });
+		if (d.process_state === "partial") rows.push({ text: tr("Driver process queries disagree for this GPU"), tone: "warning" });
 		if (d.processes?.length) {
-			for (const p of d.processes.slice(0, 8)) rows.push({ text: `PID ${p.pid} · ${p.used_mib === null ? tr("VRAM N/A") : tr`${p.used_mib} MiB VRAM`}` });
+			if (wddmGap) {
+				const note = d.processes.some(p => p.used_mib !== null) ? tr("per-process VRAM unavailable for some PIDs") : tr("per-process VRAM unavailable");
+				rows.push({ text: `${driver} · ${note}`, tone: "dim" });
+			}
+			for (const p of d.processes.slice(0, 8)) {
+				const memory = p.used_mib === null ? (wddmGap ? "" : tr("VRAM N/A")) : tr`${p.used_mib} MiB VRAM`;
+				const state = p.state && Object.hasOwn(labels, p.state) ? labels[p.state] : undefined;
+				rows.push({ text: [`PID ${p.pid}`, memory, state].filter(Boolean).join(" · ") });
+			}
 			if (d.processes.length > 8) rows.push({ text: tr`${d.processes.length - 8} more; use tasks resources`, tone: "dim" });
-		} else if (d.processes) rows.push({ text: stale ? tr("Last sample: no compute processes") : tr("Known empty compute roster") });
+		} else if (d.processes && sample.queries.compute.state === "ok") {
+			rows.push({ text: stale ? tr("Last sample: no GPU processes") : tr("Known empty GPU roster") });
+		}
 	}
 	if (sample.queries.device.state === "ok" && !Object.keys(gpus).length) rows.push({ text: tr("No physical NVIDIA devices in the sample.") });
 	return { title, rows };

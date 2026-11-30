@@ -8,6 +8,7 @@ import { signal, UiNode } from "@oh-my-pi/pi-tui";
 import { decodeKey } from "@oh-my-pi/pi-tui/driver/input/keys";
 import { getAgentDir, getSessionsDir, getStatsDbPath, VERSION } from "@oh-my-pi/pi-utils";
 import { createHash } from "node:crypto";
+import { homedir } from "node:os";
 import { isAbsolute, resolve } from "node:path";
 import { cacheShare, modelName, nonnegative, recordedBilling, UsageLog, type BillingModel, type DailyRow, type Source } from "./control_center_data";
 import { type LabEvidence, type MemoryEvidence, type ProjectEvidence } from "./control_center_evidence";
@@ -20,6 +21,8 @@ import { block as section, indexSections, observedRows, sourceState } from "./co
 import type { DiskKind, DiskRequest } from "./control_center_worker";
 import { createPanel, PAGES, textNode, type Frame, type Page, type Section } from "./control_center_view";
 import { collaborationSections, taskBadge, taskSections, type TaskSnapshot } from "./control_center_tasks";
+import { queueBrowser, type QueueMove, type QueueSnapshot } from "./control_center_queue";
+import { createAssetPanel, openAssetWorkbench } from "./control_center_assets";
 import { launchWave } from "./control_center_wave";
 import { gpuSection, readGpu, type GpuRead } from "./control_center_gpu";
 import { eventText, language, readLanguage, readUiPreference, saveLanguage, saveUiPreference, setLanguage, term, tr, type Language } from "./control_center_i18n";
@@ -62,7 +65,7 @@ const age = (value: number, now: number) => {
 const spark = (values: readonly number[]) => values.length ? values.map(n => SPARK[Math.min(7, Math.max(0, Math.round(n * 7)))]).join("") : UNKNOWN;
 const known = (label: string | undefined, choices: Readonly<Record<string, boolean>>) => label && Object.hasOwn(choices, label) ? label : UNKNOWN;
 type History = { rows: DailyRow[]; endDay: number; capped: boolean };
-type DiskData = History | RequestIndex | LabEvidence | OperationalEvidence | ProjectEvidence | MemoryEvidence | EventSlice | TaskSnapshot | ProjectScope | LinkedProjects | ResearchEvidence;
+type DiskData = History | RequestIndex | LabEvidence | OperationalEvidence | ProjectEvidence | MemoryEvidence | EventSlice | TaskSnapshot | ProjectScope | LinkedProjects | ResearchEvidence | QueueSnapshot;
 type DiskValue = Source<DiskData> | { state: "same" };
 type ReadDisk = (kind: DiskKind, path: string, now: number, done: (value: DiskValue) => void, scope?: string, rootFile?: string, session?: string) => void;
 interface ReadSlot<T> { at: number; pending: boolean; path?: string; value?: Source<T> }
@@ -132,6 +135,7 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 	const registry = AgentRegistry.global();
 	const hardware = new HardwareMonitor();
 	const observatory = createObservatory(ctx, release, lifetime);
+	const assets = createAssetPanel(ctx, lifetime);
 	const rootFile = ctx.sessionManager.getSessionFile();
 	const id = ctx.sessionManager.getSessionId();
 	const candidate = registry.get(ctx.agent.id)?.session;
@@ -143,6 +147,8 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 	const branch: { leaf?: string | null; value?: JournalProjection } = {};
 	const history: ReadSlot<History> = { at: 0, pending: false };
 	const requests: ReadSlot<RequestIndex> = { at: 0, pending: false };
+	const workstation: ReadSlot<QueueSnapshot> = { at: 0, pending: false };
+	const queuePath = resolve(homedir(), ".research-ultra-workstation", "queue-v1.sqlite");
 	const lab: ReadSlot<LabEvidence> = { at: 0, pending: false };
 	const operations: ReadSlot<OperationalEvidence> = { at: 0, pending: false };
 	const project: ReadSlot<ProjectEvidence> = { at: 0, pending: false };
@@ -209,7 +215,8 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 			sampledAt = now;
 			observatory.refresh(view, force, now);
 			if (page === "Network" || page === "Impact") return;
-			if (page !== "Hardware" && page !== "Work" && page !== "Health") {
+			if (page === "Principles" || page === "Knowledge") { assets.refresh(page, force, now); return; }
+			if (page !== "Hardware" && page !== "Work" && page !== "Health" && page !== "Queue") {
 				const leaf = ctx.sessionManager.getLeafId();
 				if (!branch.value || leaf !== branch.leaf) {
 					branch.leaf = leaf;
@@ -225,7 +232,8 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 					branch.value = journalProjection(entries.reverse(), sessionTag, { actorSession: alias("native", id) });
 				}
 			}
-			if (page === "Work" || page === "Hardware") hardware.sample();
+			if (page === "Work" || page === "Hardware" || page === "Queue") hardware.sample();
+			if (page === "Queue") load(workstation, "queue", queuePath, now, true);
 			if (page === "Usage") load(history, "history", useDb, now, force);
 			const root = scope()?.root;
 			if (["Overview", "Team", "Usage", "Timeline", "Intelligence"].includes(page)) load(requests, "requests", useDb, now, force, projectDir, rootFile);
@@ -253,7 +261,7 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 					if (!lifetime.aborted) billing.value = value;
 				}).finally(() => { refreshing &= ~1; });
 			}
-			if ((page === "Work" || page === "Hardware") && (force || now - gpu.at >= GPU_MS) && (refreshing & 4) === 0) {
+			if ((page === "Work" || page === "Hardware" || page === "Queue") && (force || now - gpu.at >= GPU_MS) && (refreshing & 4) === 0) {
 				refreshing |= 4;
 				gpu.at = now;
 				void readGpu(page === "Hardware", lifetime).then(value => {
@@ -339,16 +347,21 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 	function workSections(now: number) {
 		const jobs = owner?.getAsyncJobTree({ recentLimit: 10 }) ?? ctx.getAsyncJobSnapshot();
 		const rows = jobs ? [...jobs.running, ...jobs.recent].slice(0, 20).map(job => {
-			return `${alias("job", job.id)}  ${term(known(job.type, jobTypes))}  ·  ${term(known(job.status, jobStates))}  ·  ${age(job.startTime, job.endTime ?? now)}`;
+			return `${job.id}  ${term(known(job.type, jobTypes))}  ·  ${term(known(job.status, jobStates))}  ·  ${age(job.startTime, job.endTime ?? now)}`;
 		}) : [];
-		return [section(tr("Background jobs · /jobs"), [
+		return [section(tr("Session jobs · /jobs"), [
+			tr("Press u for the workstation queue across sessions."),
 			jobs ? { text: tr`${jobs.running.length} running  ·  ${jobs.recent.length} recent`, tone: jobs.running.length ? "accent" : "dim" }
 				: { text: tr("Job manager unavailable."), tone: "warning" },
 			...rows,
-		]), section(tr("Host resources"), [
+		]), hostSection()] as const;
+	}
+
+	function hostSection() {
+		return section(tr("Host resources"), [
 			hardware.host ? tr`CPU  ${percent(hardware.host.cpu)} busy  ·  ${hardware.host.cores} logical cores` : tr("CPU: sampling"),
 			hardware.host ? `RAM  ${((hardware.host.total - hardware.host.free) / GIB).toFixed(1)} / ${(hardware.host.total / GIB).toFixed(1)} GiB` : tr("RAM: sampling"),
-		])] as const;
+		]);
 	}
 
 	function projectSections(now: number) {
@@ -407,12 +420,12 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 		const loop = operations.value?.state === "ready" ? operations.value.value : undefined;
 		const localState = operations.value?.state === "unset" ? tr("No project task ledger. Nothing recorded.")
 			: operations.value?.state === "unavailable" ? tr("Task ledger unavailable or bound to a different checkout.")
-				: !loop ? tr("Reading project task ledger…") : loop.events.length === 0 ? tr("Awaiting a qualifying blocked wave.")
+				: !loop ? tr("Reading project task ledger…") : loop.events.length === 0 ? tr("Ready · no qualifying review-gate block recorded yet.")
 					: tr`${loop.retained} retained · ${loop.reused} reused · ${loop.negative} no-gain or rejected${loop.discarded ? tr` · ${loop.discarded} aged out` : ""}`;
 		return [section(tr("Harness² · operational loop"), [localState, ...observedRows(loop?.events ?? [], 8)]),
-			section(tr("Development Lab · explicit lane"), [
+			section(tr("Development Lab · optional"), [
 				value ? tr`${term(value.selection)} · ${value.recent} recent development contrasts${value.capped ? tr(" · capped") : ""}`
-					: lab.value?.state === "unset" ? tr("No authorized development Lab selected.") : tr`Lab ${term(sourceState(lab.value))}`,
+					: lab.value?.state === "unset" ? tr("Optional · no Development Lab selected. Daily research is available.") : tr`Lab ${term(sourceState(lab.value))}`,
 				...(value?.stable.map(row => tr`${row.model} stable revision ${row.revision} · Lab pointer`) ?? []),
 				...observedRows(value?.events ?? [], 12),
 			])];
@@ -523,6 +536,7 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 		]), section(tr("Collaboration"), [
 			tr`Advisor  ${advisors?.length ?? UNKNOWN} configured runtime(s)  ·  ${advisors?.reduce((sum, row) => sum + row.backlog, 0) ?? UNKNOWN} queued reviews`,
 			tr`Main-session background jobs  ${jobs?.running.length ?? UNKNOWN} running`,
+			tr("👥 counts running subagents · Alt+A opens Agent Hub"),
 			tr("Team shows the active tree. Work shows jobs and host resources."),
 		]), section(tr("Evidence"), [
 			tr`Project index: ${term(sourceState(requests.value))} · project records, not provider attempt totals`,
@@ -535,7 +549,11 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 			return { note: tr`LOCAL · ${new Date(sampledAt).toLocaleTimeString("en-GB", { hour12: false })}`,
 				sections: [], browser: observatory.browser(page) };
 		}
+		if (page === "Principles" || page === "Knowledge") return { note: tr`LOCAL · ${new Date(sampledAt).toLocaleTimeString("en-GB", { hour12: false })}`,
+			sections: [], browser: assets.browser(page) };
 		const now = Date.now();
+		if (page === "Queue") return { note: tr`LOCAL · ${new Date(sampledAt).toLocaleTimeString("en-GB", { hour12: false })}`,
+			sections: [], browser: queueBrowser(workstation.value, now, hostSection(), gpu.value) };
 		const started = performance.now();
 		const scoped = scope();
 		const researchValue = research.value?.state === "ready" ? research.value.value : undefined;
@@ -676,6 +694,23 @@ export default function controlCenter(pi: ExtensionAPI) {
 			open: (task, history) => { void open("Work", false, task, history); },
 			signal: lifetime.signal,
 		}) : undefined;
+		async function changeRank(action: "move" | "priority", id: string, value: QueueMove | "withdraw" | number, expected?: number) {
+			const { OMP_RU_TASK_PYTHON: python, OMP_RU_TASK_DRIVER: driver } = process.env;
+			if (!python || !driver || !isAbsolute(python) || !isAbsolute(driver)) {
+				ctx.ui.notify(tr("Workstation queue controls unavailable."), "warning");
+				return;
+			}
+			try {
+				const child = Bun.spawn([python, "-B", driver, "queue", action, id, String(value),
+					...(expected === undefined ? [] : ["--expected-rank", String(expected)])], {
+					stdin: "ignore", stdout: "pipe", stderr: "ignore", signal: AbortSignal.timeout(5000),
+				});
+				const [code, out] = await Promise.all([child.exited, new Response(child.stdout).text()]);
+				if (code !== 0) throw new Error();
+				const result = JSON.parse(out) as { rank: number | null; priority: number | null };
+				ctx.ui.notify(result.rank === null ? tr`Withdrawn ${id}` : tr`Job ${id} · rank ${result.rank} · priority ${result.priority}`, "info");
+			} catch { ctx.ui.notify(tr("Queue update refused. Refresh and select a job with pending work."), "warning"); }
+		}
 		async function open(initial: Page = "Overview", help = false, initialTask?: string, initialHistory = false) {
 			await Promise.all([initialLanguage, initialTodo]);
 			if (overlay || lifetime.signal.aborted) return;
@@ -695,6 +730,8 @@ export default function controlCenter(pi: ExtensionAPI) {
 						...reader, initial, initialTask, initialHistory, help, release, shortcut: shortcutConflict ? undefined : SHORTCUT,
 						signal: view.signal, close: () => done(undefined), unavailable,
 						changeLanguage: () => { selectLanguage(language() === "en" ? "zh-CN" : "en", ctx); },
+						changeQueueRank: (job, move, expected) => changeRank("move", job, move, expected),
+						openWorkbench: page => { void openAssetWorkbench(ctx, page, lifetime.signal); },
 					});
 					sampleDashboard = panel.sample;
 					queueMicrotask(panel.sample);
@@ -774,6 +811,11 @@ export default function controlCenter(pi: ExtensionAPI) {
 			if (!name) { toggle(); return; }
 			if (name === "close") { overlay?.abort(); return; }
 			if (name === "help") { void open("Overview", true); return; }
+			if (name === "rpg" || name === "rkg") { void open(name === "rpg" ? "Principles" : "Knowledge"); return; }
+			if (name === "rpg manage" || name === "rkg manage") {
+				void openAssetWorkbench(ctx, name.startsWith("rpg") ? "Principles" : "Knowledge", lifetime.signal);
+				return;
+			}
 			if (name === "language" || name.startsWith("language ")) {
 				const requested = name.split(/\s+/)[1];
 				if (requested && requested !== "zh-cn" && requested !== "en") { ctx.ui.notify(tr("Use /research language [zh-CN|en]."), "info"); return; }
@@ -790,9 +832,24 @@ export default function controlCenter(pi: ExtensionAPI) {
 				else ctx.ui.notify("/research todo [task-id|compact|standard]", "info");
 				return;
 			}
+			if (name.startsWith("queue ")) {
+				const match = /^queue (move|priority) ([a-f0-9]{12}) (top|up|down|bottom|withdraw|[-+]?\d{1,3})$/.exec(name);
+				const numeric = match ? Number(match[3]) : NaN;
+				if (match?.[1] === "priority" && Number.isInteger(numeric) && Math.abs(numeric) <= 100) void changeRank("priority", match[2]!, numeric);
+				else if (match?.[1] === "move" && Number.isNaN(numeric)) void changeRank("move", match[2]!, match[3] as QueueMove | "withdraw");
+				else ctx.ui.notify(tr("Use /research queue move <ID> <top|up|down|bottom|withdraw> or /research queue priority <ID> <-100…100>."), "info");
+				return;
+			}
 			if (name === "run" || name.startsWith("run ")) {
 				const target = selectedScope();
-				const result = launchWave(ctx, name.split(/\s+/).slice(1), undefined, tr, target?.state === "ready" ? target.value.root : ctx.cwd);
+				const tokens = name.split(/\s+/).slice(1);
+				const priority = tokens[0] === "--priority" ? Number(tokens.splice(0, 2)[1]) : undefined;
+				if (priority !== undefined && (!Number.isInteger(priority) || Math.abs(priority) > 100)) {
+					ctx.ui.notify(tr("Use /research run [--priority -100…100] <approved task ID>."), "warning");
+					return;
+				}
+				const result = launchWave(ctx, tokens, undefined, tr, target?.state === "ready" ? target.value.root : ctx.cwd,
+					{ priority, wait: tokens.length > 0 });
 				observe(ctx, "task", "User workflow request", result.state, [], "user", "invoked");
 				return;
 			}

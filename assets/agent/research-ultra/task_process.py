@@ -51,6 +51,13 @@ if os.name == "nt":
     _query_job = winfn("QueryInformationJobObject", win.BOOL, win.HANDLE, ct.c_int, ct.c_void_p, win.DWORD, ct.c_void_p)
     _kill_job = winfn("TerminateJobObject", win.BOOL, win.HANDLE, win.UINT)
     _close = winfn("CloseHandle", win.BOOL, win.HANDLE)
+    _open_process = winfn("OpenProcess", win.HANDLE, win.DWORD, win.BOOL, win.DWORD)
+    _in_job = winfn("IsProcessInJob", win.BOOL, win.HANDLE, win.HANDLE, ct.POINTER(win.BOOL))
+    _process_times = winfn("GetProcessTimes", win.BOOL, win.HANDLE, *([ct.POINTER(win.FILETIME)] * 4))
+    _process_image = winfn("QueryFullProcessImageNameW", win.BOOL, win.HANDLE, win.DWORD, win.LPWSTR, ct.POINTER(win.DWORD))
+    _package_family = winfn("GetPackageFamilyName", win.LONG, win.HANDLE, ct.POINTER(win.UINT), win.LPWSTR)
+    _windows_dir = winfn("GetSystemWindowsDirectoryW", win.UINT, win.LPWSTR, win.UINT)
+    _UNIX_EPOCH = 116444736000000000  # 100 ns ticks since 1601
 
     def checked(result):
         if not result:
@@ -84,6 +91,56 @@ if os.name == "nt":
 
         def close(self):
             _close(self.handle)
+
+
+def system_windows_directory():
+    if os.name == "nt":
+        path = ct.create_unicode_buffer(260)
+        if 0 < _windows_dir(path, len(path)) < len(path):
+            return path.value
+    return None
+
+
+def process_identity(pid, *, image=False, job=None):
+    """Read liveness and creation identity without signaling a telemetry PID."""
+    if os.name == "nt":
+        handle = _open_process(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return ("gone" if ct.get_last_error() == 87 else "unknown"), None, None, None
+        try:
+            created, exited, kernel, user = (win.FILETIME() for _ in range(4))
+            if not _process_times(handle, ct.byref(created), ct.byref(exited), ct.byref(kernel), ct.byref(user)):
+                return "unknown", None, None, None
+            stamp = ((created.dwHighDateTime << 32) | created.dwLowDateTime) - _UNIX_EPOCH
+            if exited.dwHighDateTime or exited.dwLowDateTime:
+                return "gone", stamp, None, None
+            if job is not None:
+                member = win.BOOL()
+                if not _in_job(handle, job, ct.byref(member)) or not member.value:
+                    return "unknown", None, None, None
+            path, family = None, None
+            if image:
+                buf = ct.create_unicode_buffer(32768)
+                size = win.DWORD(len(buf))
+                if _process_image(handle, 0, buf, ct.byref(size)):
+                    path = buf.value
+                    if os.path.basename(path).casefold() == "windowsterminal.exe":
+                        size = win.UINT(len(buf))
+                        if _package_family(handle, ct.byref(size), buf) == 0:
+                            family = buf.value
+            return "live", stamp, path, family
+        finally:
+            _close(handle)
+    if sys.platform == "linux":
+        try:
+            fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()
+            return ("gone" if fields[0] in (b"Z", b"X") else "live"), int(fields[19]), None, None
+        except FileNotFoundError:
+            if Path("/proc/self/stat").is_file():
+                return "gone", None, None, None
+        except (OSError, ValueError, IndexError):
+            pass
+    return "unknown", None, None, None
 
 
 def host_capacity():
@@ -164,23 +221,19 @@ class Child:
             return True
         return False
 
-    def own_pid(self, pid):
-        if self.job is None or os.name != "nt":
-            try:
-                return os.getpgid(pid) == self.proc.pid
-            except OSError:
-                return False
-        # Device telemetry only: never send signals using a sampled GPU PID.
-        open_process = winfn("OpenProcess", win.HANDLE, win.DWORD, win.BOOL, win.DWORD)
-        in_job = winfn("IsProcessInJob", win.BOOL, win.HANDLE, win.HANDLE, ct.POINTER(win.BOOL))
-        handle = open_process(0x1000, False, pid)
-        if not handle:
+    def own_pid(self, pid, created):
+        if created is None:
             return False
+        if self.job is not None:
+            state, stamp, _, _ = process_identity(pid, job=self.job.handle)
+            return state == "live" and stamp == created
         try:
-            result = win.BOOL()
-            return bool(in_job(handle, self.job.handle, ct.byref(result)) and result.value)
-        finally:
-            _close(handle)
+            if os.getpgid(pid) != self.proc.pid:
+                return False
+        except OSError:
+            return False
+        state, stamp, _, _ = process_identity(pid)
+        return state == "live" and stamp == created
 
     def stop(self):
         if self.job is not None:
