@@ -34,6 +34,8 @@ export const centerWords: Readonly<Record<string, string>> = {
 	"{0} running  ·  {1} recent": "运行中 {0} · 最近 {1}", "Job manager unavailable.": "作业管理器不可用。",
 	"Queue": "本机队列", "Session jobs · /jobs": "会话作业 · /jobs", "Press u for the workstation queue across sessions.": "按 u 查看跨会话本机调度队列。",
 	"Principles": "科研原则", "Knowledge": "科研知识图谱", "9 Research principles · 0 Research knowledge graph · z Manage assets": "9 科研原则 · 0 科研知识图谱 · z 管理工作台",
+	"Goal": "科研目标", "Governance": "科研治理", "b Research goals · w Research Governance · z Manage": "b 科研目标 · w 科研治理 · z 管理",
+	"exploration": "探索", "investigation": "机制研究", "confirmation": "科学确证",
 	"GPU reserved by another workstation job": "GPU 由本机其他作业预约",
 	"GPU: external compute process observed on candidate devices": "候选 GPU 上有外部计算进程",
 	"GPU: waiting for utilization, available compute slots or VRAM": "等待 GPU 利用率下降、计算槽位或可用显存",

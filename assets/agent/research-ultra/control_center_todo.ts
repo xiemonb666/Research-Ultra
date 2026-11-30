@@ -1,6 +1,6 @@
 import type { TaskRow, TaskSnapshot } from "./control_center_tasks";
 
-const states = ["running", "blocked", "claimed", "assigned", "waiting", "delivered", "verified", "cancelled", "other"] as const;
+const states = ["running", "blocked", "claimed", "owner_unknown", "assigned", "ready", "parked", "waiting", "delivered", "verified", "cancelled", "other"] as const;
 export type TodoState = (typeof states)[number];
 type Counts = Record<TodoState, number>;
 
@@ -14,6 +14,7 @@ type TodoTask = TaskRow & {
 	finisher?: string | null;
 	blocked?: string | null;
 	review?: string | null;
+	parked?: number;
 	cancelled?: boolean;
 };
 
@@ -42,6 +43,8 @@ export interface TodoNode {
 	state: TodoState | "group";
 	owner?: TodoOwner;
 	ownerSource?: "claim" | "finish";
+	claimFence?: number;
+	creatorRoot?: string;
 	assignee?: TodoOwner;
 	counts: Readonly<Counts>;
 	total: number;
@@ -49,6 +52,7 @@ export interface TodoNode {
 
 export interface TodoView {
 	at: number;
+	shared: boolean;
 	nodes: ReadonlyMap<string, TodoNode>;
 	roots: readonly string[];
 	order: readonly string[];
@@ -59,24 +63,28 @@ export interface TodoView {
 
 type TreeNode = Omit<TodoNode, "children" | "counts"> & { children: string[]; counts: Counts; declaredPhase: string | null };
 
-const zeroCounts: Readonly<Counts> = { running: 0, blocked: 0, claimed: 0, assigned: 0, waiting: 0,
-	delivered: 0, verified: 0, cancelled: 0, other: 0 };
+const zeroCounts: Readonly<Counts> = { running: 0, blocked: 0, claimed: 0, owner_unknown: 0, assigned: 0,
+	ready: 0, parked: 0, waiting: 0, delivered: 0, verified: 0, cancelled: 0, other: 0 };
 
 const adverseReview = (review: string | null | undefined): review is "invalid_evidence" | "rejected" | "conflicting_reviews" =>
 	review === "invalid_evidence" || review === "rejected" || review === "conflicting_reviews";
 const dependencyBlock = /^(?:execution|artifact|receipt|acceptance|decision|evidence|authorization): /u;
 
-function workState(task: TodoTask, offered: boolean, legacyAccepted: ReadonlySet<string>): TodoNode["state"] {
+function workState(task: TodoTask, owner: TodoOwner | undefined, legacyAccepted: ReadonlySet<string>): TodoNode["state"] {
 	if (task.group === true || task.state === "group") return "group";
 	if (task.cancelled === true || task.state === "cancelled") return "cancelled";
+	const blocked = Boolean(task.blocked || (task.blocked === undefined && dependencyBlock.test(task.reason ?? "")));
 	switch (task.state) {
-		case "running": return task.started === null ? "waiting" : "running";
+		case "running": return task.started == null ? "waiting" : "running";
 		case "external": return "running";
-		case "claimed": return "claimed";
+		case "claimed": return blocked ? "blocked" : owner?.status ? "claimed" : "owner_unknown";
 		case "blocked": return "blocked";
 		case "assigned": case "queued": case "waiting":
-			if (task.blocked || (task.blocked === undefined && dependencyBlock.test(task.reason ?? ""))) return "blocked";
-			return offered || task.state === "assigned" ? "assigned" : "waiting";
+			if (blocked) return "blocked";
+			if (task.kind !== "research-agent") return "waiting";
+			if (task.parked) return "parked";
+			if (task.assignee || task.state === "assigned") return "assigned";
+			return task.state === "queued" ? "ready" : "waiting";
 		case "succeeded": case "delivered":
 			if (adverseReview(task.review)) return "other";
 			return task.review === "accepted" ||
@@ -117,14 +125,18 @@ export function todoView(snapshot: TaskSnapshot | undefined, enrichment?: Readon
 	tasks.sort((a, b) => a.created - b.created || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 	for (const task of tasks) {
 		if (nodes.has(task.id)) continue;
-		const liveOwner = task.owner === undefined ? assignments.get(task.id)?.owner : task.owner;
-		const state = workState(task, Boolean(task.assignee || liveOwner), legacyAccepted);
-		const owner = state === "group" ? undefined : actor(liveOwner || task.finisher);
-		const ownerSource = owner ? (liveOwner ? "claim" : "finish") : undefined;
+		const assignment = assignments.get(task.id);
+		const liveOwner = task.owner === undefined && task.state === "claimed" ? assignment?.owner : task.owner;
+		const claimant = actor(liveOwner);
+		const state = workState(task, claimant, legacyAccepted);
+		const owner = state === "group" ? undefined : claimant ?? actor(task.finisher);
+		const ownerSource = owner ? (claimant ? "claim" : "finish") : undefined;
+		const claimFence = claimant && assignment?.owner === claimant.id ? assignment.fence : undefined;
 		const assignee = state === "group" ? undefined : actor(task.assignee);
 		if (owner) actualOwners.add(owner.id);
 		nodes.set(task.id, { task, parent: task.parent, children: [], depth: 0, phase: null, declaredPhase: null,
-			state, owner, ownerSource, assignee, counts: { ...zeroCounts }, total: 0 });
+			state, owner, ownerSource, claimFence, assignee, creatorRoot: task.creator_root ?? members.get(task.creator ?? "")?.root,
+			counts: { ...zeroCounts }, total: 0 });
 	}
 	for (const owner of owners.values()) {
 		if (names.get(owner.name)! > 1) owner.label = `${owner.name} [${owner.id}]`;
@@ -180,5 +192,6 @@ export function todoView(snapshot: TaskSnapshot | undefined, enrichment?: Readon
 		if (parent) parent.total += node.total;
 		else total += node.total;
 	}
-	return { at: snapshot.at, nodes, roots, order, summary: { total, counts, owners: actualOwners.size }, active, detached };
+	return { at: snapshot.at, shared: Boolean(snapshot.collaboration), nodes, roots, order,
+		summary: { total, counts, owners: actualOwners.size }, active, detached };
 }

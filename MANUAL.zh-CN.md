@@ -54,11 +54,11 @@ python -B $ru launch -- --max-time 20m --warn-cost 2 --max-cost 3
 
 平常浏览摘要，按 ID 取原文，再用 `packet` 加载需要的精确证据。已处理的回复可继续按原 ID 引用。等待失效或会话退出时，重开同一 transcript 后查询当前信箱。完成状态以账本、产物和验收记录为准。
 
-协作子 Agent 需要拆分新的独立问题时，先 `define`，再用原生 `task` 派遣。递归深度默认最多 3，主会话为第 0 层。使用共享 Todo 中的任务代次从 `park` 继续。严格盲审使用隔离的 `research-falsifier` 或封存首判入口。
+协作子 Agent 需要拆分新的独立问题时，先 `define`，再用原生 `task` 派遣。递归深度默认最多 3，主会话为第 0 层。使用共享 Todo 中的任务代次从 `park` 继续。`research-falsifier` 用于原生独立反证。需要严格隔离的双臂首判时使用封存入口。
 
 操作者用 `tasks evidence-publish <publication.json>` 发布已检查的证据。文件包含 `id`、`expected`（首次为 `0`）、`subject`、`acquisition`、`unit`、`category`、项目内 `path`、`sha256`、`lines` 和可选 `requires`。用 `tasks evidence-withdraw <id> <version> <reason>` 撤回。证明文件和 `tasks attest <id> acceptance <proof>` 记录独立验收。撤回以后，受影响的结论和后继须按现行证据重新登记。旧字节、事件和交付留档。
 
-普通协作成员可以访问项目已公开的材料。需要保护首判时，用 `tasks blind-enroll <spec.json>` 预登记共同问题和已发布证据。登记字段为 `id`、`question`、`evidence` 和每个 Agent 的 `outputTokens`，可选 `wallSeconds` 为 15–600 秒，默认 65 秒。有证据传输和两笔请求的授权后，运行 `tasks blind-run <id> --authorize-pixel`。Sol 和 Astra 使用独立的无工具 OMP 会话，从同一份冻结材料形成首判。`tasks blind-status` 显示封存状态。两份有效报告齐备且证据仍为现行版本时，`tasks blind-reveal` 发布报告。中断保留原尝试身份及已观测终止原因。
+普通协作成员可以访问项目已公开的材料。需要保护首判时，用 `tasks blind-enroll <spec.json>` 预登记共同问题和已发布证据。登记字段为 `id`、`question`、`evidence` 和每个 Agent 的 `outputTokens`，可选 `wallSeconds` 为 15–600 秒，默认 65 秒。新登记会冻结一份带版本的通用科研原则。有证据传输和两笔请求的授权后，运行 `tasks blind-run <id> --authorize-pixel`。Sol 和 Astra 在各自独立的无工具 OMP 会话中收到同一份问题、证据和通用原则。`tasks blind-status` 显示封存状态。两份有效报告齐备且证据仍为现行版本时，`tasks blind-reveal` 发布报告。中断保留原尝试身份及已观测终止原因。
 
 登记科学问题、实验和独立审查按 [科学发现手册](SCIENTIFIC-DISCOVERY.zh-CN.md) 操作。安装候选后以 `tasks science-status` 查看当前判据和实验前沿。
 

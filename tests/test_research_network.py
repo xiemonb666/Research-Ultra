@@ -1,5 +1,6 @@
 """Contract tests for scoped mail, durable identity and cross-project acceptance fences."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from hashlib import sha256
 import json
@@ -10,6 +11,8 @@ import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
+from uuid import uuid4
 import unittest
 
 CORE = Path(__file__).resolve().parents[1] / "assets/agent/research-ultra"
@@ -50,13 +53,239 @@ class NetworkContracts(unittest.TestCase):
     def actor(self, name, action, status=0, **data):
         return self.network(name, "actor", raw={"origin": self.origins[name], "action": action, "data": data}, status=status)
 
-    def local(self, name, action, status=0, **data):
-        return self.command(name, "tasks.py", ("collaborate",), {"origin": self.origins[name], "action": action, "data": data}, status=status)
+    def local(self, name, operation, status=0, **data):
+        return self.command(name, "tasks.py", ("collaborate",), {"origin": self.origins[name], "action": operation, "data": data}, status=status)
 
     def delegate(self, sender, receiver, key, deps=()):
         return self.actor(sender, "request", to=self.peers[receiver], key=key, question="Check a discrete update identity",
                           context="The reference is exact integer arithmetic.", deliverable="One counterexample",
                           acceptance="Independent rational recalculation", deps=list(deps))["request"]
+
+    def wake(self, name, runtime, action, *, status=0, **data):
+        return self.network(name, "continuation-native", raw={"origin": self.origins[name], "action": action,
+                            "data": {"runtime": runtime, **data}}, status=status)
+
+    def test_exact_receiver_opt_in_coalesces_only_new_actionable_requests(self):
+        old = self.delegate("alpha", "beta", "before-opt-in")
+        runtime, source = uuid4().hex, {"leaf": "main-branch", "model": "pixel/fixture", "effort": "max"}
+        initial = self.wake("beta", runtime, "attach", source=source)
+        self.assertEqual((initial["enabled"], initial["online"]), (False, "unproven"))
+        self.assertEqual(self.wake("beta", runtime, "candidate")["status"], "disabled")
+        for peer in self.actor("alpha", "discover")["actors"]:
+            self.assertEqual(peer["online"], "unproven")
+        self.assertIn("unknown network operation", self.actor("beta", "enable", status=2, enabled=True))
+        self.assertTrue(self.wake("beta", runtime, "enable", enabled=True, source=source)["enabled"])
+        ordinary = self.actor("alpha", "send", to=self.peers["beta"], key="ordinary", text="A regular note")["message"]
+        sent = self.actor("beta", "send", to=self.peers["alpha"], key="root-reply", text="No wake concerns")["message"]
+        self.actor("alpha", "send", to=self.peers["beta"], key="reply", text="A reply", replyTo=sent)
+        unrelated = {"session": "alpha-other", "root": "alpha-other", "native": "Main", "role": "main", "depth": 0}
+        group = self.network("alpha", "actor", raw={"origin": unrelated, "action": "touch"})["actor"]
+        self.actor("alpha", "send", to=[self.peers["beta"], group], key="group-note", text="Broadcast to two")
+        self.actor("beta", "respond", request=old, revision=1, response="refuse")
+        self.actor("alpha", "reopen", request=old, revision=1, reason="Existing request was revised")
+        self.assertEqual(self.wake("beta", runtime, "candidate")["status"], "no_new_actionable_request")
+        first = self.delegate("alpha", "beta", "coalesced")
+        second = self.delegate("alpha", "beta", "newest")
+        self.assertEqual(self.delegate("alpha", "beta", "newest"), second)
+        self.assertEqual(self.wake("beta", runtime, "candidate"), {"status": "ready", "request": second})
+        wrong = self.delegate("beta", "alpha", "wrong-recipient")
+        self.assertIn("exact request recipient", self.wake("beta", runtime, "reserve", mode="manual", request=wrong,
+                                                           source=source, status=2))
+
+        def compete(mode):
+            return self.wake("beta", runtime, "reserve", mode=mode, request=second, source=source)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            online, manual = pool.map(compete, ("online", "manual"))
+        self.assertEqual(sorted((online["status"], manual["status"])), ["duplicate_step", "reserved"])
+        run = (online if online["status"] == "reserved" else manual)["run"]
+        self.assertEqual(self.wake("beta", runtime, "confirm", run=run, source=source)["status"], "admitted")
+        self.assertIn("already used", self.wake("beta", runtime, "confirm", run=run, source=source, status=2))
+        self.wake("beta", runtime, "settle", run=run)
+        self.assertEqual(self.wake("beta", runtime, "candidate")["status"], "no_new_actionable_request")
+        unread = {item["event"] for item in self.actor("beta", "inbox")["items"]}
+        self.assertTrue({ordinary, first, second} <= unread)
+        self.wake("beta", runtime, "detach", source=source)
+        new_runtime = uuid4().hex
+        self.wake("beta", new_runtime, "attach", source=source)
+        self.assertEqual(self.wake("beta", new_runtime, "reserve", mode="manual", request=second, source=source)["status"], "duplicate_step")
+        self.assertIn("attachment changed", self.wake("beta", runtime, "candidate", status=2))
+
+    def test_receiver_rechecks_exact_branch_checkpoint_acknowledgment_and_grant(self):
+        runtime, source = uuid4().hex, {"leaf": "original", "goal": {"id": "goal", "digest": "a"*64, "state": "active"}}
+        self.local("beta", "define", tasks=[{"id": "comparison", "work": "Independently compare matched arithmetic."}])
+        fence = self.local("beta", "claim", task="comparison", expected=1)["fence"]
+        checkpoint = {"task": "comparison", "fence": fence, "action": "retain", "focus": "control", "next": "first step",
+                      "obligations": ["Retain the separately verified observation."]}
+        self.local("beta", "checkpoint", expected=0, **checkpoint)
+        self.wake("beta", runtime, "attach", source=source)
+        self.wake("beta", runtime, "enable", enabled=True, source=source)
+        one = self.delegate("alpha", "beta", "branch")
+        reserved = self.wake("beta", runtime, "reserve", mode="online", request=one, source=source)
+        run = reserved["run"]
+        moved = self.wake("beta", runtime, "confirm", run=run, source=source | {"leaf": "sibling"}, status=2)
+        self.assertIn("branch, goal or model changed", moved)
+        self.local("beta", "checkpoint", expected=1, **(checkpoint | {"next": "changed while waiting"}))
+        self.assertIn("checkpoint changed", self.wake("beta", runtime, "confirm", run=run, source=source, status=2))
+        self.assertEqual(self.wake("beta", runtime, "settle", run=run, reason="checkpoint changed")["status"], "declined")
+        two = self.delegate("alpha", "beta", "acknowledged")
+        run = self.wake("beta", runtime, "reserve", mode="online", request=two, source=source)["run"]
+        self.actor("beta", "ack", events=[two])
+        self.assertIn("already acknowledged", self.wake("beta", runtime, "confirm", run=run, source=source, status=2))
+        self.wake("beta", runtime, "settle", run=run)
+        three = self.delegate("alpha", "beta", "withdrawn")
+        run = self.wake("beta", runtime, "reserve", mode="online", request=three, source=source)["run"]
+        self.network("alpha", "revoke", "alpha", "beta")
+        self.assertIn("delegation unavailable", self.wake("beta", runtime, "confirm", run=run, source=source, status=2))
+        self.network("alpha", "grant", "alpha", "beta", "--scopes", SCOPE)
+        self.assertIn("delegation unavailable", self.wake("beta", runtime, "confirm", run=run, source=source, status=2))
+
+    def test_detached_worker_reuses_fence_and_publishes_one_exact_reply(self):
+        # Exercise the one-shot fence and publication without contacting a model provider.
+        with patch.object(sys, "path", [str(CORE), *sys.path]):
+            from research_continuation import Continuations, journal_stamp
+            from research_network import Network
+        runtime = uuid4().hex
+        journal = self.root / "beta.jsonl"
+        content = "\n".join(json.dumps(row) for row in (
+            {"type": "title", "title": "Bounded receiver"},
+            {"type": "session", "id": "beta", "cwd": str(self.projects["beta"])}, {"type": "custom", "id": "branch"})) + "\n"
+        journal.write_text(content, encoding="utf-8")
+        source = {"leaf": "branch", "journal": str(journal), "model": "pixel/fixture", "effort": "max"}
+        self.wake("beta", runtime, "attach", source=source)
+        request = self.delegate("alpha", "beta", "detached-first")
+        args = ("resume", "--session", "beta", "--request", request, "--max-cost", "1.25", "--max-time", "10")
+        self.assertIn("clean session exit", self.network("beta", *args, status=2))
+        self.assertIn("max-cost", self.network("beta", *args[:-3], "NaN", *args[-2:], status=2))
+        self.wake("beta", runtime, "detach", source=source)
+        self.assertIn("verified installed", self.network("beta", *args, status=2))
+
+        def detached(op, name="beta", status=0, **data):
+            return self.network(name, "continuation-worker", raw={"action": op, "data": data}, status=status)
+
+        with Network(self.bank, self.projects["beta"], self.knowledge) as network:
+            service = Continuations(network)
+            peer = network.actor(self.peers["beta"])
+
+            def reserve(request):
+                with network.transaction(write=True):
+                    policy = service.policy(peer["id"])
+                    saved = json.loads(policy["source"])
+                    return service.reserve(peer, policy, "detached", request, saved, max_cost="1.25", seconds=10,
+                                           journal=journal_stamp(saved, peer, network.project))["run"]
+
+            run = reserve(request)
+            self.assertIn("another checkout", detached("prepare", "alpha", status=2, run=run))
+            prepared = detached("prepare", run=run)
+            self.assertEqual(prepared["source"], {"session": "beta", "model": "pixel/fixture", "effort": "max"})
+            self.assertEqual(prepared["request"]["id"], request)
+            self.assertEqual(detached("confirm", run=run)["status"], "admitted")
+            self.assertIn("already used", detached("confirm", run=run, status=2))
+            reply = service.finish_worker(run, answer="Verified deterministic result.")["reply"]
+            self.assertEqual(self.actor("alpha", "inbox", message=reply)["message"]["recipients"], [self.peers["alpha"]])
+            self.assertEqual(self.actor("alpha", "inbox", message=reply)["message"]["request"], request)
+            self.assertIn("message unavailable", self.actor("unrelated", "inbox", message=reply, status=2))
+            self.assertEqual(content, journal.read_text(encoding="utf-8"))
+            renewed = uuid4().hex
+            self.wake("beta", renewed, "attach", source=source)
+            self.assertEqual(self.wake("beta", renewed, "reserve", mode="manual", request=request, source=source)["status"], "duplicate_step")
+            self.wake("beta", renewed, "detach", source=source)
+            withdrawn = reserve(self.delegate("alpha", "beta", "detached-withdrawn"))
+            detached("confirm", run=withdrawn)
+            self.network("alpha", "revoke", "alpha", "beta")
+            self.assertEqual(service.finish_worker(withdrawn, answer="Cannot be released.")["status"], "unconfirmed")
+            self.assertEqual(network.db.execute("SELECT COUNT(*) FROM messages").fetchone()[0], 1)
+
+    @unittest.skipUnless(os.name == "nt" and os.environ.get("OMP_RU_VERIFY_CONTINUATION") == "1", "opt-in native loopback fixture")
+    def test_native_receiver_wakes_once_and_detached_transport_is_bounded(self):
+        from threading import Event
+        from verify_carry import completion
+        from verify_unified_todo import Install, db_rows, identity, recorded_answer, responses, root_journal, slash, write_json
+
+        source = CORE.parents[2]
+        native = Path(shutil.which("omp")).resolve(strict=True)
+        sent, busy, unblock = [], Event(), Event()
+
+        def route(serial, body):
+            raw = json.dumps(body)
+            sent.append(raw)
+            if serial == 1 and "RU_LIVE_BUSY_FIXTURE" in raw:
+                busy.set()
+                assert unblock.wait(8), "fixture did not release the busy receiver"
+            if "RU_DETACHED_" in raw:
+                assert not body.get("tools"), "detached response exposed a tool"
+            frame = completion(serial, body["model"], 20)
+            if "RU_DETACHED_RETRY_FIXTURE" in raw:
+                return b""
+            return frame
+
+        with responses(route) as (url, failures):
+            install = Install(self.root / "native", native, self.projects["beta"], url, source)
+            bank = install.profile / "collaboration.sqlite"
+            models = install.agent / "models.yml"
+            config = json.loads(models.read_bytes())
+            for model in config["providers"]["pixel"]["models"]:
+                model["cost"] = {"input": 0.1, "output": 0.1, "cacheRead": 0.01, "cacheWrite": 0.1}
+            write_json(models, config)
+            sender = {"session": "fixture-sender", "root": "fixture-sender", "native": "FixtureSender", "role": "main", "depth": 0}
+
+            def send(origin, action, **data):
+                return install.command("network", "actor", request={"origin": origin, "action": action, "data": data})
+
+            with install.terminal("native-receiver", center=False) as (receiver, receipt):
+                current = identity(receiver, receipt)
+                session = current["session"]
+                receiver.wait(lambda: bool(db_rows(bank, "SELECT 1 FROM actors WHERE session=?", (session,))), "exact receiver attached")
+                [actor] = db_rows(bank, "SELECT id FROM actors WHERE session=?", (session,))
+                target = actor["id"]
+                sender_id = send(sender, "touch")["actor"]
+
+                def offer(key, question):
+                    return send(sender, "request", key=key, to=target, question=question, context="Released arithmetic only.",
+                                deliverable="A bounded reply.", acceptance="Independent recalculation.")["request"]
+
+                offer("before-opt-in", "Historical offer")
+                slash(receiver, "/network-wake on", "on in this terminal")
+                send(sender, "send", key="ordinary-note", to=target, text="Ordinary mail stays in inbox")
+                slash(receiver, "RU_LIVE_BUSY_FIXTURE")
+                self.assertTrue(busy.wait(5), "native ordinary turn did not start")
+                try:
+                    offer("queued-first", "The first coalesced comparison")
+                    latest = offer("queued-latest", "The second coalesced comparison")
+                    self.assertEqual(offer("queued-latest", "The second coalesced comparison"), latest)
+                    self.assertEqual(len(sent), 1)
+                finally:
+                    unblock.set()
+                receiver.wait(lambda: bool(db_rows(bank, "SELECT 1 FROM receiver_runs WHERE request=? AND state='completed'", (latest,))),
+                              "the exact native pointer joined a fresh idle turn", timeout=8)
+                self.assertEqual(sum(f"Research Ultra request #{latest}." in raw for raw in sent), 1)
+                self.assertFalse(any("The second coalesced comparison" in raw for raw in sent))
+                self.assertTrue(recorded_answer(install, session, "Fixture acknowledged."))
+                slash(receiver, "/exit")
+            journal = root_journal(install, session)
+            original = sha256(journal.read_bytes()).hexdigest()
+
+            def resume_native(request, cost="1"):
+                return install.command("network", "resume", "--session", session, "--request", str(request), "--max-cost", cost,
+                                       "--max-time", "18", timeout=24)
+
+            detached = offer("detached-ok", "RU_DETACHED_SUCCESS_FIXTURE")
+            count = len(sent)
+            refused = resume_native(detached, cost="0.01")
+            self.assertEqual(refused["status"], "declined", refused)
+            self.assertIn("budget", refused["reason"])
+            self.assertEqual(len(sent), count)
+            result = resume_native(detached)
+            self.assertEqual(result["status"], "completed", result)
+            item = send(sender, "inbox", message=result["reply"])["message"]
+            self.assertEqual((item["request"], item["recipients"]), (detached, [sender_id]))
+            self.assertIn("Fixture acknowledged.", item["body"])
+            self.assertEqual(len(sent), count + 1)
+            retry = offer("detached-retry", "RU_DETACHED_RETRY_FIXTURE")
+            resume_native(retry)
+            self.assertEqual(sum("RU_DETACHED_RETRY_FIXTURE" in raw for raw in sent), 1)
+            self.assertEqual(sha256(journal.read_bytes()).hexdigest(), original)
+            self.assertFalse(failures, failures)
 
     def test_verified_checkout_rebind_preserves_authority_and_recovers_interruption(self):
         original = self.projects["alpha"]

@@ -7,7 +7,7 @@ import type { Row, Section, Tone } from "./control_center_view";
 
 export const PLAN_ENTRY = "research-ultra:todo-plan:v1";
 export const SHARED_TASK_ID = /^[a-z0-9][a-z0-9_-]{0,71}$/;
-export interface PlanPlacement { task: string; phase?: string }
+export interface PlanPlacement { task: string; phase?: string; plan?: string | null }
 export interface BranchPlan { root?: string; checkout?: string; placements: PlanPlacement[] }
 export const EMPTY_PLAN: BranchPlan = { placements: [] };
 
@@ -19,11 +19,62 @@ export function parseBranchPlan(data: unknown): BranchPlan | undefined {
 	if (!Array.isArray(placements) || placements.length > 512) return;
 	const ids = new Set<string>();
 	for (const row of placements) {
-		if (!row || typeof row.task !== "string" || !SHARED_TASK_ID.test(row.task) || ids.has(row.task) ||
-			(row.phase !== undefined && (typeof row.phase !== "string" || row.phase.length > 1024))) return;
-		ids.add(row.task);
+		if (!row || typeof row.task !== "string" || !SHARED_TASK_ID.test(row.task) ||
+			(row.phase !== undefined && (typeof row.phase !== "string" || row.phase.length > 1024)) ||
+			(row.plan != null && (typeof row.plan !== "string" || !SHARED_TASK_ID.test(row.plan)))) return;
+		const key = `${row.plan === undefined ? root ?? "" : row.plan ?? ""}:${row.task}`;
+		if (ids.has(key)) return;
+		ids.add(key);
 	}
 	return { root, checkout, placements };
+}
+
+export function withTodoRoot(branch: BranchPlan, root: string | undefined, previous = branch.root): BranchPlan {
+	if (branch.root === root) return branch;
+	return { ...branch, root, placements: branch.placements.map(row =>
+		row.plan === undefined ? { ...row, plan: branch.root ?? previous ?? null } : row) };
+}
+
+export function placementRoot(branch: BranchPlan, row: PlanPlacement, current = branch.root): string | undefined {
+	return row.plan === undefined ? branch.root ?? current : row.plan ?? undefined;
+}
+
+export function selectTodoRoot(view: TodoView | undefined, session: string, branch: BranchPlan): string | undefined {
+	if (branch.root || !view) return branch.root;
+	let best: string | undefined;
+	let rank = 0;
+	// The projection orders roots by creation and stable ID. Newest wins ties.
+	for (let i = view.roots.length - 1; i >= 0; --i) {
+		const id = view.roots[i]!;
+		const candidate = view.nodes.get(id)!;
+		if (candidate.creatorRoot !== session || candidate.task.kind !== "research-agent") continue;
+		const { total, counts } = candidate;
+		const open = total - counts.delivered - counts.verified - counts.cancelled - counts.other;
+		const score = (counts.running || counts.claimed || counts.owner_unknown || candidate.task.state === "claimed" ? 4 : open > 0 ? 2 : 0)
+			+ (candidate.state === "group" ? 2 : 1);
+		if (score > rank) { best = id; rank = score; }
+	}
+	return best;
+}
+
+export function explicitTodoTarget(requested: string | readonly string[] | undefined): boolean {
+	const marked = (value: string) => /(?:^|[;,\r\n])\s*["'`]?@/u.test(value);
+	return typeof requested === "string" ? marked(requested) : requested?.some(marked) ?? false;
+}
+
+export function sharedTodoTarget(targets: readonly string[], local: readonly TodoPhase[], has: (id: string) => boolean, explicit: boolean): string | undefined {
+	const target = targets.find(item => item.startsWith("@") || has(item));
+	if (!target && !explicit) return;
+	if (!target || targets.length !== 1) throw new Error("Use one shared task ID per operation. Each claim has its own fence.");
+	if (target.startsWith("@")) {
+		const id = target.slice(1);
+		if (!SHARED_TASK_ID.test(id)) throw new Error("Use a single @shared-task-id.");
+		return id;
+	}
+	if (local.some(phase => phase.tasks.some(item => item.content === target))) {
+		throw new Error(`This ID also names a local checklist item. Use @${target} to select the shared task.`);
+	}
+	return target;
 }
 
 interface PlanNode {
@@ -42,6 +93,8 @@ interface PlanNode {
 }
 
 export interface UnifiedPlan {
+	root?: string;
+	legacy?: PlanNode;
 	stages: PlanNode[];
 	background?: PlanNode;
 	history: PlanNode[];
@@ -67,7 +120,9 @@ function node(id: string, title: string, phase = false): PlanNode {
 }
 
 export function unifiedPlan(local: readonly TodoPhase[], view: TodoView | undefined, session: string, plan: BranchPlan): UnifiedPlan {
-	const stages = local.map((phase, index) => {
+	const selectedPlan = selectTodoRoot(view, session, plan);
+	const shared = Boolean(view?.shared || selectedPlan || plan.placements.length);
+	const localStages = local.map((phase, index) => {
 		const stage = node(`local-phase:${index}`, phase.name, true);
 		stage.children = phase.tasks.map((item, itemIndex) => {
 			const step = node(`local:${index}:${itemIndex}`, item.content);
@@ -78,34 +133,25 @@ export function unifiedPlan(local: readonly TodoPhase[], view: TodoView | undefi
 			return step;
 		});
 		return stage;
-	});
-	const active = new Set<string>();
+	}).filter(stage => stage.children.length > 0);
+	const stages: PlanNode[] = shared ? [] : localStages;
+	const legacy = shared && localStages.length ? node("legacy-checklist", localize("历史本地清单（仅此分支）", "Legacy local checklist (this branch only)"), true) : undefined;
+	if (legacy) legacy.children = localStages;
 	const included = new Set<string>();
 	const pending: string[] = [];
-	const placements = new Map(plan.placements.map(row => [row.task, row.phase]));
-	const missing = [...new Set([...(plan.root ? [plan.root] : []), ...placements.keys()])].filter(id => !view?.nodes.has(id));
-	const liveComputations = new Set<string>();
-	const roots = new Map<string, PlanNode>();
-	let selectedPlan = plan.root;
-	if (!selectedPlan && view) {
-		let waiting: string | undefined;
-		for (let i = view.roots.length - 1; i >= 0; i--) {
-			const id = view.roots[i]!;
-			const group = view.nodes.get(id);
-			if (group?.state !== "group" || group.task.creator_root !== session) continue;
-			if (group.counts.running + group.counts.claimed > 0) { selectedPlan = id; break; }
-			if (group.total > group.counts.delivered + group.counts.verified + group.counts.cancelled) waiting ??= id;
-		}
-		selectedPlan ??= waiting;
+	const placements = new Map<string, string | undefined>();
+	if (selectedPlan) for (const row of plan.placements) {
+		if (placementRoot(plan, row, selectedPlan) === selectedPlan) placements.set(row.task, row.phase);
 	}
-	for (const entry of view?.nodes.values() ?? []) {
-		const row = entry.task;
-		if (row.kind !== "research-agent" && (row.state === "running" || row.state === "external" || row.state === "uncertain")) liveComputations.add(row.id);
-		if (placements.has(row.id) || row.id === selectedPlan || (!selectedPlan &&
-			(row.owner_root === session || row.assignee_root === session || row.creator_root === session &&
-				!['delivered', 'verified', 'cancelled', 'other'].includes(entry.state)))) {
-			pending.push(row.id);
-		}
+	const missing: string[] = [];
+	if (selectedPlan) {
+		if (view?.nodes.has(selectedPlan)) pending.push(selectedPlan);
+		else missing.push(selectedPlan);
+	}
+	for (const id of placements.keys()) {
+		if (id === selectedPlan) continue;
+		if (view?.nodes.has(id)) pending.push(id);
+		else missing.push(id);
 	}
 	while (pending.length) {
 		const id = pending.pop()!;
@@ -114,15 +160,7 @@ export function unifiedPlan(local: readonly TodoPhase[], view: TodoView | undefi
 		const entry = view!.nodes.get(id)!;
 		for (const child of entry.children) pending.push(child);
 	}
-	// Parents supply the selected task's path. They do not enroll sibling history.
-	if (!plan.root) for (const id of included) {
-		const parent = view!.nodes.get(id)!.parent;
-		if (parent) included.add(parent);
-	}
-	for (const name of included) {
-		const entry = view!.nodes.get(name)!;
-		if (entry.state === "running" || entry.state === "claimed" && entry.ownerSource === "claim" && entry.owner?.status === "running") active.add(name);
-	}
+	const roots = new Map<string, PlanNode>();
 	const history: PlanNode[] = [];
 	const background = node("background", localize("后台实验", "Background experiments"), true);
 	const historical = new Map<string, PlanNode>();
@@ -131,25 +169,27 @@ export function unifiedPlan(local: readonly TodoPhase[], view: TodoView | undefi
 		const id = entry.task.id;
 		const result = node(`task:${id}`, entry.task.title || id, entry.state === "group");
 		result.shared = entry;
-		result.active = active.has(id) || liveComputations.has(id);
+		result.active = entry.state === "running" || entry.state === "claimed" && entry.owner?.status === "running";
 		if (entry.state !== "group") {
 			result.total = 1;
 			result.verified = Number(entry.state === "verified");
 			result.done = Number(entry.state === "delivered" || entry.state === "verified" || entry.state === "cancelled");
 		}
 		if (included.has(id)) roots.set(id, result);
-		else if (liveComputations.has(id)) background.children.push(result);
+		else if (entry.task.kind !== "research-agent" && (entry.task.state === "running" || entry.task.state === "external" || entry.task.state === "uncertain")) {
+			background.children.push(result);
+			historyCount += result.total;
+		}
 		else {
 			historical.set(id, result);
 			historyCount += result.total;
 		}
 	}
-	const nativePhases = new Map<string, PlanNode | undefined>();
-	for (const stage of stages) nativePhases.set(stage.title, nativePhases.has(stage.title) ? undefined : stage);
+	// A bound phase label arranges shared references without joining them to a local phase by name.
 	const sharedPhases = new Map<string, PlanNode>();
 	function phase(title: string, bound = false) {
 		const key = `${bound ? "linked" : "phase"}:${title}`;
-		const existing = (bound ? nativePhases.get(title) : undefined) ?? sharedPhases.get(key);
+		const existing = sharedPhases.get(key);
 		if (existing) return existing;
 		const stage = node(key, title, true);
 		sharedPhases.set(key, stage);
@@ -158,9 +198,9 @@ export function unifiedPlan(local: readonly TodoPhase[], view: TodoView | undefi
 	}
 	for (const [id, item] of roots) {
 		const shared = item.shared!;
-		const parent = shared.parent ? roots.get(shared.parent) : undefined;
+		const parent = id !== selectedPlan && shared.parent ? roots.get(shared.parent) : undefined;
 		const placement = placements.get(id);
-		if (placement !== undefined) phase(placement, true).children.push(item);
+		if (placement !== undefined && id !== selectedPlan) phase(placement, true).children.push(item);
 		else if (parent) parent.children.push(item);
 		else if (item.phase) stages.push(item);
 		else phase(shared.phase ?? localize("科研任务", "Research tasks")).children.push(item);
@@ -188,7 +228,7 @@ export function unifiedPlan(local: readonly TodoPhase[], view: TodoView | undefi
 	while (order.length) {
 		const item = order.pop()!;
 		all.push(item);
-		const score = item.active ? (plan.root && item.shared ? 4 : 3) : item.shared?.state === "claimed" ? (plan.root ? 4 : 2) : 0;
+		const score = item.active ? 3 : item.shared?.state === "claimed" ? 2 : 0;
 		if (score > rank) { selected = item; rank = score; }
 		if (pendingTask === undefined && item.total > item.done) pendingTask = item;
 		for (let i = item.children.length - 1; i >= 0; --i) order.push(item.children[i]!);
@@ -212,10 +252,11 @@ export function unifiedPlan(local: readonly TodoPhase[], view: TodoView | undefi
 		if (index >= 0) {
 			for (const group of groups) { root.done -= group.done; root.verified -= group.verified; root.total -= group.total; }
 			root.children = own;
+			root.active = own.some(item => item.active);
 			current.splice(index, 1, ...(own.length ? [root, ...groups] : groups));
 		}
 	}
-	return { stages: current, background: background.children.length ? background : undefined, history,
+	return { root: selectedPlan, legacy, stages: current, background: background.children.length ? background : undefined, history,
 		active: selected ?? pendingTask, done: current.reduce((sum, stage) => sum + stage.done, 0),
 		total: current.reduce((sum, stage) => sum + stage.total, 0), missing, historyCount };
 }
@@ -226,28 +267,50 @@ function marker(item: PlanNode): string {
 	if (item.shared?.state === "delivered") return "◫";
 	if (item.shared?.state === "other") return "!";
 	if (item.shared?.state === "blocked" || item.shared?.state === "claimed" && !item.active) return "◷";
+	if (item.shared?.state === "owner_unknown") return "?";
+	if (item.shared?.state === "parked") return "Ⅱ";
+	if (item.shared?.state === "assigned") return "◇";
 	if (item.local?.status === "completed" || item.shared?.state === "verified") return "☑";
 	return item.active ? "●" : "☐";
+}
+
+export function todoStateLabel(entry: TodoNode, locale = language()): string {
+	const zh = locale === "zh-CN";
+	switch (entry.state) {
+		case "group": return zh ? "阶段" : "Group";
+		case "running": return entry.task.kind === "research-agent" ? (zh ? "执行中" : "Working") : (zh ? "计算中" : "Computing");
+		case "claimed": return zh ? "已认领" : "Claimed";
+		case "owner_unknown": return zh ? "认领保留 · 认领者状态未知" : "Claim held · owner status unknown";
+		case "blocked": return zh ? "受阻" : "Blocked";
+		case "assigned": return zh ? "已指派 · 未认领" : "Offered · unclaimed";
+		case "ready": return zh ? "可认领" : "Can claim";
+		case "parked": return zh ? "已保存检查点并暂存" : "Checkpoint parked";
+		case "waiting": return entry.task.ready == null ? (zh ? "排队中" : "Queued") : (zh ? "可调度" : "Ready for scheduler");
+		case "delivered": return zh ? "已交付 · 待独立验收" : "Delivered · independent acceptance pending";
+		case "verified": return zh ? "已独立验收" : "Independently accepted";
+		case "cancelled": return zh ? "已取消" : "Cancelled";
+		case "other": return clean(zh ? term(entry.task.review ?? entry.task.state) : entry.task.review ?? entry.task.state);
+	}
 }
 
 function attribution(item: PlanNode): string {
 	const entry = item.shared ?? item.linkTarget;
 	if (item.phase || entry?.state === "group") return "";
 	if (item.local) return localize("当前会话 · 无共享认领", "current session · no shared claim");
+	const status = entry ? todoStateLabel(entry) : "";
 	if (entry?.owner) {
 		const role = entry.ownerSource === "finish" ? localize("交付者", "finished by") : localize("认领者", "claimed by");
-		return `${role} ${clean(entry.owner.label)}`;
+		return `${role} ${clean(entry.owner.label)} · ${status}`;
 	}
-	if (entry?.assignee) return `${localize("指派给", "assigned to")} ${clean(entry.assignee.label)}`;
+	if (entry?.assignee) return `${localize("指派给", "assigned to")} ${clean(entry.assignee.label)} · ${status}`;
 	if (entry) {
 		const { task } = entry;
 		const queued = task.state === "queued" || task.state === "waiting" || task.state === "blocked";
-		if (task.kind === "research-agent") {
-			if (queued && (entry.state === "waiting" || entry.state === "blocked")) return localize("未认领", "unclaimed");
-		} else {
-			if (task.reference) return `${localize("已接纳原生作业", "native adopted")} · ${clean(task.reference)}`;
-			if (queued) return localize("等待队列调度", "awaiting queue");
-			if (task.state === "running" || task.state === "uncertain" || task.exit_code != null) return localize("调度器管理", "scheduler-managed");
+		if (task.kind === "research-agent") return status;
+		if (task.reference) return `${status} · ${localize("已接纳原生作业", "native adopted")} · ${clean(task.reference)}`;
+		if (queued) return `${status} · ${localize("等待队列调度", "awaiting queue")}`;
+		if (entry.state === "running" || task.state === "uncertain" || task.exit_code != null) {
+			return `${status} · ${localize("调度器管理", "scheduler-managed")}`;
 		}
 	}
 	return localize("缺少归属记录", "attribution unavailable");
@@ -261,8 +324,8 @@ function phaseTitle(item: PlanNode, index: number, count: number, formatPhase: F
 export function planHud(plan: UnifiedPlan, width: number, height: number, expanded: boolean, detailed: boolean, textLayout: TextLayout, formatPhase: FormatPhase): Row[] {
 	const { measure: visibleWidth, truncate, wrap } = textLayout;
 	const header = localize("TODO · 当前科研计划", "TODO · Current research plan");
-	if (!plan.stages.length && !plan.background && !plan.history.length && !plan.missing.length) return [];
-	const focus = plan.active ?? plan.background?.children[0];
+	if (!plan.stages.length && !plan.missing.length) return [];
+	const focus = plan.active;
 	if (height < 18 && !expanded) {
 		const title = `TODO ${plan.done}/${plan.total}`;
 		const who = focus ? attribution(focus) : "";
@@ -290,7 +353,7 @@ export function planHud(plan: UnifiedPlan, width: number, height: number, expand
 	const stageCap = expanded ? Math.max(2, Math.floor(height / 2)) : 5;
 	const end = Math.min(first + stageCap, plan.stages.length);
 	const limit = Math.max(2, Math.floor(height / (expanded ? 1.7 : 2.4)));
-	let remaining = Math.max(2, limit - (end - first) - Number(Boolean(plan.background)) - Number(plan.historyCount > 0));
+	let remaining = Math.max(2, limit - (end - first));
 	const next = (item: PlanNode, depth: number, tail: boolean): boolean => {
 		if (remaining <= 0) return false;
 		remaining--;
@@ -329,12 +392,8 @@ export function planHud(plan: UnifiedPlan, width: number, height: number, expand
 		const children = expanded ? stage.children : [...stage.children].sort((left, right) => Number(path.has(right)) - Number(path.has(left)));
 		for (let j = 0; j < children.length; j++) if (!next(children[j]!, 1, j === children.length - 1)) { omitted = true; break; }
 	}
-	if (plan.background) {
-		rows.push({ text: truncate(`├─ ${clean(plan.background.title)} · ${plan.background.children.length}`, width), tone: "dim" });
-		if (expanded || !plan.stages.length) for (const work of plan.background.children) if (!next(work, 1, true)) { omitted = true; break; }
-	}
 	if (omitted) rows.push({ text: truncate(`│  … ${localize("更多 · /todo", "more · /todo")}`, width), tone: "dim" });
-	if (plan.historyCount || plan.missing.length) rows.push({ text: truncate(`└─ ${localize("历史与并行任务", "History and parallel work")} · ${plan.historyCount}${plan.missing.length ? ` · ${plan.missing.length} ?` : ""}`, width), tone: "dim" });
+	if (plan.missing.length) rows.push({ text: truncate(`└─ ${localize("共享任务暂不可读", "Shared tasks unavailable")} · ${plan.missing.join(", ")}`, width), tone: "warning" });
 	return rows;
 }
 
@@ -351,16 +410,20 @@ export function planBrowser(plan: UnifiedPlan, selected: string | undefined, det
 			const source = item.shared ?? item.linkTarget;
 			const owner = source?.owner ?? source?.assignee;
 			const who = attribution(item);
-			const subtitle = task?.blocked ?? (item.link ? `← ${item.link.task} (${term(item.link.require)})` : undefined);
+			const subtitle = task?.blocked ? clean(task.blocked) : (item.link ? `← ${item.link.task} (${term(item.link.require)})` : undefined);
 			rows.push({ id: item.id, parent: entry.parent, label: entry.label ?? `${item.phase ? "" : `${marker(item)} `}${clean(item.title)}${who ? ` [${who}]` : ""}`,
 				initialOpen: entry.initialOpen, subtitle, task: id, agent: owner?.id,
 				timeline: id ? `task:${id}` : undefined, tone: item.active ? "accent" : undefined,
 				search: owner?.id, detail: id && task ? [{ title: clean(task.title), rows: [
-					{ text: `${id} · ${term(item.shared!.state)}` },
+					{ text: `${id} · ${todoStateLabel(item.shared!)}` },
 					...(who ? [{ text: `${localize("归属", "Attribution")} · ${who}${owner ? ` · ${owner.id}${owner.model ? ` · ${owner.model}` : ""}${owner.effort ? `/${owner.effort}` : ""}${owner.role ? ` · ${owner.role}` : ""}` : ""}` }] : []),
+					...(source?.claimFence === undefined ? [] : [{ text: `${localize("认领代次", "Claim fence")}: ${source.claimFence}` }]),
+					...(source?.ownerSource === "claim" && owner?.status ? [{ text: `${localize("认领者状态", "Owner status")}: ${term(owner.status)}` }] : []),
+					...(task.ready == null ? [] : [{ text: `${localize("调度就绪时间", "Scheduler ready at")}: ${new Date(task.ready * 1000).toISOString()}` }]),
+					...(task.parked ? [{ text: `${localize("检查点版本", "Checkpoint revision")}: ${task.parked}` }] : []),
 					...(task.creator ? [{ text: `${localize("创建者", "Creator")}: ${task.creator}` }] : []),
 					...(!item.phase && task.finisher && source?.ownerSource !== "finish" ? [{ text: `${localize("交付者", "Delivered by")}: ${task.finisher}` }] : []),
-					...(task.reason ? [{ text: task.reason }] : []),
+					...(task.reason ? [{ text: clean(task.reason) }] : []),
 				] }, ...(selected === id ? detail : [])] : undefined });
 			for (let i = item.children.length - 1; i >= 0; --i) {
 				const child = item.children[i]!;
@@ -369,16 +432,17 @@ export function planBrowser(plan: UnifiedPlan, selected: string | undefined, det
 		}
 	}
 	for (const [index, stage] of plan.stages.entries()) visit(stage, undefined, stage === activeStage, phaseTitle(stage, index, plan.stages.length, formatPhase));
-	if (plan.background) visit(plan.background, undefined, true);
-	if (plan.history.length) {
+	if (plan.history.length || plan.background || plan.legacy) {
 		const key = "history";
-		rows.push({ id: key, label: `${localize("历史与并行任务", "History and parallel work")} · ${plan.historyCount}`, tone: "dim" });
+		rows.push({ id: key, label: localize("历史与并行任务", "History and parallel work") + (plan.historyCount ? ` · ${plan.historyCount}` : ""), tone: "dim" });
+		if (plan.legacy) visit(plan.legacy, key, false);
+		if (plan.background) visit(plan.background, key, false);
 		const kinds = new Map<string, PlanNode[]>();
 		for (const item of plan.history) {
 			const kind = item.shared?.state;
 			const label = kind === "verified" || kind === "delivered" ? localize("已交付", "Delivered")
 				: kind === "other" || kind === "cancelled" ? localize("失败或已关闭", "Failed or closed")
-					: kind === "running" || kind === "claimed" ? localize("并行研究", "Parallel research") : localize("历史计划与未完成任务", "Earlier plans and open work");
+					: kind === "running" || kind === "claimed" || kind === "owner_unknown" ? localize("并行研究", "Parallel research") : localize("历史计划与未完成任务", "Earlier plans and open work");
 			const siblings = kinds.get(label) ?? [];
 			siblings.push(item);
 			kinds.set(label, siblings);

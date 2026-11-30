@@ -119,6 +119,7 @@ export interface ResearchExperiment {
 	question: string;
 	task: string;
 	parent: string | null;
+	mode?: "exploration" | "investigation" | "confirmation";
 	state: string;
 	alphaPpm: number;
 	reviews: ResearchReview[];
@@ -494,6 +495,7 @@ function discovery(db: Database, tasks: ReadonlyMap<string, ResearchTask>, cappe
 	}
 	const experiments: ResearchExperiment[] = [];
 	const tests = db.query<Record<string, unknown>, [number]>(`SELECT id,question,task,parent,alpha,
+		CASE WHEN json_type(body,'$.custodian') IS NULL THEN json_extract(body,'$.mode') END AS mode,
 		CASE WHEN json_type(body,'$.custodian') IS NULL THEN json_extract(body,'$.design') END AS design
 		FROM ru_experiments ORDER BY rowid DESC LIMIT ?`).all(DESIGN_LIMIT + 1);
 	for (const row of take(tests, DESIGN_LIMIT, capped)) {
@@ -505,7 +507,8 @@ function discovery(db: Database, tasks: ReadonlyMap<string, ResearchTask>, cappe
 		const assessment = state !== "succeeded" ? "unknown" : passed && rejected ? "conflicting_reviews"
 			: passed ? "acceptance_recorded" : rejected ? "rejection_recorded" : "awaiting_scientific_review";
 		const design = refFromTuple(json(row.design));
-		experiments.push({ id, question, task, parent: match(row.parent, TASK_ID) ?? null, state, alphaPpm, reviews, assessment, design });
+		const mode = choice(row.mode, ["exploration", "investigation", "confirmation"] as const);
+		experiments.push({ id, question, task, parent: match(row.parent, TASK_ID) ?? null, state, alphaPpm, reviews, assessment, design, ...(mode ? { mode } : {}) });
 	}
 	return { questions, experiments };
 }

@@ -2,36 +2,31 @@
 
 import json
 import math
-import re
 import time
 from collections import deque
 from itertools import islice
 
 from task_protocol import clean_label
+from training_telemetry import LINE_LIMIT, METRIC, METRIC_LIMIT, number, training_metrics, training_progress
 
 PREFIX = b"RU_EVENT "
 READ_LIMIT = 64 * 1024
-LINE_LIMIT = 4096
-METRIC_LIMIT = 20
-METRIC = re.compile(r"[A-Za-z][A-Za-z0-9_. /-]{0,47}\Z")
-
-
-def number(value):
-    return type(value) in (int, float) and -1e30 <= value <= 1e30
+STEP_FRESH_S = 15
 
 
 class Events:
-    def __init__(self, path, prefixed):
+    def __init__(self, path, prefixed, *, training=False):
         self.path, self.prefixed = path, prefixed
+        self.training = training
         self.position = 0
         self.partial = b""
         self.skip_line = False
-        self.phase = self.progress = self._pace = None
+        self.phase = self.progress = self._pace = self._step_stamp = None
         self.metrics = {}
         self.alerts = deque(maxlen=8)
         self.history = deque(maxlen=16)
         self.dropped = self.invalid = 0
-        self.last_event = None
+        self.last_event = self.last_step = None
 
     def feed(self, line, *, at, stamp):
         if self.prefixed:
@@ -49,41 +44,65 @@ class Events:
         if not isinstance(value, dict) or type(value.get("v")) is not int or value["v"] != 1:
             self.invalid += 1
             return
+        p, metrics, split = value.get("progress"), value.get("metrics"), None
+        if self.training:
+            rank, split = value.get("rank"), value.get("split")
+            if (type(rank) is not int or rank != 0 or
+                ("progress" in value and (not training_progress(p) or
+                 self.progress is not None and p["done"] < self.progress["done"])) or
+                ("metrics" in value and (p is None or not training_metrics(split, metrics)))):
+                self.invalid += 1
+                return
         self.last_event = at
         phase = clean_label(value.get("phase"), 48)
         if phase and phase != self.phase:
-            self.phase, self.progress, self._pace = phase, None, None
+            self.phase = phase
+            if not self.training:
+                self.progress = self._pace = self._step_stamp = self.last_step = None
             self.history.append({"at": at, "phase": phase})
-        p = value.get("progress")
         if isinstance(p, dict):
             done, total = p.get("done"), p.get("total")
             unit = clean_label(p.get("unit"), 24)
             if unit and number(done) and done >= 0 and (total is None or number(total) and 0 < total and done <= total):
-                prior = self.progress
-                if prior is None or prior["unit"] != unit or prior["total"] != total or done < prior["done"]:
-                    self._pace = (done, stamp)
-                self.progress = {"done": done, "total": total, "unit": unit, "eta_s": None}
-                baseline, start = self._pace
-                if total is not None and done > baseline and stamp > start:
-                    eta = (total - done) * (stamp - start) / (done - baseline)
-                    if math.isfinite(eta) and eta <= 10**9:
-                        self.progress["eta_s"] = round(eta, 2)
-        metrics = value.get("metrics")
+                self._advance(done, total, unit, at, stamp)
         if isinstance(metrics, dict):
             for key, item in islice(metrics.items(), METRIC_LIMIT):
-                if not METRIC.fullmatch(key) or (key not in self.metrics and len(self.metrics) >= METRIC_LIMIT):
+                if not METRIC.fullmatch(key):
+                    continue
+                name = f"{split}/{key}" if self.training else key
+                if name not in self.metrics and len(self.metrics) >= METRIC_LIMIT:
                     continue
                 val, unit = (item.get("value"), clean_label(item.get("unit"), 24)) if isinstance(item, dict) else (item, "")
                 if number(val):
-                    prior = self.metrics.get(key)
+                    prior = self.metrics.get(name)
                     if prior is None or prior["unit"] != unit:
-                        prior = self.metrics[key] = {"unit": unit, "trend": deque(maxlen=16)}
+                        fields = {"name": key, "split": split} if self.training else {}
+                        prior = self.metrics[name] = {"unit": unit, "trend": deque(maxlen=16), **fields}
                     prior["trend"].append(val)
         if value.get("level") in ("warning", "error"):
             # Codes are safe to project; arbitrary process text stays in the local logs.
             code = value.get("code")
             self.alerts.append({"at": at, "level": value["level"],
                                 "code": code if isinstance(code, str) and METRIC.fullmatch(code) else "see log"})
+
+    def _advance(self, done, total, unit, at, stamp):
+        prior = self.progress
+        reset = prior is None or prior["unit"] != unit or prior["total"] != total or done < prior["done"]
+        if not reset and done == prior["done"]:
+            return
+        if reset:
+            self._pace = (done, stamp)
+        elif stamp != self._step_stamp:
+            self._pace = (prior["done"], self._step_stamp)
+        # Multiple advances read in one poll share a timestamp and use the previous distinct sample.
+        self._step_stamp, self.last_step = stamp, at
+        baseline, start = self._pace
+        eta = None
+        if total is not None and done > baseline and 0 < stamp - start < STEP_FRESH_S:
+            remaining = (total - done) * (stamp - start) / (done - baseline)
+            if math.isfinite(remaining) and remaining <= 10**9:
+                eta = round(remaining, 2)
+        self.progress = {"done": done, "total": total, "unit": unit, "eta_s": eta}
 
     def read(self, *, final=False):
         if self.path is None:
@@ -95,6 +114,7 @@ class Events:
                 size = stream.seek(0, 2)
                 if size < self.position:
                     self.position, self.partial, self.skip_line, self._pace, self.progress = 0, b"", False, None, None
+                    self._step_stamp = self.last_step = None
                     self.dropped += 1
                 if size - self.position > READ_LIMIT:
                     self.position, self.partial, self.skip_line = size - READ_LIMIT, b"", True
@@ -120,9 +140,10 @@ class Events:
 
     def snapshot(self, *, final=False):
         progress = dict(self.progress) if self.progress else None
-        if progress and (final or self.last_event is None or time.time() - self.last_event >= 15):
+        if progress and (final or time.monotonic() - self._step_stamp >= STEP_FRESH_S):
             progress["eta_s"] = None
-        return {"source": "stdout" if self.prefixed else "events", "phase": self.phase, "progress": progress,
-                "metrics": {k: {"value": m["trend"][-1], "unit": m["unit"], "trend": list(m["trend"])}
-                            for k, m in self.metrics.items()}, "alerts": list(self.alerts), "phases": list(self.history),
-                "last_event": self.last_event, "skipped_windows": self.dropped, "invalid": self.invalid}
+        return {"source": "training" if self.training else "stdout" if self.prefixed else "events",
+                "phase": self.phase, "progress": progress,
+                "metrics": {k: {**m, "value": m["trend"][-1], "trend": list(m["trend"])} for k, m in self.metrics.items()},
+                "alerts": list(self.alerts), "phases": list(self.history), "last_event": self.last_event,
+                "last_step": self.last_step, "skipped_windows": self.dropped, "invalid": self.invalid}

@@ -93,6 +93,19 @@ RU_EVENT {"v":1,"phase":"checkpoint","level":"warning","code":"slow_storage"}
 
 在本机队列选中运行中的批次后按 `Enter`。列表显示阶段和总量已知时的进度条。详情显示任意具名指标、单位、短趋势、最近事件以及已实测的 ETA。数据准备可发 `records`，评估可发 `cases`，训练可发 `loss`、`learning_rate`、`throughput`。超过 15 秒未收到新事件隐藏 ETA 并标示样本年龄。
 
+为已审批的训练程序选择 `"telemetry":"training"`。在现有日志回调调用随发行安装的 `training_telemetry.py`，单位填项目的真实口径。Queue 与 Work 用同一作业尝试标识匹配样本。显示最新观测值和样本年龄。进度停止更新时隐藏 ETA。
+
+```python
+from training_telemetry import transformers_callback
+
+trainer.add_callback(transformers_callback(metrics={
+    "loss": ("train", "loss", "nats/token"),
+    "eval_accuracy": ("validation", "accuracy", "ratio"),
+}))
+```
+
+自定义优化循环可调用 `TrainingRecorder(rank=global_rank).record(step, total=max_steps, split="train", metrics={"loss": (value, "nats/token")})`。仅全局主 rank 写入。评估供数和科研目标验收使用各自的记录。Agent 可读的目标成绩来自同口径、已复核的制品。
+
 ## 本地实验与 Harness²
 
 按 `python -B tests/test_tasks.py -v` 比较同命令、资源池与三个独立制品 oracle 的 `serial`、`fifo`、`critical`。小 workload 只评估本机关键路径、开销及安全边界，不外推长时间 CUDA 训练吞吐。对异构设计参考 [Slurm 非推迟回填](https://slurm.schedmd.com/sched_config.html)、[Ray 原子资源包](https://docs.ray.io/en/latest/ray-core/scheduling/placement-group.html) 和 [Nextflow 复用需验证产物](https://docs.seqera.io/nextflow/cache-and-resume)，不引入集群服务。原生集成依据 [OMP 19.2.0 所有者路由和唤醒](https://github.com/can1357/oh-my-pi/blob/v19.2.0/packages/coding-agent/src/session/async-job-delivery.ts)；UI 不读取会派模型的 [Job Widget](https://github.com/can1357/oh-my-pi/blob/v19.2.0/packages/coding-agent/src/job-widgets/types.ts)。

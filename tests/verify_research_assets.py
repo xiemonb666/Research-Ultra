@@ -17,7 +17,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from verify_carry import completion, text
 from verify_research_project import tool_response
-from verify_unified_todo import (Install, LEDGER, MODELS, SOURCE, db_rows, identity, is_native_task_label,
+from verify_unified_todo import (Install, LEDGER, MODELS, SOURCE, db_rows, identity, is_native_task_label, origin_for,
                                  project_tool, recorded_answer, records, responses, root_journal, slash, spawn, write_json)
 
 LEAD, PEER = "assets-lead", "assets-peer"
@@ -37,9 +37,13 @@ SOURCE_TEXT = "Unreleased excerpt 88FB. 配对校准。\n"
 REVIEW_REASON = "The comparison fails in the held channel. Preserve the negative result."
 PROTOCOL, TASK = "frozen-calibration", "calibration-test"
 OVERLAY = "Research Ultra RPG current effective snapshot "
+BEHAVIOR = "Research Ultra behavior guidance (current scoped policy and advice)."
 TRUNCATED = "Read research_principles effective for the complete current inventory"
 COMPACT_SUMMARY = f"Historical record: the fixture froze its protocol under {POLICY}@2. Refresh policy before a governed decision."
 GRAPH_QUERY = {"id": LOCAL_NODE, "mode": "ancestors", "depth": 2, "limit": 10}
+MODE_RULE = "child-governance"
+GOAL, QUESTION = "calibration-goal", "calibration-rank"
+LATEST_QUESTION, LATEST_TASK = "recent-question", "recent-experiment"
 
 
 def tool(domain, operation, *, key=None, **data):
@@ -72,21 +76,46 @@ class Route:
     def __init__(self):
         self.phases = {}
         self.results = {}
+        self.children = {}
+        self.first_requests = {}
         self.prompts = {}
         self.requests = self.labels = self.compactions = 0
         self.compacting = False
 
-    def phase(self, name, *calls, policy=None, summary=None, overflow=False):
+    def phase(self, name, *calls, policy=None, summary=None, overflow=False, governed=False, child=None):
         marker = f"RU_ASSETS_{name}"
         assert marker not in self.phases, marker
-        self.phases[marker] = (calls, policy, summary, overflow)
+        self.phases[marker] = (calls, policy, summary, overflow, governed)
+        if child is not None:
+            self.children[marker] = child
         self.prompts[marker] = []
         return marker
 
-    def record_policy(self, lane, body, inputs, policy, summary, overflow):
+    def record_policy(self, lane, body, inputs, policy, summary, overflow, governed):
         blocks = [body.get("instructions") or "", *(text(item) for item in inputs if "content" in item)]
         assert all(PRIVATE_ROW not in block and "Unreleased excerpt 88FB" not in block for block in blocks), lane
+        behavior = [block for block in blocks if BEHAVIOR in block]
+        assert sum(block.count(BEHAVIOR) for block in behavior) == int(bool(governed)), (lane, "behavior overlay count")
+        assert BEHAVIOR not in blocks[0], (lane, "native system catalog replaced")
+        match = re.search(r"Mode ([\w-]+) \(([\w -]+), policy ([a-f0-9]{16})\)\.", behavior[0]) if behavior else None
+        assert not behavior or match, (lane, behavior)
+        mode, source, version = match.groups() if match else (None, None, None)
+        behavior_bytes = len(behavior[0].encode("utf-8")) if behavior else 0
+        rule = re.search(r"Applicable RPG mode rule ([\w-]+)@(\d+) \(\w+\)", behavior[0]) if behavior else None
+        if lane in self.children and lane not in self.first_requests:
+            self.first_requests[lane] = {"model": body["model"], "mode": mode, "source": source,
+                                         "behavior_version": version, "behavior_bytes": behavior_bytes,
+                                         "rule": [rule[1], int(rule[2])] if rule else None}
+        if isinstance(governed, str):
+            assert mode == governed, (lane, mode, governed)
+        if lane in {"RU_ASSETS_READ_ONLY", "RU_ASSETS_AFTER_UNRELATED_SETTING"}:
+            assert not any(marker in block for block in blocks for marker in (GOAL, QUESTION, TASK, LATEST_QUESTION, "Advisory ")), lane
         counts = [block.count(OVERLAY) for block in blocks]
+        if policy is None and not overflow:
+            assert sum(counts) == 0, (lane, "empty policy entered the provider request", counts)
+            self.prompts[lane].append({"digest": None, "policy_bytes": 0,
+                                       "request_json_bytes": encoded_bytes(body), "entries": 0, "behavior_bytes": behavior_bytes})
+            return
         assert sum(counts) == 1, (lane, "missing or repeated policy overlay", counts, len(body.get("tools", [])),
                                   body.get("reasoning", {}).get("effort"))
         overlay_block = next(block[block.index(OVERLAY):] for block in blocks if OVERLAY in block)
@@ -102,10 +131,11 @@ class Route:
         assert policy_bytes <= 5300 + len(cards), (lane, policy_bytes)
         assert (TRUNCATED in overlay_block) == overflow, (lane, "incorrect truncation marker")
         self.prompts[lane].append({"digest": header_match[1], "policy_bytes": policy_bytes,
-                                   "request_json_bytes": encoded_bytes(body), "entries": len(cards)})
+                                   "request_json_bytes": encoded_bytes(body), "entries": len(cards), "behavior_bytes": behavior_bytes})
 
     def __call__(self, serial, body):
-        assert serial <= 42, "native fixture request ceiling"
+        # Includes the selected Todo read and two first requests with and without an unrelated setting.
+        assert serial <= 67, "native fixture request ceiling"
         self.requests = serial
         model = body["model"]
         assert model in MODELS, model
@@ -118,22 +148,25 @@ class Route:
             return completion(serial, model, 3100).replace(b"Fixture acknowledged.", COMPACT_SUMMARY.encode("ascii"))
 
         inputs = body["input"]
-        child_lane = "RU_ASSETS_CHILD"
-        lanes = (child_lane,) if model == MODELS[1] else [lane for lane in self.phases if lane != child_lane]
         turn = next(((index, lane) for index in range(len(inputs) - 1, -1, -1)
                      if inputs[index].get("role") == "user" and "content" in inputs[index]
-                     for lane in lanes if lane in text(inputs[index])), None)
+                     for lane in re.findall(r"\bRU_ASSETS_[A-Z0-9_]+\b", text(inputs[index]))
+                     if lane in self.phases and model == MODELS[self.children.get(lane, 0)]), None)
         assert turn is not None, "unexpected native model request"
         index, lane = turn
-        calls, policy, summary, overflow = self.phases[lane]
+        calls, policy, summary, overflow, governed = self.phases[lane]
+        child = self.children.get(lane)
+        tools = {schema.get("name"): schema for schema in body["tools"]}
         for tool_name in ("research_principles", "research_graph"):
-            [schema] = [schema for schema in body["tools"] if schema.get("name") == tool_name]
-            assert {"operation", "data", "key"} <= schema["parameters"]["properties"].keys(), schema
-        self.record_policy(lane, body, inputs, policy, summary, overflow)
+            if tool_name in tools or child is None:
+                assert {"operation", "data", "key"} <= tools[tool_name]["parameters"]["properties"].keys(), tools[tool_name]
 
         replies = [item["output"] for item in inputs[index + 1:] if item.get("type") == "function_call_output"]
         assert all(PRIVATE_ROW not in reply and "Unreleased excerpt 88FB" not in reply for reply in replies), lane
         assert len(replies) <= len(calls), (lane, len(replies))
+        if child is not None and lane not in self.first_requests:
+            assert not any(item.get("type") == "function_call_output" for item in inputs), lane
+        self.record_policy(lane, body, inputs, policy, summary, overflow, governed)
         if len(replies) < len(calls):
             return tool_response(serial, model, *calls[len(replies)])
         assert lane not in self.results, (lane, "replayed completed model turn")
@@ -178,17 +211,17 @@ def negative_detail(result, peer_project, evidence):
     assert [(pin["id"], pin["version"], pin["stance"]) for pin in result["evidence"]] == [(*evidence, "supports")], result
 
 
-def register_protocol_calls(evidence_node):
+def register_protocol_calls(evidence_node, goal):
     return (
         project_tool("join"),
         project_tool("define", tasks=[{"id": TASK, "work": "Compare the matched controls under a changed calibration."}]),
-        project_tool("science_question", id="calibration-rank", question="Does the calibration alter the rank?", scope="synthetic tables",
+        project_tool("science_question", id=QUESTION, question="Does the calibration alter the rank?", scope="synthetic tables",
                      hypotheses=[{"id": "stable", "mechanism": "redundant support", "conditions": "matched control", "falsifier": "rank falls"},
                                  {"id": "drops", "mechanism": "sole support", "conditions": "matched control", "falsifier": "rank retained"}]),
-        project_tool("science_experiment", id=PROTOCOL, task=TASK, question="calibration-rank", intervention="Mask one support column",
+        project_tool("science_experiment", id=PROTOCOL, task=TASK, question=QUESTION, intervention="Mask one support column",
                      controls={"positive": "rank-one calibration", "negative": "exact zero calibration"}, stop="Check each frozen table once",
                      outcomes=["up", "down"], predictions={"stable": ["up"], "drops": ["down"]},
-                     upper={"seconds": 2, "quota": 0, "gpu_seconds": 0}, knowledge=[evidence_node]),
+                     upper={"seconds": 2, "quota": 0, "gpu_seconds": 0}, knowledge=[evidence_node], goal=goal),
     )
 
 
@@ -309,6 +342,11 @@ def verify(root, native, url, route):
                                                   "evidence": [evidence], "reason": "Release the scoped control."})
         exact_knowledge(released, SOURCE_NODE, 2)
 
+        goal = {"id": GOAL, "title": "Paired calibration goal", "target": "9/10", "key": "fixture-goal",
+                "protocol": {"metric": "accuracy", "cohort": sha256(b"fixed-calibration-units").hexdigest()}}
+        assert lead.command("tasks", "goal", "create", request=goal)["revision"] == 1
+        binding = {"id": GOAL, "revision": 1, "candidate": "matched-calibration"}
+        lead.command("tasks", "goal", "candidate", request={"id": GOAL, "key": "fixture-candidate", "candidate": binding["candidate"]})
         knowledge_ref = {"id": LOCAL_NODE, "version": 1}
         main = route.phase("ACTIVE", tool("rpg", "effective"), tool("rkg", "search", query=NEEDLE),
                            tool("rkg", "get", id=SOURCE_NODE, version=2), tool("rkg", "evidence:open", id=evidence[0], version=1),
@@ -317,7 +355,7 @@ def verify(root, native, url, route):
                            tool("rkg", "edge", key="fixture-derive", action="create", id=EDGE, kind="derived_from", source=LOCAL_NODE,
                                 source_version=1, target=SOURCE_NODE, target_version=2, reason="Derived from the scoped calibration.",
                                 visibility="shared", audience=[PEER]),
-                           *register_protocol_calls(knowledge_ref), policy=2, summary=SUMMARY_1)
+                           *register_protocol_calls(knowledge_ref, binding), policy=2, summary=SUMMARY_1)
         active, search, card, opened, created, linked, _join, _define, _question, frozen = map(
             json.loads, native_turn(lead, term, session, route, main))
         assert active["pins"] == [[POLICY, 2]] and route.prompts[main][0]["digest"] == active["digest"][:16], active
@@ -336,12 +374,84 @@ def verify(root, native, url, route):
         assert saved["digest"] == frozen["protocol"] and json.loads(saved["body"])["rpg"] == frozen["rpg"]
         assert frozen["rpg"] == {"digest": active["digest"], "versions": [[POLICY, 2]], "knowledge": [knowledge_ref], "session": session}, frozen
 
-        child = route.phase("CHILD", tool("rpg", "effective"), policy=2, summary=SUMMARY_1)
-        delegate = route.phase("DELEGATE", spawn("AssetChild", "research-challenger", child), ("wait", {}), policy=2, summary=SUMMARY_1)
+        count = route.requests
+        slash(term, "/research goal", goal["title"])
+        for mode in ("Exploration", "Investigation", "Confirmation"):
+            term.see(mode, timeout=5)
+        term.type("q")
+        term.see(f"RU {lead.release}", timeout=5)
+        assert route.requests == count, "goal browsing triggered inference"
+        strategy = lead.command("tasks", "behavior", "override", request={"session": session, "expected": 0,
+                                "reason": "Use bounded learning checks on this branch.", "mode": "rapid-validation"})
+        assert strategy["state"]["revision"] == 1 and strategy["effective"]["mode"] == "rapid-validation", strategy
+        slash(term, "/research governance", "Rapid Validation")
+        term.type("q")
+        term.see(f"RU {lead.release}", timeout=5)
+        assert route.requests == count, "governance browsing triggered inference"
+
+        rule = asset(lead, "rpg", "propose", {"id": MODE_RULE, "expected": 0, "title": "Collaborative counterexample",
+            "summary": "Use an independent confirmation design.", "body": "Confirm the result with a distinct control.",
+            "scope": "session", "session": session, "level": "HARD", "cohort": {"roles": ["research-challenger"]},
+            "effect": {"key": "rbg-mode", "value": "scientific-confirmation"}})
+        rule = asset(lead, "rpg", "approve", approval(rule))
+        child = route.phase("CHILD", ("research_lookup", {"operation": "board", "data": {"scope": "plan"}}), project_tool("join"),
+                            tool("rpg", "effective"), policy=2, summary=SUMMARY_1,
+                            governed="scientific-confirmation", child=1)
+        delegate = route.phase("DELEGATE", spawn("AssetChild", "research-challenger", child), ("wait", {}),
+                               policy=2, summary=SUMMARY_1, governed="rapid-validation")
         _, waited = native_turn(lead, term, session, route, delegate)
         assert answer(child) in waited, waited
-        [inherited] = map(json.loads, route.results[child])
-        assert inherited["digest"] == active["digest"] and inherited["pins"] == [[POLICY, 2]], inherited
+        before_join, membership, inherited = map(json.loads, route.results[child])
+        assert "join the project first" in before_join["error"], before_join
+        assert sorted(inherited["pins"]) == sorted([[POLICY, 2], [MODE_RULE, rule["version"]]]), inherited
+        assert membership["actor"] and route.first_requests[child]["rule"] == [MODE_RULE, rule["version"]]
+
+        members = db_rows(lead.work / LEDGER, "SELECT id,session,root,native,depth,role,parent FROM ru_participants")
+        origin = origin_for(members, next(member for member in members if member["session"] == session))
+        lead.collab(origin, "define", tasks=[{"id": LATEST_TASK, "work": "Check the alternate matrix."}])
+        _, _, question_call, experiment_call = register_protocol_calls(knowledge_ref, binding)
+        question_data = question_call[1]["data"] | {"id": LATEST_QUESTION, "question": "Does the alternate matrix alter the rank?"}
+        lead.collab(origin, "science_question", **question_data)
+        experiment_data = {key: value for key, value in experiment_call[1]["data"].items() if key not in ("goal", "knowledge")}
+        lead.collab(origin, "science_experiment", **(experiment_data | {"id": LATEST_TASK, "task": LATEST_TASK, "question": LATEST_QUESTION}))
+        assert lead.collab(origin, "behavior", brief=True)["scope"]["question"] == LATEST_QUESTION
+        claim = lead.collab(origin, "claim", task=TASK)
+        slash(term, f"/todo focus {TASK}", f"Selected plan {TASK}")
+        lead.command("tasks", "behavior", "auto", request={"session": session, "expected": 1,
+                     "reason": "Select a mode from public development work."})
+        auto = lead.command("tasks", "behavior", "view", request={"session": session, "question": QUESTION, "focus": TASK, "context": True})
+        assert auto["scope"]["focus"] == TASK and auto["scope"]["question"] == QUESTION, auto
+        assert auto["state"]["setting"] == "auto" and auto["state"]["mode"] is None and auto["candidate"] is None, auto
+        effective = auto["effective"]
+        assert (effective["mode"], effective["source"], effective["rule"]) == ("rapid-validation", "goal", None), effective
+        assert effective["goal"] == {"id": GOAL, "version": 1}, effective
+        readonly = route.phase("READ_ONLY", project_tool("join"), tool("rpg", "effective"),
+                               governed="rapid-validation", child=0)
+        falsifier = route.phase("FALSIFIER", child=1)
+        delegate_readonly = route.phase("DELEGATE_READ_ONLY", ("research_lookup", {"operation": "board", "data": {"scope": "plan"}}),
+                                        spawn("AssetReadOnly", "research-mechanism", readonly),
+                                        spawn("AssetFalsifier", "research-falsifier", falsifier), ("wait", {}),
+                                        policy=2, summary=SUMMARY_1, governed="rapid-validation")
+        plan, _, _, waited = native_turn(lead, term, session, route, delegate_readonly)
+        plan = json.loads(plan)
+        assert plan["plan"] == TASK and plan["revision"] == 1 and f"@{TASK}" in plan["todo"] and LATEST_TASK not in plan["todo"], plan
+        assert all(answer(lane) in waited for lane in (readonly, falsifier)), waited
+        assert route.first_requests[readonly]["rule"] is None, "the child-specific cohort applied to the wrong role"
+        assert (route.first_requests[readonly]["source"], route.first_requests[readonly]["behavior_version"]) == (
+            "released goal", effective["version"][:16]), route.first_requests[readonly]
+        rejected_join, rejected_principles = route.results[readonly]
+        assert "access is limited to the main Agent" in json.loads(rejected_join)["error"], rejected_join
+        assert "require a verified project participant" in rejected_principles, rejected_principles
+        assert not db_rows(lead.work / LEDGER, "SELECT role FROM ru_participants WHERE role IN ('research-mechanism','research-falsifier')")
+
+        lead.command("tasks", "behavior", "pause", request={"session": session, "focus": "unrelated-third-table", "expected": 0,
+                     "reason": "Hold an unrelated branch focus."})
+        after_setting = route.phase("AFTER_UNRELATED_SETTING", governed="rapid-validation", child=0)
+        delegate_after = route.phase("DELEGATE_AFTER_SETTING", spawn("StableScope", "research-mechanism", after_setting),
+                                     ("wait", {}), policy=2, summary=SUMMARY_1, governed="rapid-validation")
+        _, waited = native_turn(lead, term, session, route, delegate_after)
+        assert answer(after_setting) in waited and route.first_requests[after_setting] == route.first_requests[readonly], waited
+        lead.collab(origin, "release", task=TASK, fence=claim["fence"])
 
         with lead.terminal("unrelated-root") as (other, other_receipt):
             unrelated = identity(other, other_receipt)["session"]
@@ -365,7 +475,7 @@ def verify(root, native, url, route):
         assert "approved scientific evidence" in denied_promotion, denied_promotion
         negative_detail(asset(peer, "rkg", "review", review_args), peer_project, evidence)
         review_detail = route.phase("GRAPH", tool("rkg", "get", **knowledge_ref), tool("rkg", "graph", **GRAPH_QUERY),
-                                    policy=2, summary=SUMMARY_1)
+                                    policy=2, summary=SUMMARY_1, governed=True)
         detail, topology = map(json.loads, native_turn(lead, term, session, route, review_detail))
         negative_detail(detail, peer_project, evidence)
         graph_detail(topology)
@@ -388,7 +498,7 @@ def verify(root, native, url, route):
     with lead.terminal("resumed", session=journal) as (term, receipt):
         assert identity(term, receipt)["session"] == session
         assert route.requests == count, "resuming a journal replayed model requests"
-        resumed = route.phase("RESUMED", policy=4, summary=SUMMARY_2)
+        resumed = route.phase("RESUMED", policy=4, summary=SUMMARY_2, governed=True)
         native_turn(lead, term, session, route, resumed)
         assert journal.read_bytes().startswith(original), "resume rewrote the original journal"
         paused = asset(lead, "rpg", "state", {"id": POLICY, "expected": 4, "state": "paused", "reason": "Pause before compaction."})
@@ -403,16 +513,23 @@ def verify(root, native, url, route):
                       "real native compaction was recorded", timeout=20)
         finally:
             route.compacting = False
+        active_after_compaction = route.phase("AFTER_COMPACTION", governed=True)
+        native_turn(lead, term, session, route, active_after_compaction)
+        lead.command("tasks", "behavior", "pause", request={"session": session, "expected": 2,
+                     "reason": "Check the revoked runtime guidance."})
         compacted = route.phase("COMPACTED_WHILE_PAUSED", tool("rpg", "effective"))
         [policy] = map(json.loads, native_turn(lead, term, session, route, compacted))
-        assert policy["principles"] == [] and policy["digest"][:16] == route.prompts[compacted][0]["digest"], policy
-        assert route.prompts[resumed][0]["digest"] != route.prompts[compacted][0]["digest"]
+        assert policy["principles"] == [] and route.prompts[compacted][0]["policy_bytes"] == 0, policy
+        no_mode = route.phase("AFTER_PAUSE_CHILD", child=0)
+        no_mode_delegate = route.phase("AFTER_PAUSE_DELEGATE", spawn("PausedMechanism", "research-mechanism", no_mode), ("wait", {}))
+        _, waited = native_turn(lead, term, session, route, no_mode_delegate)
+        assert answer(no_mode) in waited and route.first_requests[no_mode]["behavior_bytes"] == 0, waited
 
         retired = asset(lead, "rpg", "state", {"id": POLICY, "expected": 5, "state": "deleted", "reason": "The fixture is complete."})
         assert (retired["version"], retired["state"]) == (6, "deleted"), retired
         removed = route.phase("DELETED", tool("rpg", "effective"))
         [now] = map(json.loads, native_turn(lead, term, session, route, removed))
-        assert now["principles"] == [] and now["digest"][:16] == route.prompts[removed][0]["digest"], now
+        assert now["principles"] == [] and route.prompts[removed][0]["policy_bytes"] == 0, now
         assert experiment(lead) == saved, "mutable policy or graph review rewrote the frozen experiment"
 
         inventory = populate_overflow(lead)
@@ -422,14 +539,17 @@ def verify(root, native, url, route):
 
     history = json.dumps(records(journal), ensure_ascii=False)
     assert OVERLAY not in history and "research-ultra:current-principles:v1" not in history, "ephemeral overlay persisted"
+    assert BEHAVIOR not in history, "ephemeral behavior context persisted"
     assert SUMMARY_2 not in history, "operator policy update leaked into native history"
     assert route.prompts[before][0]["policy_bytes"] < route.prompts[main][0]["policy_bytes"]
     assert route.prompts[removed][0]["policy_bytes"] < route.prompts[resumed][0]["policy_bytes"]
     workbench(lead, peer_project, evidence)
     return {"release": lead.release, "projects": [lead_project, peer_project], "loopback_requests": route.requests,
+            "provider_route": {"provider": "pixel", "api": "openai-responses", "models": list(MODELS), "transport": "loopback"},
             "native_task_labels": route.labels, "native_compactions": route.compactions, "external_model_requests": 0,
             "frozen_protocol": saved["digest"], "frozen_principles": frozen["rpg"], "negative_graph_review": LOCAL_NODE,
-            "cross_project_evidence": evidence, "graph_workbench_checked": True, "prompt_payloads": route.prompts}
+            "cross_project_evidence": evidence, "graph_workbench_checked": True, "prompt_payloads": route.prompts,
+            "first_child_requests": {lane: route.first_requests[lane] for lane in route.children}}
 
 
 def main():

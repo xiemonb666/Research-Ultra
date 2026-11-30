@@ -2,10 +2,10 @@ import type { Source } from "./control_center_data";
 import { gpuAge, gpuSection, type GpuRead } from "./control_center_gpu";
 import { eventText, language, term } from "./control_center_i18n";
 import type { PanelBrowser, PanelItem } from "./control_center_panels";
-import { progressRows, type TaskRow } from "./control_center_tasks";
+import { progressRows, telemetrySampleStale, type TaskRow, type TaskSnapshot } from "./control_center_tasks";
 import type { Section } from "./control_center_view";
 
-type ComputeTask = Pick<TaskRow, "id" | "title" | "kind" | "state" | "reason" | "started" | "stopped" | "demand" | "allocation" | "telemetry" | "usage"> & {
+type ComputeTask = Pick<TaskRow, "id" | "title" | "kind" | "state" | "reason" | "started" | "stopped" | "demand" | "allocation" | "telemetry" | "telemetry_source" | "usage"> & {
 	gpu_request?: { count: number; vram_mib: number; devices: string[] } | null;
 };
 export interface QueueWave {
@@ -23,6 +23,32 @@ export interface QueueWave {
 }
 export interface QueueSnapshot { schema: 1; waves: QueueWave[] }
 export type QueueMove = "top" | "up" | "down" | "bottom";
+
+/** Overlay only observations of the exact started process from the currently scoped project. */
+export function withLiveTelemetry(snapshot: TaskSnapshot | undefined, waves: QueueSnapshot | undefined,
+	project: string | undefined, nowMs: number): TaskSnapshot | undefined {
+	if (!snapshot || !waves || !project) return snapshot;
+	const observed = new Map<string, { at: number; task: ComputeTask }>();
+	for (const wave of waves.waves) {
+		if (wave.project !== project || wave.state !== "running" || wave.at > nowMs / 1000 + 2) continue;
+		for (const task of wave.data.tasks) {
+			if (task.state !== "running" || task.started == null) continue;
+			const identity = `${task.id}\0${task.started}`;
+			if ((observed.get(identity)?.at ?? -Infinity) < wave.at) observed.set(identity, { at: wave.at, task });
+		}
+	}
+	let tasks: TaskRow[] | undefined;
+	for (const [index, row] of snapshot.tasks.entries()) {
+		if (row.state !== "running" || row.started == null) continue;
+		const reading = observed.get(`${row.id}\0${row.started}`);
+		if (!reading || (row.telemetry?.last_event ?? -Infinity) > (reading.task.telemetry?.last_event ?? -Infinity)) continue;
+		const source = row.telemetry_source ?? reading.task.telemetry_source;
+		(tasks ??= snapshot.tasks.slice())[index] = { ...row, telemetry_source: source,
+			telemetry: source === "none" ? null : reading.task.telemetry, usage: reading.task.usage ?? row.usage,
+			telemetry_sampled_at: reading.at };
+	}
+	return tasks ? { ...snapshot, tasks } : snapshot;
+}
 
 const clean = (value: string) => value.replace(/[\p{Cc}\p{Cf}\p{Cs}]/gu, "");
 const elapsed = (seconds: number) => seconds < 60 ? `${Math.max(0, Math.floor(seconds))}s` : seconds < 3600 ? `${Math.floor(seconds / 60)}m ${Math.floor(seconds % 60)}s` : `${(seconds / 3600).toFixed(1)}h`;
@@ -87,17 +113,20 @@ export function queueBrowser(source: Source<QueueSnapshot> | undefined, now: num
 	const rows: PanelItem[] = [];
 	for (const wave of [...live.filter(w => w.state === "running"), ...waves.filter(w => w.state !== "running")]) {
 		const { id, label, state, priority, data } = wave;
-		const stale = (state === "waiting" || state === "running") && (now / 1000 - wave.at > 5 || wave.at > now / 1000 + 2);
-		const task = data.tasks.find(task => task.state === "running") ?? data.tasks.find(task => data.targets.includes(task.id)) ?? data.tasks[0];
+		const stale = state === "fenced" || (state === "waiting" || state === "running") && telemetrySampleStale(wave.at, now);
+		const task = data.tasks.find(task => task.state === "running") ??
+			(state === "finished" || state === "fenced" ? data.tasks.find(task => task.started != null && task.state !== "succeeded") : undefined) ??
+			data.tasks.find(task => data.targets.includes(task.id)) ?? data.tasks[0];
 		const name = task?.title || data.targets.join(", ") || say("Approved task wave", "已审批作业批次");
 		const rank = ranks.get(id);
 		const position = rank?.position;
 		const disposition = state === "finished" && data.outcome && data.outcome !== "quiescent" ? data.outcome : state;
-		const identity = `${position === undefined || state === "running" ? term(disposition) : `#${position}`} · ${clean(label)} / ${clean(name)}`;
+		const taskState = task?.started != null && task.state !== state ? ` [${term(task.state)}]` : "";
+		const identity = `${position === undefined || state === "running" ? term(disposition) : `#${position}`} · ${clean(label)} / ${clean(name)}${taskState}`;
 		const nextRank = state === "running" && rank?.nextTask
 			? `#${rank.position} · ${say("Next", "待派发")} ${clean(rank.nextTask)}` : undefined;
 		const reason = state === "waiting" && task?.reason ? ` · ${eventText(clean(task.reason))}` : "";
-		const progress = task && task.state === "running" ? progressRows(task, now, stale, true)[0]?.text : undefined;
+		const progress = task ? progressRows(task, now, stale, "compact")[0]?.text : undefined;
 		const claims = task ? Object.entries(task.demand).map(([resource, count]) => `${clean(resource)} ${count}`) : [];
 		if (task?.gpu_request) claims.push(`GPU ×${task.gpu_request.count} · ${task.gpu_request.vram_mib} MiB/GPU`);
 		const detail: Section[] = [{ title: identity, rows: [
@@ -121,7 +150,7 @@ export function queueBrowser(source: Source<QueueSnapshot> | undefined, now: num
 		}
 		if ((data.task_count ?? 0) > 8) detail.push({ title: say("More tasks", "更多任务"), rows: [{ text: say("Open the project Work page for the full task list.", "完整任务清单见所属项目作业页。") }] });
 		rows.push({ id: `queue:${id}`, label: identity, queueRank: position,
-			subtitle: `${nextRank ? `${nextRank} · ` : ""}${say("priority", "优先级")} ${priority} · ${id}${stale ? ` · ${say("stale", "采样过期")}` : progress ? ` · ${progress}` : reason}`,
+			subtitle: `${progress ? `${progress} · ` : ""}${nextRank ? `${nextRank} · ` : ""}${say("priority", "优先级")} ${priority} · ${id}${stale && !progress ? ` · ${say("stale", "采样过期")}` : reason}`,
 			detail, search: [label, wave.owner, wave.native_job, ...data.targets, ...data.tasks.map(t => t.id)].join(" "),
 			tone: stale || state === "fenced" ? "warning" : state === "running" ? "success" : undefined, wrapLabel: true });
 	}

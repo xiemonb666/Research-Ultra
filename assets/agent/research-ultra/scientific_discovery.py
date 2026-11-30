@@ -6,18 +6,21 @@ import re
 import shutil
 import sqlite3
 import subprocess
+from collections import defaultdict
 from fractions import Fraction
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 
-from experiment_design import evaluate, identifiers, resource_limits
+from experiment_design import RESOURCES, evaluate, identifiers, resource_limits
 from research_evidence import Evidence, label
 from task_protocol import (
     COLLAB_KIND, COLLAB_SCOPE, DIGEST, TaskError, bindings, bounded_int, fingerprint, gate_reason, ident, input_error,
     json_text, keys, local_process, project_file, require, safe_env,
 )
 
+MODES = ("exploration", "investigation", "confirmation")
+LEGACY_MODE = "investigation"
 AXES = ("code", "math", "mechanism", "fairness", "statistics", "conclusion")
 FAILURES = ("mechanism", "design", "implementation", "data", "capacity", "optimization", "statistics", "evaluation", "inconclusive")
 DIFFERENCE = re.compile(r"-?[0-9]{1,20}(?:\.[0-9]{1,16})?\Z")
@@ -123,6 +126,45 @@ def paired_evidence(rows, alpha):
             "positive": signs[2], "e_value": str(current), "alpha_ppm": alpha, "first_crossing": first_crossing}
 
 
+def requested_mode(data):
+    if "mode" not in data:
+        return None
+    mode = data["mode"]
+    require(mode in MODES, "experiment mode must be exploration, investigation, or confirmation")
+    return mode
+
+
+def confirmation_plan(raw, spec):
+    keys(raw, "baseline keyAblations ablations seeds corroboration metric uncertainty", "confirmation plan")
+    baseline = raw.get("baseline")
+    keys(baseline, "method matching rationale", "confirmation baseline")
+    baseline = {field: label(baseline.get(field), 520, f"baseline {field}") for field in ("method", "matching", "rationale")}
+    coverage = identifiers(raw.get("keyAblations"))
+    require(1 <= len(coverage) <= 32 and all(ident(name) == name for name in coverage),
+            "declare 1..32 canonical key ablation IDs")
+    ablations = raw.get("ablations")
+    require(isinstance(ablations, dict) and ablations.keys() == coverage, "confirmation must cover every key ablation exactly")
+    ablations = {name: label(plan, 520, "ablation plan") for name, plan in ablations.items()}
+    seeds = raw.get("seeds")
+    require(isinstance(seeds, list) and 2 <= len(seeds) <= 256, "confirmation requires 2..256 distinct seeds")
+    seeds = [bounded_int(seed, 0, 2**53 - 1, "seed") for seed in seeds]
+    require(len(seeds) == len(set(seeds)), "confirmation requires distinct seeds")
+    corroboration = raw.get("corroboration")
+    keys(corroboration, "task basis", "independent corroboration")
+    task = ident(corroboration.get("task"))
+    require(any(dep["task"] == task and dep["require"] == "acceptance" for dep in spec["deps"]),
+            "independent corroboration requires an explicit acceptance dependency")
+    corroboration = {"task": task, "basis": label(corroboration.get("basis"), 520, "basis for independent corroboration")}
+    metric = raw.get("metric")
+    keys(metric, "name unit", "confirmation metric")
+    metric = {field: label(metric.get(field), 120, f"metric {field}") for field in ("name", "unit")}
+    uncertainty = raw.get("uncertainty")
+    keys(uncertainty, "method conditions", "confirmation uncertainty")
+    uncertainty = {field: label(uncertainty.get(field), 520, f"uncertainty {field}") for field in ("method", "conditions")}
+    return {"baseline": baseline, "keyAblations": sorted(coverage), "ablations": ablations, "seeds": seeds,
+            "corroboration": corroboration, "metric": metric, "uncertainty": uncertainty}
+
+
 class Discovery:
     def __init__(self, store):
         self.store = store
@@ -132,7 +174,15 @@ class Discovery:
     def ready(self):
         return self.db.execute("SELECT 1 FROM sqlite_schema WHERE name='ru_questions'").fetchone() is not None
 
-    def question(self, data):
+    def registration(self, task, event, data, origin):
+        if origin is not None:
+            from research_project import validate_origin
+
+            session, root, *_ = validate_origin(origin)
+            data = {**data, "session": session, "root": root}
+        self.store.event(task, event, data)
+
+    def question(self, data, *, origin=None):
         keys(data, "id question scope hypotheses parent alphaPpm importantPairs knowledgeScope", "research question")
         name = ident(data.get("id"))
         family_alpha = bounded_int(data.get("alphaPpm", 50000), 0, 250000, "total alpha in parts per million")
@@ -186,7 +236,7 @@ class Discovery:
                                             "facts": scope_tags(scope.get("facts", []))}
         require(self.db.execute("SELECT 1 FROM ru_questions WHERE id=?", (name,)).fetchone() is None, "question ID is already registered")
         self.db.execute("INSERT INTO ru_questions VALUES(?,?,?)", (name, json_text(normalized), parent))
-        self.store.event(None, "science_question_registered", {"question": name, "parent": parent})
+        self.registration(None, "science_question_registered", {"question": name, "parent": parent}, origin)
         return {"question": name, "hypotheses": list(hypotheses)}
 
     def load_question(self, name):
@@ -196,7 +246,13 @@ class Discovery:
         return row["parent"], json.loads(row["body"])
 
     def experiment(self, data, *, allow_custodian=False, origin=None):
-        keys(data, "id question task parent intervention controls stop outcomes predictions upper evidence pairedSign custodian design knowledge", "scientific experiment")
+        keys(data, "id question task parent intervention controls stop outcomes predictions upper evidence pairedSign custodian "
+                   "design knowledge mode mechanism math confirmation goal", "scientific experiment")
+        mode = requested_mode(data)
+        exploration = mode == "exploration"
+        require(mode is not None or not data.keys() & {"mechanism", "math", "confirmation"},
+                "mode must be explicit when supplying mode-specific preregistration fields")
+        require(mode == "confirmation" or "confirmation" not in data, "confirmation plan requires confirmation mode")
         name, question, task = (ident(data.get(field)) for field in ("id", "question", "task"))
         _, design = self.load_question(question)
         shared_ref = data.get("design")
@@ -228,17 +284,30 @@ class Discovery:
                     "parent experiment must belong to the same question family")
         outcomes = identifiers(data.get("outcomes"))
         require(2 <= len(outcomes) <= 16 and all(ident(x) == x for x in outcomes), "declare 2..16 canonical outcome labels")
-        predictions = data.get("predictions")
-        require(isinstance(predictions, dict) and predictions.keys() == design["hypotheses"].keys(), "predict outcomes for every frozen hypothesis")
+        predictions = data.get("predictions", {} if exploration else None)
+        if exploration:
+            require(isinstance(predictions, dict) and predictions.keys() <= design["hypotheses"].keys(),
+                    "exploratory predictions must refer to registered hypotheses")
+        else:
+            require(isinstance(predictions, dict) and predictions.keys() == design["hypotheses"].keys(),
+                    "predict outcomes for every frozen hypothesis")
+        predicted = set()
         for values in predictions.values():
-            require(identifiers(values) <= outcomes, "prediction falls outside the registered outcome space")
+            possible = identifiers(values)
+            require(possible <= outcomes, "prediction falls outside the registered outcome space")
+            predicted.add(frozenset(possible))
+        if mode in ("investigation", "confirmation"):
+            require(len(predicted) > 1, "formal predictions must distinguish at least two rival hypotheses")
         upper = data.get("upper")
         keys(upper, "seconds quota gpu_seconds", "experiment resource ceiling")
-        resource_limits(upper, allow_unknown=True)
-        controls = data.get("controls")
+        require(upper.keys() == set(RESOURCES), "declare seconds, quota and gpu_seconds ceilings")
+        resource_limits(upper, allow_unknown=mode is None)
+        controls = data.get("controls", {} if exploration else None)
         keys(controls, "positive negative", "experimental controls")
-        controls = {key: label(controls.get(key), 420, f"{key} control") for key in ("positive", "negative")}
+        controls = {key: label(controls.get(key), 420, f"{key} control") for key in
+                    (controls if exploration else ("positive", "negative"))}
         paired = data.get("pairedSign")
+        require(not exploration or paired is None, "paired sign inference requires a formal mode")
         alpha = 0
         if paired is not None:
             keys(paired, "alphaPpm conditions unit units", "paired sign analysis")
@@ -251,6 +320,26 @@ class Discovery:
                     len(set(units)) == len(units), "freeze 1..256 distinct ordered paired units")
             paired = {"alphaPpm": alpha, "conditions": label(paired.get("conditions"), 520, "conditional null and fresh paired units"),
                       "unit": label(paired.get("unit"), 80, "difference unit"), "units": units}
+        mode_fields = {}
+        if mode is not None:
+            mode_fields["mode"] = mode
+            for field in ("mechanism", "math"):
+                if not exploration or field in data:
+                    mode_fields[field] = label(data.get(field), 520, f"preregistered {field}")
+        if mode == "confirmation":
+            plan = confirmation_plan(data.get("confirmation"), row["spec"])
+            corroborator = self.db.execute("SELECT json_extract(body,'$.mode') FROM ru_experiments WHERE task=?",
+                                           (plan["corroboration"]["task"],)).fetchone()
+            require(corroborator is None or corroborator[0] != "exploration",
+                    "exploration cannot serve as independent confirmation corroboration")
+            mode_fields["confirmation"] = plan
+        elif exploration:
+            require(self.db.execute("SELECT 1 FROM ru_experiments WHERE json_extract(body,'$.confirmation.corroboration.task')=?",
+                                    (task,)).fetchone() is None, "exploration cannot serve as independent confirmation corroboration")
+        if "goal" in data:
+            from research_goals import Goals
+
+            mode_fields["goal"] = Goals(self.store).bind_experiment(data["goal"])
         existing = self.evidence.required(task)
         refs = self.evidence.refs(data.get("evidence", [])) if "evidence" in data else existing
         if shared_ref is not None and shared_ref not in refs:
@@ -261,7 +350,8 @@ class Discovery:
             self.evidence.bind(task, refs)
         body = {"intervention": label(data.get("intervention"), 520, "intervention"),
                 "stop": label(data.get("stop"), 420, "stopping rule"), "controls": controls, "outcomes": sorted(outcomes),
-                "predictions": predictions, "upper": upper, "evidence": refs, "task_digest": row["digest"], "pairedSign": paired}
+                "predictions": predictions, "upper": upper, "evidence": refs, "task_digest": row["digest"], "pairedSign": paired,
+                **mode_fields}
         if shared_ref is not None:
             body["design"] = shared_ref
         if "custodian" in data:
@@ -284,8 +374,11 @@ class Discovery:
                     self.db.execute(statement)
         digest = fingerprint([self.store.setting(COLLAB_SCOPE), question, name, task, parent, body])
         self.db.execute("INSERT INTO ru_experiments VALUES(?,?,?,?,?,?,?)", (name, json_text(body), digest, question, task, parent, alpha))
-        self.store.event(task, "science_experiment_registered", {"question": question, "experiment": name, "protocol": digest})
-        return {"experiment": name, "protocol": digest, **({"rpg": body["rpg"]} if "rpg" in body else {})}
+        declared = {"experiment": name, "protocol": digest}
+        if mode is not None:
+            declared["mode"] = mode
+        self.registration(task, "science_experiment_registered", {"question": question, **declared}, origin)
+        return {**declared, **({"rpg": body["rpg"]} if "rpg" in body else {})}
 
     def admission(self, row, *, verify_governance=False, allocation=None):
         node = self.db.execute("SELECT body,digest FROM ru_experiments WHERE task=?", (row["id"],)).fetchone()
@@ -310,7 +403,7 @@ class Discovery:
             return node["digest"], "scientific resource ceiling cannot cover the declared timeout and device count"
         return node["digest"], None
 
-    def verdict(self, node, body, rows, gates):
+    def verdict(self, node, body, rows, gates, *, authorize=True):
         task = rows[node["task"]]
         state = task["state"]
         if state != "succeeded":
@@ -319,7 +412,7 @@ class Discovery:
             require(body["task_digest"] == task["digest"], "task declaration changed")
             required = self.evidence.required(task["id"])
             self.evidence.check(required, verify=True)
-            bound, error = bindings(self.store, task, rows, gates, verify=True)
+            bound, error = bindings(self.store, task, rows, gates, verify=True, authorize=authorize)
             require(not error and bound == task["result"]["bindings"], "execution dependencies changed")
             if (task["id"], "acceptance") in gates and (task["id"], "evidence") in gates:
                 return {"state": "conflicting_reviews", "reason": "independent reviews disagree; reconcile the gates"}
@@ -455,71 +548,105 @@ class Discovery:
         folded = path.casefold()
         return folded in paths or any(str(parent) in paths for parent in PurePosixPath(folded).parents)
 
-    def development_exclusions(self, rows, *, inventory=None):
+    def development_exclusions(self, rows, *, inventory=None, gates=None):
         names, paths, digests = self.sealed_inventory() if inventory is None else inventory
         if not names:
             return set()
         excluded = set(names)
         nodes = self.db.execute("SELECT id,task,parent FROM ru_experiments").fetchall()
-
         owners = {node[0]: node[1] for node in nodes}
-        downstream = {}
-        for _, task, parent in nodes:
-            if parent is not None:
-                downstream.setdefault(owners[parent], []).append(task)
-        for name, row in rows.items():
-            spec = row["spec"]
-            if any(self.protects(path, digest, paths, digests) for path, digest in spec["inputs"].items()):
-                excluded.add(name)
-            if spec["parent"] is not None:
-                downstream.setdefault(spec["parent"], []).append(name)
-            for dep in spec["deps"]:
-                downstream.setdefault(dep["task"], []).append(name)
-        for task, path, digest in self.db.execute("""SELECT b.task,json_extract(e.body,'$.path'),json_extract(e.body,'$.sha256')
-                FROM ru_task_evidence b JOIN ru_evidence e ON e.record=b.record AND e.version=b.version
-                WHERE json_type(e.body,'$.path')='text'"""):
+        downstream, outputs = defaultdict(set), defaultdict(list)
+        path_users, digest_users = defaultdict(set), defaultdict(set)
+
+        def material(task, path, digest, *, output=False):
             if self.protects(path, digest, paths, digests):
                 excluded.add(task)
+            folded = PurePosixPath(path.casefold()) if path else None
+            if folded is not None:
+                for prefix in (folded, *folded.parents):
+                    path_users[prefix].add(task)
+            if digest is not None:
+                digest_users[digest].add(task)
+            if output:
+                outputs[task].append((folded, digest))
+
+        for _, task, parent in nodes:
+            if parent is not None:
+                downstream[owners[parent]].add(task)
+        for name, row in rows.items():
+            spec = row["spec"]
+            for path, digest in spec["inputs"].items():
+                material(name, path, digest)
+            if spec["parent"] is not None:
+                downstream[spec["parent"]].add(name)
+            for dep in spec["deps"]:
+                downstream[dep["task"]].add(name)
+            artifacts = (row["result"] or {}).get("artifacts", {})
+            for path in spec["artifacts"]:
+                material(name, path, artifacts.get(path), output=True)
+            if spec["receipt"]:
+                material(name, spec["receipt"], None, output=True)
+        for (task, _), mark in (self.store.gates() if gates is None else gates).items():
+            material(task, mark["path"], mark["sha256"], output=True)
+        # Follow the frozen lineage even for a record whose own source file is public.
+        for task, path, digest in self.db.execute("""WITH RECURSIVE sources(task,record,version) AS (
+                SELECT task,record,version FROM ru_task_evidence
+                UNION
+                SELECT s.task,json_extract(p.value,'$[0]'),json_extract(p.value,'$[1]')
+                FROM sources s JOIN ru_evidence e ON e.record=s.record AND e.version=s.version,
+                     json_each(e.body,'$.requires') p)
+                SELECT s.task,json_extract(e.body,'$.path'),json_extract(e.body,'$.sha256')
+                FROM sources s JOIN ru_evidence e ON e.record=s.record AND e.version=s.version"""):
+            material(task, path, digest)
         pending = list(excluded)
         while pending:
-            for child in downstream.get(pending.pop(), ()):
-                if child not in excluded:
-                    excluded.add(child)
-                    pending.append(child)
+            source = pending.pop()
+            children = downstream[source]
+            for path, digest in outputs.get(source, ()):
+                children.update(path_users.get(path, ()))
+                children.update(digest_users.get(digest, ()))
+            for child in children - excluded:
+                excluded.add(child)
+                pending.append(child)
         return excluded
 
     def status(self, data, *, reserved=None, choose=False, public_only=False):
-        keys(data, "question remaining", "discovery view")
+        keys(data, "question remaining mode", "discovery view")
+        mode_filter = requested_mode(data)
         name = ident(data.get("question"))
         parent, question = self.load_question(name)
         remaining = data.get("remaining")
         keys(remaining, "seconds quota gpu_seconds", "remaining budget")
-        resource_limits(remaining)
+        budget = resource_limits(remaining)
         rows, gates = self.store.tasks(), self.store.gates()
-        excluded = self.development_exclusions(rows) if choose or public_only else set()
+        excluded = self.development_exclusions(rows, gates=gates) if choose or public_only else set()
         if reserved in rows and rows[reserved]["state"] == "running" and rows[reserved]["started"] is None:
             rows[reserved]["state"] = "queued"
         nodes = self.db.execute("SELECT * FROM ru_experiments WHERE question=? ORDER BY rowid", (name,))
         experiments, tests, outcomes, links, blocked, executable = [], [], {}, [], set(), set()
-        reviews = []
-        outstanding = []
+        reviews, outstanding, exploratory = [], [], []
         for node in nodes:
-            body = json.loads(node["body"])
             if node["task"] in excluded:
                 continue
+            body = json.loads(node["body"])
+            mode = body.get("mode", LEGACY_MODE)
+            if mode_filter is not None and mode != mode_filter:
+                continue
+            exploration = mode == "exploration"
             row = rows[node["task"]]
             local = (choose and not node["alpha"] and local_process(row["spec"]) and
                      body["upper"]["quota"] == body["upper"]["gpu_seconds"] == 0)
             result = self.verdict(node, body, rows, gates)
-            if local and result["state"] in ("awaiting_scientific_review", "conflicting_reviews"):
+            if local and not exploration and result["state"] in ("awaiting_scientific_review", "conflicting_reviews"):
                 outstanding.append(node["id"])
             key = node["id"]
-            experiments.append({"id": key, "parent": node["parent"], "task": node["task"], "protocol": node["digest"], **body, "result": result})
+            experiments.append({"id": key, "parent": node["parent"], "task": node["task"], "protocol": node["digest"],
+                                **body, "mode": mode, "result": result})
             if rows[node["task"]]["state"] == "succeeded":
                 completion = rows[node["task"]]["result"]
                 experiments[-1]["review_target"] = {"completion": fingerprint(completion), "artifacts": completion["artifacts"],
                                                     "receipt": completion["receipt"]}
-            if result["state"] == "accepted":
+            if not exploration and result["state"] == "accepted":
                 outcomes[key] = result["outcome"]
                 reviews.append([node["digest"], fingerprint(rows[node["task"]]["result"]), gates[(node["task"], "acceptance")]["revision"]])
                 for hypothesis, possible in body["predictions"].items():
@@ -532,9 +659,13 @@ class Discovery:
                 if blocker:
                     experiments[-1]["ledger_blocker"] = blocker
                     blocked.add(key)
-                if local and not blocker:
+                elif exploration and (not choose or local):
+                    ceiling = resource_limits(body["upper"])
+                    if all(needed <= available for needed, available in zip(ceiling, budget)):
+                        exploratory.append((ceiling, key))
+                elif local:
                     executable.add(key)
-            if not node["alpha"] and result["state"] in ("accepted", "queued"):
+            if not exploration and not node["alpha"] and result["state"] in ("accepted", "queued"):
                 tests.append({"id": key, "predictions": body["predictions"], "upper": body["upper"]})
         plan = {"schema": 1, "hypotheses": list(question["hypotheses"]), "remaining_budget": remaining,
                 "tests": tests, "accepted_outcomes": outcomes, "important_pairs": question.get("importantPairs", [])}
@@ -544,16 +675,22 @@ class Discovery:
             selected = [test for test in tests if test["id"] in outcomes or test["id"] in executable]
             require(len(executable) <= 32, "bound adaptive selection to at most 32 eligible local experiments")
             decision = evaluate({**plan, "tests": selected}, adaptive=True).get("adaptive") if selected else None
+            if decision is None and exploratory:
+                # Exploratory probes use a bounded resource order and carry no elimination policy.
+                decision = {"test": min(exploratory)[1]}
             if decision is None:
                 return {"state": "no_executable_step", "question": name}
             node = next(item for item in experiments if item["id"] == decision["test"])
             return {"state": "selected", "question": name, "task": node["task"], "protocol": node["protocol"],
-                    "accepted_reviews": fingerprint(reviews), **decision}
+                    "mode": node["mode"], "accepted_reviews": fingerprint(reviews if node["mode"] != "exploration" else []), **decision}
         frontier = evaluate(plan) if tests else None
         eligible = [test for test in tests if test["id"] not in blocked] if blocked else tests
         ready = evaluate({**plan, "tests": eligible}) if blocked and eligible else frontier if eligible else None
         report = {"id": name, "parent": parent, **question, "experiments": experiments, "relations": links,
-                  "frontier": frontier, "ledger_frontier": ready["frontier"] if ready else []}
+                  "frontier": frontier, "ledger_frontier": ready["frontier"] if ready else [],
+                  "exploration_frontier": [key for _, key in sorted(exploratory)]}
+        if mode_filter is not None:
+            report["mode"] = mode_filter
         if "knowledgeScope" in question:
             from research_knowledge import Knowledge
             report["knowledge_matches"] = Knowledge(self.store).discover(question["knowledgeScope"])

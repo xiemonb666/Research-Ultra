@@ -5,17 +5,20 @@ const dialog = document.getElementById("dialog");
 const dialogTitle = document.getElementById("dialog-title");
 const dialogContent = document.getElementById("dialog-content");
 const announcement = document.getElementById("announcement");
+let chineseUI = /^zh(?:-|$)/i.test(navigator.language);
+const uiText = (zh, en) => chineseUI ? zh : en;
 const openParams = new URLSearchParams(location.hash.slice(1));
 let capability = openParams.get("token");
 if (location.hash) history.replaceState(null, "", location.pathname);
 const state = {
-  tab: "rpg", view: "records", session: {}, projects: [], categories: { rpg: [], rkg: [] },
+  tab: "rpg", principleView: "effective", view: "records", session: {}, projects: [], categories: { rpg: [], rkg: [] },
   filters: { rpg: {}, rkg: {} }, selected: { rpg: null, rkg: null }, overview: {},
   batch: [], graph: { layout: "network", mode: "neighborhood", depth: 2 },
 };
 const pane = {};
 let screen = 0;
 let listRequest = 0;
+let overviewRequest = 0;
 let detailRequest = 0;
 let announcementTimer;
 
@@ -168,6 +171,16 @@ function openDialog(title, content) {
 
 function closeDialog() { if (dialog.open) dialog.close(); }
 
+function localizeWorkbench() {
+  if (!chineseUI) return;
+  document.documentElement.lang = "zh-CN";
+  for (const [id, title] of Object.entries({
+    "skip-workspace": "跳到工作区", "brand-subtitle": "科研工作台", "principles-label": "科研原则",
+    "knowledge-label": "知识图谱", "data-tools": "数据工具", "stop-session": "结束会话", "close-dialog": "关闭",
+  })) document.getElementById(id).textContent = title;
+  document.getElementById("close-dialog").setAttribute("aria-label", "关闭弹窗");
+}
+
 async function post(path, request = {}) {
   if (!capability) throw new Error("Open the workbench using the link from the research terminal.");
   let response;
@@ -254,6 +267,14 @@ function setTab(tab) {
   renderScreen();
 }
 
+function setPrincipleView(view, ref = null) {
+  state.principleView = view;
+  state.selected.rpg = ref;
+  state.filters.rpg = {};
+  renderScreen();
+  if (ref && matchMedia("(max-width: 700px)").matches) pane.detail.focus();
+}
+
 async function setKnowledgeView(view) {
   if (view === "graph") await ensureKnowledgeCatalog();
   if (state.tab !== "rkg") return;
@@ -265,16 +286,16 @@ function renderScreen() {
   const epoch = ++screen;
   const { tab } = state;
   const rpg = tab === "rpg";
-  const heading = rpg ? "Principles" : "Knowledge graph";
-  const description = rpg ? "Research policy, its effective scope, and revision history." : "Research records, evidence, and the connections between them.";
+  const heading = rpg ? uiText("科研原则", "Research principles") : "Knowledge graph";
+  const description = !rpg && "Research records, evidence, and the connections between them.";
   const buttons = rpg
-    ? actions(press("Propose principle", () => principleEditor(), "button primary", "create-principle"))
+    ? actions(press(uiText("新建提案", "New proposal"), () => principleEditor(), "button primary", "create-principle"))
     : actions(press("New knowledge", () => knowledgeEditor(), "button primary", "create-knowledge"),
       press("Link records", () => edgeEditor()));
   const header = el("header", "page-head",
-    el("div", null, el("p", "scope-line", rpg ? "Research governance" : "Research knowledge"), el("h1", null, heading), el("p", null, description)), buttons);
-  pane.summary = panelSection(empty("Loading overview…"));
-  pane.summary.classList.add("panel", "summary-panel");
+    el("div", null, el("h1", null, heading), description && el("p", null, description)), buttons);
+  pane.summary = panelSection(empty(rpg ? uiText("正在读取生效快照…", "Loading effective snapshot…") : "Loading overview…"));
+  pane.summary.classList.add("panel", rpg ? "policy-overview" : "summary-panel");
   const content = [header, pane.summary];
   if (!rpg) {
     const records = press("Records", () => setKnowledgeView("records"), "", "knowledge-records");
@@ -283,10 +304,12 @@ function renderScreen() {
     graph.setAttribute("aria-pressed", String(state.view === "graph"));
     content.push(el("div", "panel-head", el("div", "segmented", records, graph)));
   }
-  if (!rpg && state.view === "graph") {
+  if (rpg) {
+    content.push(principleInventory());
+  } else if (state.view === "graph") {
     content.push(graphScreen());
   } else {
-    pane.filters = panelSection(sectionHead(rpg ? "Find a principle" : "Find knowledge"), filterForm(tab));
+    pane.filters = panelSection(sectionHead("Find knowledge"), filterForm(tab));
     pane.results = panelSection(empty("Loading records…"));
     pane.detail = panel(panelSection(sectionHead("Record details"), empty("Select a record to read its details.")));
     pane.detail.classList.add("inspector");
@@ -297,18 +320,67 @@ function renderScreen() {
   refreshOverview(tab, epoch);
   if (!rpg && state.view === "graph") refreshGraph();
   else {
-    refreshRecords();
+    if (!rpg || state.principleView !== "effective") refreshRecords();
     if (state.selected[tab]) refreshDetail(tab, state.selected[tab]);
   }
+}
+
+function principleInventory() {
+  const views = [
+    ["effective", uiText("当前生效", "Effective")],
+    ["pending", uiText("待审提案", "Pending proposals")],
+    ["all", uiText("全部原则", "All principles")],
+  ];
+  const navigation = el("nav", "principle-views", views.map(([view, label]) => {
+    const id = `principles-${view}`;
+    const button = press(label, () => {
+      if (view !== state.principleView) {
+        setPrincipleView(view);
+        document.getElementById(id).focus({ preventScroll: true });
+      }
+    }, "", id);
+    button.setAttribute("aria-current", view === state.principleView ? "true" : "false");
+    return button;
+  }));
+  navigation.setAttribute("aria-label", uiText("原则列表", "Principle lists"));
+  pane.filters = panelSection(state.principleView !== "effective" && filterForm("rpg"));
+  pane.filters.classList.add("principle-filters");
+  pane.filters.hidden = state.principleView === "effective";
+  pane.results = panelSection(empty(uiText("正在读取原则…", "Loading principles…")));
+  pane.results.classList.add("principle-results");
+  pane.detail = el("div", null, principlePlaceholder());
+  pane.detail.tabIndex = -1;
+  const back = press(uiText("返回原则列表", "Back to principles"), () => {
+    ++detailRequest;
+    state.selected.rpg = null;
+    pane.inventory.classList.remove("has-selection");
+    pane.detail.replaceChildren(principlePlaceholder());
+    pane.detail.removeAttribute("aria-busy");
+    const selected = pane.results.querySelector('[aria-pressed="true"]');
+    selected?.setAttribute("aria-pressed", "false");
+    (selected || document.getElementById(`principles-${state.principleView}`)).focus();
+  }, "button compact");
+  const inspector = panel(el("div", "mobile-return", back), pane.detail);
+  inspector.classList.add("inspector", "principle-inspector");
+  pane.inventory = el("div", "inventory principle-inventory", panel(navigation, pane.filters, pane.results), inspector);
+  pane.inventory.classList.toggle("has-selection", Boolean(state.selected.rpg));
+  return pane.inventory;
+}
+
+function principlePlaceholder() {
+  return panelSection(el("div", "principle-placeholder",
+    el("h2", null, uiText("原则详情", "Principle details")),
+    help(uiText("选择一条原则，查看正文和版本。", "Select a principle to read its text and revisions."))));
 }
 
 function metric(value, name) { return el("span", "metric", el("strong", null, String(value)), name); }
 
 async function refreshOverview(tab, epoch = screen) {
+  const request = ++overviewRequest;
   try {
     const rpg = tab === "rpg";
     const overview = await api(tab, rpg ? "effective" : "overview", rpg ? scopeContext() : {});
-    if (epoch !== screen) return;
+    if (epoch !== screen || request !== overviewRequest) return;
     state.overview[tab] = overview;
     if (!rpg && pane.filters?.isConnected && pane.filters.dataset.ready !== "true") {
       const focus = document.activeElement;
@@ -318,17 +390,14 @@ async function refreshOverview(tab, epoch = screen) {
       }
     }
     if (rpg) {
-      const principals = array(overview.principles);
-      const conflicts = array(overview.conflicts);
-      const title = sectionHead("Effective principles", actions(
-        press("View effective set", () => showEffective(overview), "button compact"),
-        press("Scope", () => effectiveScopeEditor(), "button compact"),
-        press("Audit log", () => showPrincipleChanges(), "button compact"),
-      ));
-      pane.summary.replaceChildren(title, el("div", "metrics",
-        metric(principals.length, "effective"), metric(principals.filter((item) => item.level === "HARD").length, "HARD"),
-        metric(conflicts.length, "conflicts")),
-      ...(overview.blocked ? [el("p", "callout warning", "An unresolved HARD conflict blocks governed decisions.")] : []));
+      renderPrincipleSnapshot(overview);
+      if (state.principleView === "effective") {
+        const records = array(overview.principles);
+        pane.results.replaceChildren(records.length ? recordList("rpg", records) : emptyState(
+          uiText("当前范围没有生效原则", "No effective principles in this scope"),
+          uiText("原则批准并在此范围生效后，就会显示在这里。", "Principles appear here after approval when they take effect in this scope."),
+          press(uiText("查看待审提案", "View pending proposals"), () => document.getElementById("principles-pending").click(), "button compact")));
+      }
     } else {
       const suggestions = array(overview.suggestions);
       pane.summary.replaceChildren(sectionHead("Knowledge overview", suggestions.length > 0 &&
@@ -347,7 +416,14 @@ async function refreshOverview(tab, epoch = screen) {
         press(`${categoryLabel("rkg", id)} (${count})`, () => openResultView({category: id}), "button compact")))));
     }
   } catch (error) {
-    if (epoch === screen) pane.summary.replaceChildren(errorBox(error));
+    if (epoch !== screen || request !== overviewRequest) return;
+    pane.summary.replaceChildren(errorBox(error));
+    if (tab === "rpg") pane.summary.append(actions(
+      press(uiText("更改范围", "Change scope"), effectiveScopeEditor, "button compact"),
+      press(uiText("重试", "Try again"), () => refreshOverview("rpg"), "button compact")));
+    if (tab === "rpg" && state.principleView === "effective") {
+      pane.results.replaceChildren(empty(uiText("生效原则读取失败。", "Could not load the effective principles.")));
+    }
   }
 }
 
@@ -359,28 +435,81 @@ function effectiveScopeEditor() {
   const context = scopeContext();
   const form = makeForm();
   form.append(fields(
-    field("project", "Project", { choices: state.projects, value: context.project, blank: "Current project" }),
-    field("session", "Native session", { value: context.session || "", placeholder: state.session.nativeSession || "Session ID" }),
-    field("actor", "Actor", { value: context.actor }),
-    field("task_kind", "Task kind", { value: context.task_kind }),
-  ), submitActions(sendButton("Resolve effective set")));
+    field("project", uiText("项目", "Project"), { choices: state.projects, value: context.project, blank: uiText("当前项目", "Current project") }),
+    field("session", uiText("会话 ID", "Native session"), { value: context.session || "", placeholder: state.session.nativeSession || uiText("会话 ID", "Session ID") }),
+    field("actor", uiText("参与者 ID", "Actor"), { value: context.actor }),
+    field("task_kind", uiText("任务类型", "Task kind"), { value: context.task_kind }),
+  ), submitActions(sendButton(uiText("应用范围", "Apply scope"))));
   stableRequest(form, async () => {
     state.scope = {};
     for (const name of ["project", "session", "actor", "task_kind"]) optional(state.scope, name, value(form, name));
     closeDialog();
-    await afterEdit("rpg");
+    state.selected.rpg = null;
+    renderScreen();
   });
-  openDialog("Effective scope", form);
+  openDialog(uiText("生效范围", "Effective scope"), form);
 }
 
-function showEffective(overview) {
-  const body = el("div", "stack");
-  if (overview.digest) body.append(meta({ Snapshot: overview.digest }));
-  for (const conflict of array(overview.conflicts)) body.append(el("div", "callout warning", structured(conflict)));
-  const records = array(overview.principles);
-  if (records.length) body.append(recordList("rpg", records));
-  else body.append(empty("No principles apply in this scope."));
-  openDialog("Effective principles", body);
+function renderPrincipleSnapshot(overview) {
+  const { context, digest, blocked } = overview;
+  const conflicts = array(overview.conflicts);
+  const exceptions = array(overview.exceptions);
+  const scope = el("p", "policy-scope", projectLabel(context.project),
+    context.session && el("code", null, context.session),
+    scopeContext().actor && el("code", null, context.actor),
+    context.task_kind && el("code", null, context.task_kind));
+  const summary = el("div", "policy-summary",
+    el("h2", null, uiText("当前生效快照", "Effective snapshot")),
+    scope,
+    el("div", "metrics",
+      metric(array(overview.principles).length, uiText("条生效", "effective")),
+      metric(conflicts.length, uiText("个冲突", "conflicts")),
+      metric(exceptions.length, uiText("个例外", "exceptions"))),
+    actions(press(uiText("更改范围", "Change scope"), effectiveScopeEditor, "button compact"),
+      press(uiText("审计记录", "Audit log"), () => showPrincipleChanges(), "button compact"),
+      press(uiText("刷新快照", "Refresh snapshot"), () => refreshOverview("rpg"), "button compact")),
+    blocked && el("p", "callout warning", uiText("有待解决的硬约束冲突，受治理决策已阻止。", "An unresolved HARD conflict blocks governed decisions.")),
+    conflicts.length > 0 && details(uiText("查看冲突", "View conflicts"), structured(conflicts)),
+    exceptions.length > 0 && details(uiText("查看例外", "View exceptions"), structured(exceptions)));
+  pane.summary.replaceChildren(summary, snapshotFingerprint(digest));
+}
+
+function snapshotFingerprint(digest) {
+  const full = el("code", "snapshot-value", digest);
+  const status = el("p", "snapshot-status");
+  status.setAttribute("role", "status");
+  const form = el("form", "snapshot-form",
+    field("fingerprint", uiText("核对 Agent 的指纹", "Check the Agent’s fingerprint"), {
+      type: "search", placeholder: uiText("粘贴 16 位或完整指纹", "Paste 16 characters or the full fingerprint"),
+      required: true, autocomplete: "off", spellcheck: "false",
+    }), sendButton(uiText("核对", "Check")));
+  form.addEventListener("input", () => { status.textContent = ""; });
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const candidate = value(form, "fingerprint").toLowerCase();
+    const valid = /^(?:[0-9a-f]{16}|[0-9a-f]{64})$/.test(candidate);
+    const matches = valid && digest.startsWith(candidate);
+    status.toggleAttribute("data-mismatch", !matches);
+    if (!valid) {
+      status.textContent = uiText("请输入 16 位或 64 位十六进制指纹。", "Enter a 16- or 64-character hexadecimal fingerprint.");
+    } else if (matches) {
+      status.textContent = uiText("匹配当前范围的生效快照。", "Matches the effective snapshot in this scope.");
+    } else {
+      status.textContent = uiText("与当前快照不同。请核对 Agent 所在项目、会话和快照时间。",
+        "Different from this snapshot. Check the Agent’s project, session, and snapshot time.");
+    }
+  });
+  return el("div", "policy-fingerprint",
+    el("div", "fingerprint-head", el("h3", null, uiText("快照指纹", "Snapshot fingerprint")),
+      press(uiText("复制", "Copy"), async () => {
+        await navigator.clipboard.writeText(digest);
+        notify(uiText("已复制完整指纹。", "Full fingerprint copied."));
+      }, "button compact")),
+    full, form, status);
+}
+
+function emptyState(title, description, action) {
+  return el("div", "principle-empty", el("h3", null, title), help(description), action);
 }
 
 function catalog(kind) { return array(state.overview.rkg?.[kind]); }
@@ -395,17 +524,29 @@ function filterForm(tab) {
   const rpg = tab === "rpg";
   const saved = state.filters[tab];
   const form = el("form", "filters");
-  const query = field("query", "Search", { type: "search", value: saved.query, placeholder: rpg ? "Title or summary" : "Title, text or method" });
-  form.append(query, fields(
-    rpg ? field("level", "Level", { choices: RPG_LEVELS, blank: "All levels", value: saved.level })
-      : field("kind", "Type", { choices: catalog("kinds"), blank: "All types", value: saved.kind }),
-    field("category", "Category", { choices: rpg ? categoryOptions(tab) : knowledgeCategories(), blank: "All categories", value: saved.category }),
-    rpg ? field("state", "State", { choices: RPG_STATES, blank: "All states", value: saved.state })
-      : field("project", "Project", { choices: state.projects, blank: "All accessible projects", value: saved.project }),
-  ));
+  const query = field("query", rpg ? uiText("搜索原则", "Search principles") : "Search", {
+    type: "search", value: saved.query, maxlength: rpg ? 140 : undefined,
+    placeholder: rpg ? uiText("标题或摘要", "Title or summary") : "Title, text or method",
+  });
+  if (rpg) {
+    form.classList.add("principle-search");
+    form.append(el("div", "search-line", query, sendButton(uiText("搜索", "Search"))));
+  } else {
+    form.append(query, fields(
+      field("kind", "Type", { choices: catalog("kinds"), blank: "All types", value: saved.kind }),
+      field("category", "Category", { choices: knowledgeCategories(), blank: "All categories", value: saved.category }),
+      field("project", "Project", { choices: state.projects, blank: "All accessible projects", value: saved.project }),
+    ));
+  }
   const more = rpg ? fields(
-    field("scope", "Scope", { choices: RPG_SCOPES, blank: "All scopes", value: saved.scope }),
-    field("tag", "Tag", { value: saved.tag }),
+    field("level", uiText("等级", "Level"), { choices: RPG_LEVELS, blank: uiText("所有等级", "All levels"), value: saved.level }),
+    field("category", uiText("分类", "Category"), { choices: categoryOptions(tab), blank: uiText("所有分类", "All categories"), value: saved.category }),
+    state.principleView === "all" && field("state", uiText("状态", "State"), {
+      choices: RPG_STATES.map((id) => ({ id, label: principleLabel(id) })), blank: uiText("所有状态", "All states"), value: saved.state,
+    }),
+    field("scope", uiText("范围", "Scope"), { choices: RPG_SCOPES.map((id) => ({ id, label: principleLabel(id) })),
+      blank: uiText("所有范围", "All scopes"), value: saved.scope }),
+    field("tag", uiText("标签", "Tag"), { value: saved.tag }),
   ) : fields(
     field("domain", "Domain", { value: saved.domain }), field("tag", "Tag", { value: saved.tag }),
     field("status", "Status", { choices: catalog("statuses"), blank: "All statuses", value: saved.status }),
@@ -418,15 +559,22 @@ function filterForm(tab) {
     field("since", "Updated after", { type: "datetime-local", value: instant(saved.since) }),
     field("until", "Updated before", { type: "datetime-local", value: instant(saved.until) }),
   );
-  form.append(details("More filters", more), actions(sendButton("Search"), press("Reset", () => {
+  const advanced = details(rpg ? uiText("筛选条件", "Filters") : "More filters", more);
+  advanced.open = rpg && Object.keys(saved).some((name) => name !== "query");
+  const reset = press(rpg ? uiText("清除筛选", "Clear filters") : "Reset", () => {
     state.filters[tab] = {};
-    pane.filters.replaceChildren(sectionHead(rpg ? "Find a principle" : "Find knowledge"), filterForm(tab));
+    pane.filters.replaceChildren(rpg ? "" : sectionHead("Find knowledge"), filterForm(tab));
+    if (rpg) pane.filters.querySelector('input[name="query"]').focus();
     refreshRecords();
-  }), !rpg && press("Save search…", () => saveSearchEditor(readFilters(form))),
+  }, rpg ? "button compact" : "button");
+  reset.hidden = rpg && !Object.keys(saved).length;
+  form.append(advanced, actions(!rpg && sendButton("Search"), reset,
+    !rpg && press("Save search…", () => saveSearchEditor(readFilters(form))),
     !rpg && press("Saved searches", () => showSavedSearches(readFilters(form)))));
   form.addEventListener("submit", (event) => {
     event.preventDefault();
     state.filters[tab] = readFilters(form);
+    if (rpg) reset.hidden = !Object.keys(state.filters[tab]).length;
     refreshRecords();
   });
   return form;
@@ -483,6 +631,8 @@ async function refreshRecords(cursor, previous = []) {
   const epoch = screen;
   const { tab } = state;
   const params = { ...(tab === "rpg" ? scopeContext() : {}), ...state.filters[tab] };
+  const pending = tab === "rpg" && state.principleView === "pending";
+  if (pending) params.state = "proposed";
   if (cursor !== undefined && cursor !== null) params[tab === "rpg" ? "after" : "cursor"] = cursor;
   pane.results.setAttribute("aria-busy", "true");
   try {
@@ -490,10 +640,15 @@ async function refreshRecords(cursor, previous = []) {
     if (epoch !== screen || request !== listRequest) return;
     const records = previous.concat(array(tab === "rpg" ? result.principles : result.records));
     const more = tab === "rpg" ? result.next : result.next_cursor;
-    pane.results.replaceChildren(sectionHead("Results", el("span", "muted", `${records.length} shown`)),
-      records.length ? recordList(tab, records) : empty("No records match these filters."));
+    pane.results.replaceChildren(sectionHead(tab === "rpg" ? uiText("原则列表", "Principles") : "Results",
+      el("span", "muted result-count", tab === "rpg" ? uiText(`显示 ${records.length} 条`, `${records.length} shown`) : `${records.length} shown`)),
+      records.length ? recordList(tab, records) : tab === "rpg" ? emptyState(
+        pending && !Object.keys(state.filters.rpg).length ? uiText("当前范围没有待审提案", "No pending proposals in this scope")
+          : uiText("未找到匹配的原则", "No matching principles"),
+        pending ? uiText("新提案和待审批的修订会显示在这里。", "New proposals and revisions awaiting approval appear here.")
+          : uiText("可以调整筛选条件或切换项目范围。", "Adjust the filters or change the project scope.")) : empty("No records match these filters."));
     if (more !== null && more !== undefined) {
-      pane.results.append(press("Load more", () => refreshRecords(more, records), "button compact"));
+      pane.results.append(press(tab === "rpg" ? uiText("加载更多", "Load more") : "Load more", () => refreshRecords(more, records), "button compact"));
     }
   } catch (error) {
     if (epoch === screen && request === listRequest) pane.results.replaceChildren(errorBox(error));
@@ -502,9 +657,16 @@ async function refreshRecords(cursor, previous = []) {
   }
 }
 
+function principleLabel(value) {
+  if (!chineseUI) return labelText(value);
+  return ({ global: "全局", project: "项目", stage: "阶段", session: "会话", proposed: "待审",
+    active: "生效", rejected: "已驳回", scheduled: "待生效", paused: "已暂停", completed: "已完成",
+    exited: "已退出", archived: "已归档", expired: "已过期", deleted: "已删除" })[value] || labelText(value);
+}
+
 function cardBadges(lane, item) {
   return el("span", "badges", (lane === "rpg" ? [item.level, item.scope, item.state] : [item.kind, item.status, item.validation])
-    .filter(Boolean).map((itemValue) => badge(itemValue, statusTone(itemValue))));
+    .filter(Boolean).map((itemValue) => badge(lane === "rpg" ? principleLabel(itemValue) : itemValue, statusTone(itemValue))));
 }
 
 function recordList(lane, records) {
@@ -512,9 +674,12 @@ function recordList(lane, records) {
     const button = press("", () => {
       closeDialog();
       selectRecord(lane, lane === "rpg" ? { id: item.id, version: item.version } : { id: item.id });
+      if (lane === "rpg" && matchMedia("(max-width: 700px)").matches) pane.detail.focus();
     }, "record-card");
     button.dataset.recordId = item.id;
-    button.setAttribute("aria-pressed", String(state.selected[lane]?.id === item.id));
+    if (lane === "rpg") button.dataset.recordVersion = item.version;
+    const selected = state.selected[lane];
+    button.setAttribute("aria-pressed", String(selected?.id === item.id && (lane !== "rpg" || item.version === selected.version)));
     button.replaceChildren(el("span", "record-card-title", item.title || item.id), cardBadges(lane, item),
       item.summary && el("span", "record-card-summary", item.summary),
       el("span", "record-card-ref mono", recordRef(item)));
@@ -527,8 +692,10 @@ function selectRecord(lane, ref) {
   if (lane === "rkg") state.view = "records";
   if (state.tab !== lane || !pane.detail?.isConnected) setTab(lane);
   else {
+    if (lane === "rpg") pane.inventory.classList.add("has-selection");
     for (const card of pane.results.querySelectorAll("[data-record-id]")) {
-      card.setAttribute("aria-pressed", String(card.dataset.recordId === ref.id));
+      const matches = card.dataset.recordId === ref.id && (lane !== "rpg" || Number(card.dataset.recordVersion) === ref.version);
+      card.setAttribute("aria-pressed", String(matches));
     }
     refreshDetail(lane, ref);
   }
@@ -563,7 +730,9 @@ async function afterEdit(lane, id) {
     return;
   }
   if (id) state.selected[lane] = { id };
-  await Promise.all([refreshOverview(lane), refreshRecords(), state.selected[lane] && refreshDetail(lane, state.selected[lane])]);
+  await Promise.all([refreshOverview(lane),
+    (lane !== "rpg" || state.principleView !== "effective") && refreshRecords(),
+    state.selected[lane] && refreshDetail(lane, state.selected[lane])]);
 }
 
 function meta(entries) {
@@ -584,20 +753,25 @@ function renderRecord(lane, item, ref) {
     el("h2", "inspector-title", item.title || item.id),
     item.summary && el("p", "inspector-subtitle", item.summary),
   );
-  const tool = panelSection(actions(
+  const tool = rpg ? panelSection(actions(
+    mutable && pendingVersion(item) && press(uiText("审阅提案", "Review proposal"), () => reviewEditor(lane, item), "button primary"),
+    historical && press(uiText("当前版本", "Current record"), () => selectRecord(lane, { id: item.id })),
+    mutable && press(uiText("修订", "Revise"), () => principleEditor(item)),
+    press(uiText("版本历史", "History"), () => showHistory(lane, item)),
+  ), details(uiText("更多操作", "More actions"), actions(
+    press(uiText("影响范围", "Impact"), () => showImpact(item)),
+    press(uiText("导出版本", "Export version"), () => openDataTools("export", { lane, id: item.id, version: item.version })),
+    mutable && press(uiText("分类", "Classify"), () => classifyEditor(lane, item)),
+    mutable && press(uiText("更改状态", "Change state"), () => stateEditor(lane, item)),
+    mutable && item.scope === "stage" && ["scheduled", "active", "paused"].includes(item.state) && press(uiText("阶段操作", "Stage actions"), () => stageEditor(item)),
+    mutable && item.allow_exceptions && press(uiText("例外", "Exceptions"), () => exceptionEditor(item)),
+  ))) : panelSection(actions(
     historical && press("Current record", () => selectRecord(lane, { id: item.id })),
-    mutable && press("Edit", () => rpg ? principleEditor(item) : knowledgeEditor(item)),
+    mutable && press("Edit", () => knowledgeEditor(item)),
     mutable && press("Classify", () => classifyEditor(lane, item)),
     press("History", () => showHistory(lane, item)),
-    rpg && press("Impact", () => showImpact(item)),
-    !rpg && press("Focus graph", () => focusGraph(item.id)),
+    press("Focus graph", () => focusGraph(item.id)),
     press("Export version", () => openDataTools("export", { lane, id: item.id, version: item.version })),
-  ));
-  if (mutable && rpg) tool.append(actions(
-    pendingVersion(item) && press("Review proposal", () => reviewEditor("rpg", item)),
-    press("Change state", () => stateEditor(lane, item)),
-    item.scope === "stage" && ["scheduled", "active", "paused"].includes(item.state) && press("Stage actions", () => stageEditor(item)),
-    item.allow_exceptions && press("Exceptions", () => exceptionEditor(item)),
   ));
   if (!historical && !rpg) tool.append(actions(
     press("Review", () => reviewEditor(lane, item)), mutable && press("Change status", () => stateEditor(lane, item)),
@@ -611,8 +785,9 @@ function renderRecord(lane, item, ref) {
     Review: item.review_state, Importance: item.importance, Updated: dateLabel(item.updated_at ?? item.at),
     Head: item.head, Current: item.current, Pending: pendingVersion(item), Starts: dateLabel(item.starts_at), Expires: dateLabel(item.expires_at),
   }));
-  const prose = panelSection(sectionHead(rpg ? "Principle text" : "Knowledge"), item.body ? markdown(item.body) : empty("This version has no body text."));
-  const sections = [main, tool, properties, prose];
+  const prose = panelSection(sectionHead(rpg ? uiText("原则正文", "Principle text") : "Knowledge"),
+    item.body ? markdown(item.body) : empty(rpg ? uiText("此版本没有正文。", "This version has no body text.") : "This version has no body text."));
+  const sections = rpg ? [main, tool, prose, properties] : [main, tool, properties, prose];
   if (rpg) {
     const policy = Object.fromEntries(Object.entries({
       Reason: item.reason, Session: item.session, Priority: item.priority, Stage: item.stage, Cohort: item.cohort, Effect: item.effect,
@@ -698,26 +873,27 @@ async function principleEditor(item) {
   const original = item || {};
   const form = makeForm(editing ? "principle-edit-form" : "principle-propose-form");
   const scopeControls = el("div", "stack",
-    field("projects", "Target projects", { choices: state.projects, multiple: true, value: original.projects || [currentProject()] }),
-    field("session", "Native session ID", { value: original.session || state.session.nativeSession }));
-  const stages = el("fieldset", null, el("legend", null, "Stage conditions"), el("div", "stack",
-    ...["start_condition", "completion_condition", "exit_condition"].map((name) =>
-      field(name, labelText(name), { value: original.stage?.[name], type: "textarea", maxlength: 1200 }))));
+    field("projects", uiText("适用项目", "Target projects"), { choices: state.projects, multiple: true, value: original.projects || [currentProject()] }),
+    field("session", uiText("会话 ID", "Native session ID"), { value: original.session || state.session.nativeSession }));
+  const stages = el("fieldset", null, el("legend", null, uiText("阶段条件", "Stage conditions")), el("div", "stack",
+    ...[["start_condition", "开始条件"], ["completion_condition", "完成条件"], ["exit_condition", "退出条件"]].map(([name, label]) =>
+      field(name, uiText(label, labelText(name)), { value: original.stage?.[name], type: "textarea", maxlength: 1200 }))));
   const cohort = original.cohort || {};
   form.append(
     fields(
-      field("id", "Principle ID", { value: original.id, required: true, readonly: editing, placeholder: "e.g. reproducible-runs" }),
-      field("title", "Title", { value: original.title, required: true, maxlength: 140 }),
+      field("title", uiText("标题", "Title"), { value: original.title, required: true, maxlength: 140 }),
+      field("id", uiText("原则 ID", "Principle ID"), { value: original.id, required: true, readonly: editing, placeholder: "reproducible-runs" }),
     ),
-    field("summary", "Execution summary", { value: original.summary, required: true, maxlength: 480 }),
-    field("body", "Principle text", { value: original.body, required: true, type: "textarea", rows: 7, maxlength: 16384, help: "Markdown supports tables, code and math." }),
+    field("summary", uiText("执行摘要", "Execution summary"), { value: original.summary, required: true, maxlength: 480 }),
+    field("body", uiText("原则正文", "Principle text"), { value: original.body, required: true, type: "textarea", rows: 7, maxlength: 16384,
+      help: uiText("支持 Markdown、表格和公式。", "Markdown supports tables, code and math.") }),
     fields(
-      field("level", "Level", { choices: RPG_LEVELS, value: original.level || "DEFAULT", required: true }),
-      field("scope", "Scope", { choices: RPG_SCOPES, value: original.scope || "project", required: true }),
-      field("category", "Category", { choices: categoryOptions("rpg"), value: original.category, blank: "Uncategorized" }),
+      field("level", uiText("等级", "Level"), { choices: RPG_LEVELS, value: original.level || "DEFAULT", required: true }),
+      field("scope", uiText("范围", "Scope"), { choices: RPG_SCOPES.map((id) => ({ id, label: principleLabel(id) })), value: original.scope || "project", required: true }),
+      field("category", uiText("分类", "Category"), { choices: categoryOptions("rpg"), value: original.category, blank: uiText("未分类", "Uncategorized") }),
     ),
     scopeControls, stages,
-    details("Timing, applicability and references", el("div", "stack",
+    details(uiText("时间、适用条件与引用", "Timing, applicability and references"), el("div", "stack",
       fields(field("starts_at", "Starts", { type: "datetime-local", value: instant(original.starts_at) }),
         field("expires_at", "Expires", { type: "datetime-local", value: instant(original.expires_at) }),
         field("priority", "Priority", { type: "number", value: original.priority ?? 0, step: 1 })),
@@ -733,7 +909,7 @@ async function principleEditor(item) {
       field("dependencies", "Dependencies", { value: refText(original.dependencies), placeholder: "principle-id@2" }),
       field("supersedes", "Supersedes", { value: refText(original.supersedes), placeholder: "principle-id@2" }),
       field("allow_exceptions", "Allow exceptions to this DEFAULT principle", { type: "checkbox", value: original.allow_exceptions }),
-    )), reasonField(false, original.reason),
+    )), field("reason", uiText("提案理由", "Reason"), { type: "textarea", value: original.reason, maxlength: 1200 }),
   );
   function showScopeFields() {
     const scope = value(form, "scope");
@@ -748,10 +924,13 @@ async function principleEditor(item) {
   get(form, "scope").addEventListener("change", showScopeFields);
   get(form, "level").addEventListener("change", showScopeFields);
   showScopeFields();
-  mutationForm(editing ? "Revise principle" : "Propose principle", "rpg", editing ? "revise" : "propose", form, () => {
+  const title = editing ? uiText("修订原则", "Revise principle") : uiText("新建提案", "New proposal");
+  mutationForm(title, "rpg", editing ? "revise" : "propose", form, () => {
     const scope = value(form, "scope");
     const projects = scope === "global" ? [] : selectedOptions(form, "projects");
-    if (["project", "session"].includes(scope) && projects.length !== 1) throw new Error("Choose exactly one target project for this scope.");
+    if (["project", "session"].includes(scope) && projects.length !== 1) {
+      throw new Error(uiText("请为此范围选择一个项目。", "Choose exactly one target project for this scope."));
+    }
     const effectKey = value(form, "effect_key");
     const effectText = value(form, "effect_value");
     let effectValue = effectText;
@@ -772,7 +951,8 @@ async function principleEditor(item) {
     };
     const id = value(form, "id");
     return editing ? { id, expected: revision(item), changes } : { id, expected: 0, ...changes };
-  }, { submit: editing ? "Submit revision" : "Submit proposal", batch: true });
+  }, { submit: editing ? uiText("提交修订", "Submit revision") : uiText("提交提案", "Submit proposal"), batch: true,
+    onResult: (result) => setPrincipleView("pending", { id: result.id, version: result.version }) });
 }
 
 function knowledgeKind(id) { return catalog("kinds").find((entry) => entry.id === id); }
@@ -888,11 +1068,17 @@ async function reviewEditor(lane, item, edge = false) {
   const version = rpg ? pendingVersion(item) : item.version;
   const proposal = rpg && item.version !== version ? await api(lane, "get", { ...scopeContext(), id: item.id, version }) : item;
   const form = makeForm();
-  form.append(el("p", "callout", `Review ${item.id}@${version}. The write checks revision ${revision(item)}.`),
-    rpg && proposal.body && details("Read the exact proposal", markdown(proposal.body)),
-    field("decision", "Decision", { choices: ["approve", "reject"], blank: "Choose a decision", required: true }),
-    reasonField(true, "", rpg ? 4000 : 1200), field("_confirm", "Record this review for the displayed revision", { type: "checkbox", required: true }),
-    submitActions(sendButton("Record review"), press("Cancel", closeDialog)));
+  const decisions = rpg ? [{ id: "approve", label: uiText("批准", "Approve") }, { id: "reject", label: uiText("驳回", "Reject") }]
+    : ["approve", "reject"];
+  const pin = `${item.id}@${version}`;
+  const head = revision(item);
+  const reviewNote = rpg && chineseUI ? `审阅 ${pin}。提交时会核对修订号 ${head}。` : `Review ${pin}. The write checks revision ${head}.`;
+  form.append(el("p", "callout", reviewNote),
+    rpg && proposal.body && details(uiText("阅读这个版本的原文", "Read the exact proposal"), markdown(proposal.body)),
+    field("decision", rpg ? uiText("决定", "Decision") : "Decision", { choices: decisions, blank: rpg ? uiText("选择决定", "Choose a decision") : "Choose a decision", required: true }),
+    rpg ? field("reason", uiText("审阅理由", "Reason"), { type: "textarea", required: true, maxlength: 4000 }) : reasonField(),
+    field("_confirm", rpg ? uiText("确认记录对所示版本的审阅", "Record this review for the displayed revision") : "Record this review for the displayed revision", { type: "checkbox", required: true }),
+    submitActions(sendButton(rpg ? uiText("提交审阅", "Record review") : "Record review"), press(rpg ? uiText("取消", "Cancel") : "Cancel", closeDialog)));
   stableRequest(form, async (_, keyFor) => {
     const decision = value(form, "decision");
     const data = { id: item.id, expected: revision(item), reason: value(form, "reason") };
@@ -900,10 +1086,10 @@ async function reviewEditor(lane, item, edge = false) {
     else Object.assign(data, { decision, ...(edge ? { edge: true } : {}) });
     await api(lane, rpg ? decision : "review", data, keyFor({ decision, data }));
     closeDialog();
-    notify("Review recorded.");
+    notify(rpg ? uiText("已记录审阅。", "Review recorded.") : "Review recorded.");
     await afterEdit(lane, edge ? undefined : item.id);
   });
-  openDialog(rpg ? "Review principle" : edge ? "Review relationship" : "Review knowledge", form);
+  openDialog(rpg ? uiText("审阅原则", "Review principle") : edge ? "Review relationship" : "Review knowledge", form);
 }
 
 async function stateEditor(lane, item) {
@@ -2234,10 +2420,13 @@ function stopEditor() {
 }
 
 async function start() {
+  workspace.querySelector(".initial-status").textContent = uiText("正在连接本机工作台…", "Connecting to the local workbench…");
   try {
     const [session, meta, principles, knowledge] = await Promise.all([
       post("/session"), api("common", "projects"), api("common", "categories", { domain: "rpg" }), api("common", "categories", { domain: "rkg" }),
     ]);
+    if (session.opening.language) chineseUI = session.opening.language === "zh-CN";
+    localizeWorkbench();
     state.session = { project: meta.project, nativeSession: session.opening.session ?? meta.session };
     state.projects = array(meta.projects);
     state.categories = { rpg: array(principles.categories), rkg: array(knowledge.categories) };
@@ -2254,6 +2443,7 @@ async function start() {
     stop.disabled = false;
     setTab(session.initial);
   } catch (error) {
+    localizeWorkbench();
     workspace.replaceChildren(el("div", "initial-status", errorBox(error)));
     workspace.setAttribute("aria-busy", "false");
   }
@@ -2268,8 +2458,8 @@ function auditEntry(event) {
 }
 
 async function showPrincipleChanges(id) {
-  const content = el("div", "stack", empty("Loading visible audit events…"));
-  openDialog("Principle audit log", content);
+  const content = el("div", "stack", empty(uiText("正在读取审计记录…", "Loading visible audit events…")));
+  openDialog(uiText("原则审计记录", "Principle audit log"), content);
   async function load(after) {
     try {
       const filter = { ...scopeContext(), limit: 40 };

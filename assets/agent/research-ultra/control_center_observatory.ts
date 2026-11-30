@@ -268,7 +268,7 @@ export function networkBrowser(data: Json): PanelBrowser {
 		const profile = record(item.profile) ?? {};
 		const rows = fields(item, [["id", "Actor"], ["native", "Native identity"], ["project", "Project"], ["session", "Session"],
 			["root", "Root session"], ["parent", "Parent"], ["depth", "Depth"], ["role", "Role"], ["model", "Model"],
-			["effort", "Effort"], ["status", "Status"]]);
+			["effort", "Effort"], ["status", "Status"], ["online", "Connection"]]);
 		const seen = timestamp(item.seen);
 		if (seen) rows.push({ text: tr`Last seen: ${seen}`, tone: "dim" });
 		rows.push(...fields(profile, [["availability", "Availability"], ["question", "Question"]]));
@@ -280,6 +280,10 @@ export function networkBrowser(data: Json): PanelBrowser {
 	});
 	add("Authorized projects", "projects", projects, item => [{ title: tr("Project"), rows: fields(item, [["id", "Project"]]) }]);
 	const project = text(data.project);
+	const continuation = record(data.continuation);
+	const last = record(continuation?.last);
+	const continuationRows = continuation ? fields(continuation, [["enabled", "Receiver wake"], ["online", "Connection"],
+		["detached_source", "Saved receiver source"]]) : [];
 	const diagram = graph.append(rows, "network", (actor, exact) => {
 		const name = actorNames.get(actor) ?? (language() === "zh-CN" ? "参与者" : "Actor");
 		return exact ? [name, actor, projectByActor.get(actor)].filter(Boolean).join(" · ") : name;
@@ -287,6 +291,10 @@ export function networkBrowser(data: Json): PanelBrowser {
 	return {
 		sections: [heading("Network", data, [
 			...(project ? [{ text: tr`Project: ${project}` }] : []),
+			...continuationRows,
+			...(last ? fields(last, [["request", "Request"], ["revision", "Request revision"], ["mode", "Mode"],
+				["state", "State"], ["reason", "Reason"], ["reply", "Reply"]]) : []),
+			{ text: language() === "zh-CN" ? "接收端唤醒 · /network-wake status|on|off|resume" : "Receiver wake · /network-wake status|on|off|resume", tone: "dim" },
 			{ text: tr`${messages.length} conversations · ${requests.length} requests · ${teams.length} teams · ${actors.length} actors` },
 			...diagram,
 			...(data.capped === true ? [{ text: tr("The source limited the returned records."), tone: "warning" as const }] : []),

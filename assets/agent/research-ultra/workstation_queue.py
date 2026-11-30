@@ -294,12 +294,16 @@ class Workstation:
             if name not in selected or row["spec"]["argv"] is None:
                 continue
             spec = row["spec"]
-            result = row["result"] or {}
-            live = attempts[name].snapshot() if name in attempts else {}
+            started = row["started"]
+            if row["state"] == "running":
+                attempt = attempts.get(name)
+                sample = attempt.snapshot() if started is not None and attempt is not None and attempt.started == started else {}
+            else:
+                sample = (row["result"] or {}) if started is not None else {}
             tasks.append({"id": name, "title": spec["title"], "kind": spec["kind"], "state": row["state"],
                           "reason": row["reason"], "started": row["started"], "stopped": row["stopped"],
                           "demand": spec["resources"], "gpu_request": spec["gpu"], "allocation": row["allocation"],
-                          "telemetry": live.get("telemetry", result.get("telemetry")), "usage": live.get("usage", result.get("usage"))})
+                          "telemetry_source": spec["telemetry"], "telemetry": sample.get("telemetry"), "usage": sample.get("usage")})
         tasks.sort(key=lambda row: (0 if row["state"] == "running" else 1 if row["state"] == "queued" else 2,
                                     -(row["stopped"] or 0), row["id"]))
         self.data["tasks"] = tasks[:32]

@@ -1,5 +1,33 @@
 # Research Ultra releases
 
+## 0.4.0-rc.9
+
+- Group goal candidates by their frozen experiment strategies. Show task links, blockers and the next step for each experiment.
+- Let project agents read the selected shared Todo plan through `research_lookup board` with `scope: "plan"`.
+- Resolve child startup scope from the authorized parent claims and recent public experiments before applying scoped governance settings.
+- Verify live training callback refresh in native Queue and Work with a bounded CPU run.
+
+## 0.4.0-rc.8
+
+- Resolve automatic research modes from authorized development work before redacting child startup guidance. Preserve the selected policy version and expiry in the first request.
+
+## 0.4.0-rc.7
+
+- Bind scoped RU-RBG policy during native research-child startup, before the first provider request. Apply role eligibility and revalidate the native branch and current policy at request time.
+- Freeze a versioned block of generic principles with the common input for new sealed blind pairs.
+
+## 0.4.0-rc.6
+
+- Add shared research goals and comparable development scores with explicit release of sealed confirmation results.
+- Freeze Exploration, Investigation and Confirmation at experiment registration. Keep eligible independent work moving while dependent review gates remain enforced.
+- Make Todo reads and append agree on the selected plan. Show parked tasks and separate active shared work from legacy checklists.
+- Stream declared training metrics into Queue and Work. Match live samples to the dispatched attempt.
+- Reduce prompt preparation overhead with silent empty policy reads and off-request RKG maintenance. Add evidence-based behavior guidance and receiver-controlled research continuation.
+
+## 0.4.0-rc.5-ui.1
+
+- Show the RPG snapshot and fingerprint on the landing page, with Agent fingerprint matching and dedicated tabs for effective, pending, and all principles. Prioritize review and record text, adapt the layout to narrow windows, and use the Control Center language for navigation and review.
+
 ## 0.4.0-rc.5
 
 - Recognize Explorer and system input hosts by protected Windows image path and packaged Windows Terminal by OS package identity. Restore the isolated Control Center sampler entry point.

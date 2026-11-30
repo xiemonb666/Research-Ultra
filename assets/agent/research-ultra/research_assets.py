@@ -21,6 +21,7 @@ MAX_BATCH = 32
 AUTO_PROOF_BYTES = 64 * 1024
 AUTO_PROOFS_PER_REFRESH = 4
 DOMAINS = ("rpg", "rkg")
+ASSET_DOMAINS = (*DOMAINS, "evidence")
 ASSET_SCOPES = ("knowledge", "knowledge_contribute", "knowledge_review", "governance")
 RPG_CATEGORIES = {
     "integrity": "科研诚信", "method": "科学方法", "innovation": "原创创新", "literature": "文献研究",
@@ -57,7 +58,8 @@ SCHEMA = (
         actor TEXT PRIMARY KEY, project TEXT NOT NULL, filter TEXT NOT NULL, cursor INTEGER NOT NULL) WITHOUT ROWID""",
     SAVED_SEARCHES,
 )
-COMMON_WRITES = {"category", "batch", "import_apply", "import_revert", "maintain", "maintenance_resolve", "subscribe", "ack", "decision", "saved_search"}
+COMMON_WRITES = {"category", "batch", "import_apply", "import_revert", "maintain", "maintenance_catch_up",
+                 "maintenance_resolve", "subscribe", "ack", "decision", "saved_search"}
 
 
 def text(value, limit, name):
@@ -79,28 +81,30 @@ def store_path(value):
     return path
 
 
-def domain_modules():
-    import research_principles
-    import research_graph
-    import research_graph_evidence
-
-    return {"rpg": research_principles, "rkg": research_graph, "evidence": research_graph_evidence}
+def domain_module(domain):
+    if domain == "rpg":
+        import research_principles as service
+    elif domain == "rkg":
+        import research_graph as service
+    else:
+        import research_graph_evidence as service
+    return service
 
 
 class Assets:
     """An authenticated operation in an existing installation's stable project registry."""
 
-    def __init__(self, path, network, checkout, *, origin=None, operator=False, create=False):
+    def __init__(self, path, network, checkout, *, origin=None, operator=False, create=False, read_only=False):
         self.path, self.network_path = store_path(path), store_path(network)
         self.checkout = Path(checkout).resolve(strict=True)
         self.origin, self.operator, self.create = origin, operator, create
-        self.modules = domain_modules()
+        self.read_only = read_only
         self.stack = ExitStack()
 
     def __enter__(self):
         try:
             bank = os.environ.get("OMP_RU_KNOWLEDGE_DB")
-            self.network = self.stack.enter_context(Network(self.network_path, self.checkout, knowledge=bank))
+            self.network = self.stack.enter_context(Network(self.network_path, self.checkout, knowledge=bank, read_only=self.read_only))
             self.network.enrolled()
             self.project = self.network.project_id
             if self.origin is not None:
@@ -112,8 +116,8 @@ class Assets:
             self.locator = os.path.normcase(str(self.path))
             bound = self.authority()
             require(bound is None or self.path.is_file(), "previously initialized research assets are unavailable")
-            db = sqlite3.connect(self.path.as_uri() + ("?mode=rwc" if self.create and bound is None else "?mode=rw"),
-                                 uri=True, timeout=4, isolation_level=None)
+            mode = "ro" if self.read_only else "rwc" if self.create and bound is None else "rw"
+            db = sqlite3.connect(self.path.as_uri() + f"?mode={mode}", uri=True, timeout=4, isolation_level=None)
             self.stack.callback(db.close)
             self.db = db
             db.row_factory = sqlite3.Row
@@ -166,7 +170,6 @@ class Assets:
 
     def initialize(self):
         import research_asset_migration
-        import research_graph_evidence
 
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("BEGIN IMMEDIATE")
@@ -174,8 +177,7 @@ class Assets:
             if self.db.execute("PRAGMA user_version").fetchone()[0] == 0:
                 require(not self.db.execute("SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'").fetchone(),
                         "unrecognized database at the assets path")
-                schemas = (SCHEMA, self.modules["rpg"].SCHEMA, self.modules["rkg"].SCHEMA,
-                           research_graph_evidence.SCHEMA, research_asset_migration.SCHEMA)
+                schemas = (SCHEMA, *(domain_module(domain).SCHEMA for domain in ASSET_DOMAINS), research_asset_migration.SCHEMA)
                 for schema in schemas:
                     for statement in schema:
                         self.db.execute(statement)
@@ -228,19 +230,22 @@ class Assets:
                 raise
 
     def execute(self, domain, action, data, key=None):
-        require(domain in (*self.modules, "common") and isinstance(action, str) and isinstance(data, dict), "invalid assets operation")
+        require(domain in (*ASSET_DOMAINS, "common") and isinstance(action, str) and isinstance(data, dict), "invalid assets operation")
         if domain == "rkg" and action.startswith("evidence:"):
             domain, action = "evidence", action.partition(":")[2]
-        boundary_write = domain == "common" and action == "boundary" and data.get("maintain") is True
+        catch_up = domain == "common" and action == "maintenance_catch_up"
+        if catch_up:
+            require(self.origin is not None and self.role == "main" and key is None, "maintenance catch-up requires the owning main session")
         edge_read = domain == "rkg" and action == "edge" and data.get("action") == "get"
         preview = domain == "common" and ((action == "import_revert" and data.get("apply") is not True) or
                                           (action == "saved_search" and data.get("action") == "list"))
-        write = not (edge_read or preview) and (boundary_write or action in (COMMON_WRITES if domain == "common" else self.modules[domain].WRITES))
-        if write and not self.operator and not boundary_write:
+        writes = COMMON_WRITES if domain == "common" else domain_module(domain).WRITES
+        write = not (edge_read or preview) and action in writes
+        if write and not self.operator and not catch_up:
             require(key is not None, "writes require a stable operation key")
         if key is not None:
             text(key, 100, "operation key")
-        with self.transaction(write=write, lock_grants=write and action not in {"maintain", "boundary", "maintenance_resolve", "ack"}):
+        with self.transaction(write=write, lock_grants=write and action not in {"maintain", "maintenance_catch_up", "maintenance_resolve", "ack"}):
             if key is None or not write:
                 return self.dispatch(domain, action, data)
             args = (self.actor, domain, action, key)
@@ -258,18 +263,31 @@ class Assets:
         if action == "help" and domain in DOMAINS:
             keys(data, "", "research asset tool help")
             if domain == "rpg":
-                return {"propose": {"id": "new-id", "expected": 0, "scope": "global", "level": "DEFAULT",
-                                    "title": "Rule name", "summary": "Brief instruction", "body": "Full rule"},
-                        "scopes": ["global", "project", "stage", "session"], "levels": ["HARD", "DEFAULT", "GUIDANCE"],
-                        "effective": {}, "get": {"id": "rule-id", "version": 1}, "writes_require_key": True}
-            return {"get": {"id": "node-id"}, "search": {"query": "terms", "limit": 8}, "kinds": list(self.modules["rkg"].KINDS),
-                    "create": {"id": "new-id", "kind": "experiment_result", "title": "Result title", "body": "Bounded observation"},
+                return {
+                    "effective": {}, "conflicts": {}, "list": {"limit": 20},
+                    "get": {"id": "rule-id", "version": 1}, "history": {"id": "rule-id"},
+                    "diff": {"id": "rule-id", "from": 1, "to": 2}, "impact": {"id": "rule-id", "version": 2},
+                    "propose": {"id": "new-id", "expected": 0, "scope": "global", "level": "DEFAULT",
+                                "title": "Rule name", "summary": "Brief instruction", "body": "Full rule"},
+                    "revise": {"id": "rule-id", "expected": 2, "changes": {"summary": "New execution summary"}},
+                    "rollback": {"id": "rule-id", "expected": 3, "version": 1, "reason": "Why the previous rule should return"},
+                    "scopes": ["global", "project", "stage", "session"], "levels": ["HARD", "DEFAULT", "GUIDANCE"],
+                    "scope_fields": {"global": [], "project": ["projects?"], "session": ["projects?", "session?"],
+                                     "stage": ["projects?", "stage:{start_condition,completion_condition,exit_condition}"]},
+                    "writes_require_key": True, "expected_is_current_head": True, "activation_requires_operator_approval": True,
+                }
+            return {"get": {"id": "node-id"}, "search": {"query": "terms", "limit": 8}, "kinds": list(domain_module("rkg").KINDS),
+                    "create": {"id": "new-id", "kind": "experiment_result", "title": "Result title", "body": "Bounded observation",
+                               "evidence": [["evidence-id", 1]]},
                     "revise": {"id": "node-id", "expected": 1, "body": "Observation and its limits", "reason": "Evidence reviewed"},
                     "edge": {"action": "create", "kind": "derived_from", "source": "new-id", "target": "node-id", "reason": "Track origin"},
-                    "evidence:open": {"id": "evidence-id", "version": 1}, "common:maintenance": {},
+                    "graph": {"id": "node-id", "mode": "ancestors", "depth": 2},
+                    "evidence:open": {"id": "evidence-id", "version": 1},
+                    "evidence:append": {"expected": 0, "source": {"kind": "task", "id": "task-id", "version": 1}},
+                    "common:maintenance": {}, "common:updates": {}, "common:ack": {"cursor": 1},
                     "common:maintenance_resolve": {"event": 1, "node": "node-id"}, "writes_require_key": True}
-        if domain in self.modules:
-            return self.modules[domain].dispatch(self, action, data)
+        if domain in ASSET_DOMAINS:
+            return domain_module(domain).dispatch(self, action, data)
         require(domain == "common", "unknown assets domain")
         if action == "projects":
             keys(data, "", "projects")
@@ -295,7 +313,7 @@ class Assets:
             for item in operations:
                 keys(item, "domain operation data", "batch item")
                 lane, op, payload = item.get("domain"), item.get("operation"), item.get("data", {})
-                require(lane in self.modules and op in self.modules[lane].WRITES and isinstance(payload, dict), "batch accepts assets writes")
+                require(lane in ASSET_DOMAINS and op in domain_module(lane).WRITES and isinstance(payload, dict), "batch accepts assets writes")
                 results.append(self.dispatch(lane, op, payload))
             return {"results": results}
         if action in {"import_preview", "import_apply", "import_revert", "export"}:
@@ -304,23 +322,15 @@ class Assets:
             handlers = {"import_preview": migration.preview, "import_apply": migration.apply,
                         "import_revert": migration.revert, "export": migration.export}
             return handlers[action](self, data)
-        if action == "boundary":
-            keys(data, "maintain terms", "native research boundary")
-            require(type(data.get("maintain", False)) is bool, "maintain must be boolean")
-            effective = self.dispatch("rpg", "effective", {})
-            terms = data.get("terms", [])
-            require(isinstance(terms, list) and len(terms) <= 3, "select up to three research search terms")
-            related = {}
-            for term in terms:
-                results = self.dispatch("rkg", "search", {"query": text(term, 32, "search term"), "limit": 2, "sort": "recent"})
-                for record in results["records"]:
-                    related.setdefault(record["id"], {key: record[key] for key in ("id", "version", "kind", "validation")})
-                if len(related) >= 3:
-                    break
-            return {"policy": effective, "maintenance": self.maintain() if data.get("maintain") else self.maintenance(),
-                    "related": list(related.values())[:3], "updates": self.subscription("updates", {}) if data.get("maintain") else {"items": []}}
+        if action in ("policy", "principle_status"):
+            keys(data, "", "current research policy")
+            return self.policy(status=action == "principle_status")
         if action == "maintain":
             keys(data, "", "maintenance")
+            self.maintain()
+            return self.maintenance()
+        if action == "maintenance_catch_up":
+            keys(data, "", "maintenance catch-up")
             return self.maintain()
         if action == "maintenance":
             keys(data, "", "maintenance")
@@ -413,11 +423,29 @@ class Assets:
         return {"id": asset, "name": name, "revision": expected + 1, "filters": filters}
 
 
+    def policy(self, *, status):
+        # Recheck the native actor in the same registry read transaction as grants and policy.
+        if self.origin is not None:
+            self.network.identity(self.origin)
+        rpg = domain_module("rpg")
+        service = rpg.Principles(self)
+        snapshot = service.effective({})
+        if not status:
+            return {"policy": snapshot, "checked_at": service.now, "anchor": self.anchor, "locator": self.locator}
+        pending = self.db.execute(f"""SELECT v.scope,v.released,v.session,v.policy,p.owner{rpg.VERSIONS}
+            WHERE v.version=p.pending AND (p.owner=? OR v.scope='global' OR
+                EXISTS (SELECT 1 FROM json_each(v.policy,'$.projects') WHERE value=?))""", (self.project, self.project))
+        return {**snapshot, "project_label": self.network.project_name(self.project),
+                "effective_count": len(snapshot["principles"]),
+                "pending_count": sum(service.visible(row, service.own) for row in pending)}
+
     def maintain(self):
         """Turn committed unsealed research events into resumable review work."""
         from scientific_discovery import Discovery
         from research_project import Project
 
+        completed = {"succeeded", "failed", "timeout", "research_task_finish"}
+        relevant = completed | {"gate_attested", "gate_revoked"}
         try:
             with Store(self.checkout, read_only=True) as source:
                 source.db.execute("BEGIN")
@@ -426,23 +454,24 @@ class Assets:
                 cursor = found[0] if found else max(0, head - 128)
                 require(cursor <= head, "project ledger cursor is ahead of the source")
                 events = source.db.execute("SELECT seq,at,task,name FROM events WHERE seq>? ORDER BY seq LIMIT 128", (cursor,)).fetchall()
+                work = [row for row in events if row["task"] and row["name"] in relevant]
                 if not events:
-                    return self.maintenance()
-                science = Discovery(source)
-                tasks = source.tasks() if science.ready() else {}
-                excluded = science.development_exclusions(tasks) if tasks else set()
-                project = Project(source)
-                completed_tasks = {row["task"] for row in events if row["task"] not in excluded}
-                drafts = {row["task"]: (row["id"], row["digest"], project.revision(row["task"])) for row in source.db.execute(
-                    "SELECT id,task,digest FROM ru_experiments WHERE json_type(body,'$.custodian') IS NULL")
-                          if row["task"] in completed_tasks} if tasks else {}
+                    return {"cursor": cursor, "head": head}
+                if work:
+                    science = Discovery(source)
+                    tasks = source.tasks() if science.ready() else {}
+                    excluded = science.development_exclusions(tasks) if tasks else set()
+                    project = Project(source)
+                    completed_tasks = {row["task"] for row in work if row["name"] in completed and row["task"] not in excluded}
+                    drafts = {row["task"]: (row["id"], row["digest"], project.revision(row["task"])) for row in source.db.execute(
+                        "SELECT id,task,digest FROM ru_experiments WHERE json_type(body,'$.custodian') IS NULL")
+                              if row["task"] in completed_tasks} if tasks and completed_tasks else {}
         except (OSError, sqlite3.Error, TaskError):
-            return self.maintenance()
-        completed = {"succeeded", "failed", "timeout", "research_task_finish"}
+            return {"cursor": None, "head": None}
         proofs = 0
-        for row in events:
+        for row in work:
             task, kind, seq = row["task"], row["name"], row["seq"]
-            if not task or task in excluded or kind not in completed | {"gate_attested", "gate_revoked"}:
+            if task in excluded:
                 continue
             draft = None
             if task in drafts and kind in completed:
@@ -473,7 +502,7 @@ class Assets:
                             (self.project, seq, kind, task, row["at"], draft))
         self.db.execute("INSERT INTO asset_cursors VALUES(?,?) ON CONFLICT(project) DO UPDATE SET event=excluded.event",
                         (self.project, events[-1]["seq"]))
-        return self.maintenance()
+        return {"cursor": events[-1]["seq"], "head": head}
 
     def maintenance(self):
         return {"items": [dict(row) for row in self.db.execute("""SELECT event,kind,task,observed,draft FROM asset_maintenance
@@ -638,6 +667,7 @@ def main(argv=None):
     parser.add_argument("--key")
     parser.add_argument("--initial", choices=DOMAINS, default="rpg")
     parser.add_argument("--session")
+    parser.add_argument("--language", choices=("zh-CN", "en"), help="workbench language (defaults to the browser language)")
     args = parser.parse_args(argv)
     try:
         if args.domain in {"backup", "check", "restore"}:
@@ -665,6 +695,8 @@ def main(argv=None):
                     require(actor is not None, "open the workbench from a registered main session")
                     origin = {"session": actor["session"], "root": actor["root"], "native": actor["native"], "role": "main", "depth": 0}
                 opening = {"project": initialized.project, "label": initialized.network.project_name(initialized.project), "session": args.session}
+                if args.language:
+                    opening["language"] = args.language
 
             def dispatch(domain, operation, data, key=None):
                 with Assets(args.db, args.network, args.project, operator=True, origin=origin) as store:
@@ -675,7 +707,8 @@ def main(argv=None):
         elif args.domain == "native":
             request = object_input(sys.stdin.buffer.read(MAX_REQUEST + 1))
             keys(request, "origin domain operation data key", "native assets request")
-            with Assets(args.db, args.network, args.project, origin=request["origin"]) as store:
+            policy = request["domain"] == "common" and request["operation"] in {"policy", "principle_status"}
+            with Assets(args.db, args.network, args.project, origin=request["origin"], read_only=policy) as store:
                 result = store.execute(request["domain"], request["operation"], request.get("data", {}), request.get("key"))
         else:
             with Assets(args.db, args.network, args.project, operator=True, create=True) as store:

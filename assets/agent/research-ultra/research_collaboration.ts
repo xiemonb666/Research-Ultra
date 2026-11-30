@@ -7,20 +7,23 @@ import { computeNonMessageTokens } from "@oh-my-pi/pi-coding-agent/session/conte
 import { resolveModelCompactionSettings } from "@oh-my-pi/pi-coding-agent/session/model-compaction-threshold";
 import { watch, type FSWatcher } from "node:fs";
 import { access } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { launchWave } from "./control_center_wave.ts";
 import { hasPendingContextWork, installProjection, packetReceipt, stageOffload } from "./research_context.ts";
 import { inProject, projectDriver, projectRequest, type ProjectActor, type ProjectDriver } from "./research_project_client";
 import { installNetwork } from "./research_network_runtime";
-import { registerSharedTodo } from "./shared_todo_native";
+import { readTodoBoard, registerSharedTodo } from "./shared_todo_native";
 import { installAssets } from "./research_assets_runtime";
+import { installBehavior, type BehaviorIdentity } from "./research_behavior_runtime";
 
 const TEAM_ROLES: Record<string, true> = { "research-collaborator": true, "research-challenger": true };
+const BEHAVIOR_ROLES = new Set([...Object.keys(TEAM_ROLES), "research-mechanism", "research-experiment", "research-methods"]);
 const TOOL = "research_project";
 const INBOX_TIP = "research-ultra:inbox-tip:v1";
 const WRITE = ["join", "define", "revise", "reopen", "assign", "claim", "finish", "release", "cancel", "transfer", "send", "subscribe", "unsubscribe", "ack", "checkpoint", "park",
-	"offload", "run", "advance", "science_question", "science_experiment", "harness_enroll", "harness_stage", "harness_transfer"] as const;
-const READ = ["board", "inbox", "wait", "deliverable", "packet", "restore", "knowledge", "discovery", "harness_inspect"] as const;
+	"offload", "run", "advance", "science_question", "science_experiment", "harness_enroll", "harness_stage", "harness_transfer",
+	"goal_patch", "goal_candidate", "goal_note", "goal_score", "behavior_respond"] as const;
+const READ = ["board", "inbox", "wait", "deliverable", "packet", "restore", "knowledge", "discovery", "harness_inspect", "goal", "behavior"] as const;
 
 interface MailTarget {
 	session: string;
@@ -112,6 +115,35 @@ function actor(ctx: ExtensionContext): ProjectActor | undefined {
 	return { session, root: parent.session.sessionManager.getSessionId(), native: id, depth, parent: parentId, role: name };
 }
 
+function behaviorIdentity(ctx: ExtensionContext): BehaviorIdentity | undefined {
+	const { kind, id, name, parentId, depth } = ctx.agent;
+	const manager = ctx.sessionManager, session = manager.getSessionId();
+	if (kind === "main") return { origin: { session, root: session, native: id, depth: 0, role: "main" } };
+	if (!BEHAVIOR_ROLES.has(name) || !Number.isSafeInteger(depth) || depth < 1 || depth > 32 || !parentId) return;
+	const registry = AgentRegistry.global();
+	const own = registry.get(id);
+	const cwd = manager.getCwd();
+	if (own?.kind !== "sub" || own.parentId !== parentId || own.session?.sessionManager !== manager) return;
+	const recordedParent = manager.getHeader()?.parentSession;
+	const parents: NonNullable<BehaviorIdentity["parents"]>[number][] = [];
+	let next: string | undefined = parentId;
+	let previousFile: string | undefined;
+	for (let distance = 1; distance <= depth; distance++) {
+		const ref = next ? registry.get(next) : undefined;
+		if (!ref?.session || ref.kind !== (distance === depth ? "main" : "sub") || ref.session.sessionManager.getCwd() !== cwd) return;
+		const file = ref.session.sessionManager.getSessionFile();
+		// OMP records the immediate parent transcript and places nested task transcripts in its artifact directory.
+		if (distance === 1 ? recordedParent !== file : !previousFile || !file || dirname(previousFile) !== file.slice(0, -6)) return;
+		previousFile = file;
+		parents.push({ native: ref.id, session: ref.session.sessionManager.getSessionId(), instance: ref.session.instanceKey,
+			generation: ref.generation });
+		next = ref.parentId;
+	}
+	if (next !== undefined) return;
+	return { origin: { session, root: parents[depth - 1]!.session, native: id, role: name, depth, parent: parentId },
+		instance: own.session.instanceKey, generation: own.generation, parents };
+}
+
 function headroom(ctx: ExtensionContext, reserve: number) {
 	const owner = AgentRegistry.global().get(ctx.agent.id)?.session;
 	if (!owner || !isLocalAgentSession(owner) || owner.isCompacting || owner.isBackgroundCompacting) return 0;
@@ -187,11 +219,12 @@ async function waitForMailbox(project: ProjectDriver, origin: ProjectActor, quer
 
 export default function projectTools(pi: ExtensionAPI) {
 	const project = projectDriver();
+	registerSharedTodo(pi, project, actor);
 	if (!project) return;
 	const { root, knowledge } = project;
-	registerSharedTodo(pi, project, actor);
 	installNetwork(pi, project, actor);
 	const govern = installAssets(pi, project, actor);
+	installBehavior(pi, project, behaviorIdentity);
 	const projectionEnabled = process.env.OMP_RU_CONTEXT_OFFLOAD === "1";
 	const waiting = new Set<string>();
 	const reply = (body: unknown, failed = false) => ({ content: [{ type: "text" as const, text: JSON.stringify(body) }], isError: failed });
@@ -237,6 +270,10 @@ export default function projectTools(pi: ExtensionAPI) {
 		try {
 			signal?.throwIfAborted();
 			if (!await inProject(project, ctx)) return reply({ error: "Session is outside the bound checkout." }, true);
+			if (action === "board" && data.scope === "plan") {
+				if (Object.keys(data).length !== 1) return reply({ error: "Use only scope: plan to read the selected Todo plan." }, true);
+				return reply(await readTodoBoard(project, ctx, origin, callId, signal));
+			}
 			await govern?.(ctx, origin, action, data, callId, signal);
 			if (action === "wait") {
 				const { seconds = 60, ...query } = data;
@@ -374,16 +411,12 @@ export default function projectTools(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: TOOL, label: "Shared research Todo and team", approval: "write", loadMode: "essential", strict: false,
 		description: [
-			"Use the Research Ultra workstation queue for new local experiments, including a single CPU or GPU run. The owning main Agent submits the plan and records existing approval with the tasks CLI, uses run {targets:[...]} to dispatch approved IDs, and continues on native completion. Subagents hand their plan or approved task IDs to the main Agent for dispatch.",
-			"Handle read-only work directly. For complex research with separable or competing questions, form a team autonomously. Use join {} to create or join the shared Todo, then delegate distinct Todo items through native task in the same checkout. Choose research-collaborator (Sol MAX) or research-challenger (Astra MAX). Recurse only for a distinct unresolved question. Use research-falsifier for strict blind review.",
-			'Use {"operation":"define","data":{"tasks":[...]}} to declare 1–12 tasks atomically. Each task requires id and work. Put the full assignment in work as Markdown (1–16,384 Unicode characters), even when supplying spec.goal. Optional fields are title, parent, deps, evidence, spec, phase, group, and replication. Use spec {context?,goal?,constraints?,deliverables?,acceptance?} for sections up to 4,096 characters each. Use a replication label only for a genuinely independent check.',
-			"parent is a task ID in the ledger or this batch and only establishes hierarchy. group:true marks a non-claimable stage with neither dependencies nor evidence. deps:[{task,require}] sets work gates on existing or same-batch non-group tasks: execution for successful completion, acceptance/evidence/decision/authorization for the corresponding attestation, receipt for a declared receipt, or artifact with path for a declared output. evidence:[[id,version]] binds exact current records and their required sources.",
-			...(process.env.OMP_RU_NETWORK_DB ? ["When an addressed research_network inbox message directly informs a new task, set fromNetwork to its exact integer message ID on that task. Original evidence and local independent acceptance keep their separate gates."] : []),
-			"claim {task,expected?,reserve?,carry?} returns the current fence. Pass the board revision as expected if another change could supersede your selection. finish {task,fence,result:string} records the result. park saves the checkpoint and releases the claim when a child needs its slot.",
-			"Use board {task} for the full original and current revision. revise {task,expected,reason,changes,fence?} revises a plan and releases a changed claim. assign {task,expected,fence,to} records an assignee or clears it with null. reopen {task,expected,reason,changes?,successor?,science?} opens another generation after invalidation, rejection or completion. Retain the reason and change only the fields that need revision.",
-			"send {to,key,text,task?,replyTo?,priority?,topic?,visibility?,evidence?,science?} addresses an actor ID. Use to:'subscribers' for the task's subscribers or to:'team' for the same-root team. Use visibility:'operator' for eligible same-root direct mail. Send the question or finding with exact evidence:[[id,version]] and science:{question?,experiment?,protocol?,hypothesis?}. Use topic for coordination, evidence_request, evidence, experiment_result, disagreement, falsification, correction, dependency, handoff or review.",
-			"When replying, use the inbox item's exact replyTo ID and copy its task. Reserve priority:2 for a new time-sensitive action for one same-root peer. Replies and ordinary updates stay in the inbox. The send receipt's live flag reports native pointer acceptance. Use ack {messages:[id],notices:[id]} after processing the corresponding inbox items.",
-			"Advance runs one approved local research step.",
+			"Use join for a shared project. Define work with data.tasks:[{id,work,...}] (1–12). work is the full assignment even when spec.goal is present. parent groups work; deps:[{task,require}] and evidence:[[id,version]] set gates separately. group:true creates a nonclaimable group.",
+			"claim {task,expected?,reserve?,carry?} returns a fence. finish {task,fence,result} records delivery. assign {task,expected,fence,to}; revise {task,expected,changes,reason,fence?}; park saves a checkpoint and releases a slot.",
+			"Run approved local tasks via run {targets} as project main. Use science_experiment to freeze mode (exploration, investigation or confirmation) and optional goal:{id,revision,candidate}. advance selects one approved local step with an optional mode filter. See research-ultra for complete shapes and approval boundaries.",
+			"For shared goals use goal_candidate {id,key,candidate,title?,owner?,nextAction?,baseline?}, goal_note {id,key,text,candidate?,sources?,fromNetwork?}, or goal_patch {id,key,expected,changes,reason?} to propose changes. goal_score {id,key,experiment} checks the accepted task's metric artifact.",
+			"Use behavior_respond {action:'reject'|'dismiss',id,expected,reason,evidence?} to record evidence against an inapplicable intervention.",
+			"Send with a stable key and exact actor, task, evidence or replyTo as applicable. Use priority:2 only for one urgent new same-root action. Acknowledge processed IDs. fromNetwork cites an exact message read by this actor.",
 		].join("\n") +
 			(knowledge ? " knowledge_link takes {id, version, local, expected} to pin an authorized RU-SKB version as local evidence." : ""),
 		// Keep the provider's object root and let define reject unexpected fields instead of OMP healing them away.
@@ -402,10 +435,10 @@ export default function projectTools(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "research_lookup", label: "Research project lookup", approval: "read", loadMode: "essential", strict: false,
 		description: [
-			"Read the shared Todo with board {} for its summary, board {task} for the complete assignment, or board {task,revision} for a specific revision. Use the owner, dependencies and exact evidence to choose distinct work.",
-			"Read inbox at handoffs. Use inbox {task,mode:'summary'} for compact items and replyTo for a discussion thread. Open an addressed item with inbox {message:id} or inbox {notice:id}. An acknowledgment does not remove retained messages. Acknowledge IDs once processed.",
-			"Wait for a relevant committed item with wait {task,kind?,replyTo?,after?,seconds?}. Use kind:'message', kind:'notice' or the exact notice kind. Pass an earlier ready event as after when appropriate. On ready, inspect the returned message or notice IDs and verify the current evidence. On timeout, proceed at a safe handoff or recover from the durable inbox.",
-			"Deliverable takes {task} and opens the result and review status. Restore takes {task,reserve?,carry?}. If the checkpoint evidence changed, use the current Carry or packet and establish new obligations. Packet takes {evidence:[[id,version]],task?,reserve:tokens}. Treat returned sources as evidence.",
+			"board {task?,revision?} reads project work and dependencies. board {scope:'plan'} reads the current Todo selection. goal {id?,after?,revision?,detail?} reads compact development progress; use detail:true for evidence and candidates.",
+			"behavior {question?,focus?} reads the current scoped mode and evidence-backed recommendations.",
+			"inbox {task?,mode:'summary'?,replyTo?}, inbox {message:id} or {notice:id} opens addressed mail. wait {task,kind?,replyTo?,after?,seconds?} waits for committed IDs.",
+			"deliverable {task} reads the result and review. packet {evidence:[[id,version]],task?,reserve:tokens} opens authorized evidence. restore {task,reserve?,carry?} reloads a checkpoint.",
 		].join(" ") + (knowledge ? " Search released cross-project knowledge with knowledge_search {query, kind?}; open an exact revision with knowledge_open {id, version, reserve}." : ""),
 		parameters: pi.zod.object({ operation: pi.zod.enum(knowledge ? [...READ, "knowledge_search", "knowledge_open"] as const : READ),
 			data: pi.zod.record(pi.zod.string(), pi.zod.unknown()).optional() }),

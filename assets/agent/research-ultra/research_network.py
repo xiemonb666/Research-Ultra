@@ -14,6 +14,7 @@ from unicodedata import normalize
 from uuid import uuid4
 
 from network_task_binding import prepare_binding, registered_binding
+from research_continuation import Continuations, resume
 from research_project import Project, validate_origin
 from task_protocol import (COLLAB_PATH, STATE_DIR, Store, TaskError, bindings, bounded_int, checkout_digest,
                            fingerprint, gate_reason, ident, json_text, keys, require)
@@ -522,6 +523,7 @@ class Network:
                     continue
                 item = {key: row[key] for key in ("id", "session", "root", "native", "parent", "model", "effort", "role", "depth", "seen", "status")}
                 item["project"] = name
+                item["online"] = "unproven"
                 if item["status"] in ("idle", "running", "waiting") and time.time() - row["seen"] > 900:
                     item["status"] = "unknown"
                 item["profile"] = profile
@@ -788,6 +790,8 @@ class Network:
         recipients = [self.actor(name) for name in names]
         targets = {row["project"] for row in recipients}
         require(all(self.allowed(source["project"], target, "message", row["id"]) for target in targets), "message unavailable")
+        if row["request"] is not None and row["topic"] == "handoff":
+            require(Continuations(self).reply_visible(actor, row), "message unavailable")
         pins = load(row["pins"])
         live = self.live_pins(pins, row["sender"], names)
         item = {"id": row["id"], "sender": row["sender"], "sender_project": self.project_name(source["project"]), "recipients": names,
@@ -1150,7 +1154,20 @@ class Network:
             except TaskError:
                 pass
         return result | {"messages": messages, "requests": requests, "teams": teams, "opportunities": opportunities,
+                         "continuation": Continuations(self).panel(actor["id"]),
                          "coverage": {"audience": "addressed", "limit_per_view": LIMIT, "storage": "committed"}}
+
+    def continuation_native(self, origin, action, data):
+        with self.transaction(write=action not in ("status", "candidate")):
+            name, fields = self.identity(origin)
+            actor = self.actor(name)
+            require(tuple(actor[key] for key in ("session", "root", "native", "parent", "role", "depth")) == fields,
+                    "native receiver identity changed")
+            return Continuations(self).native(actor, action, data)
+
+    def continuation_worker(self, action, data):
+        with self.transaction(write=action == "confirm"):
+            return Continuations(self).worker(action, data)
 
     def run(self, origin, action, data):
         name, fields = self.identity(origin)
@@ -1288,8 +1305,14 @@ def main(argv=None):
         grant.add_argument("right", type=ident)
         if action == "grant":
             grant.add_argument("--scopes", required=True)
-    for action in ("prepare-local", "eligible", "inspect", "export", "reconcile", "actor", "access-ui"):
+    for action in ("prepare-local", "eligible", "inspect", "export", "reconcile", "actor", "access-ui",
+                   "continuation-native", "continuation-worker"):
         commands.add_parser(action)
+    detached = commands.add_parser("resume", help="approve one bounded reply for an exact saved receiver")
+    detached.add_argument("--session", required=True)
+    detached.add_argument("--request", type=int, required=True)
+    detached.add_argument("--max-cost", required=True, metavar="USD")
+    detached.add_argument("--max-time", type=int, required=True, metavar="SECONDS")
     args = parser.parse_args(argv)
     try:
         if args.command == "eligible":
@@ -1305,18 +1328,26 @@ def main(argv=None):
         else:
             with Network(args.db, args.project, args.knowledge, create=args.command == "enroll",
                          read_only=args.command in ("inspect", "export")) as network:
-                if args.command in ("actor", "access-ui"):
+                if args.command in ("actor", "access-ui", "continuation-native", "continuation-worker", "resume"):
                     os.environ["OMP_RU_NETWORK_DB"] = str(args.db)
                     if args.knowledge:
                         os.environ["OMP_RU_KNOWLEDGE_DB"] = str(args.knowledge)
                     else:
                         os.environ.pop("OMP_RU_KNOWLEDGE_DB", None)
+                if args.command in ("actor", "access-ui", "continuation-native", "continuation-worker"):
                     raw = sys.stdin.buffer.read(65537)
                     require(len(raw) <= 65536, "network request exceeds 64 KiB")
                     request = json.loads(raw)
-                    keys(request, "origin action data", "network command")
-                    dispatch = network.run if args.command == "actor" else network.access_ui
-                    result = dispatch(request["origin"], request["action"], request.get("data", {}))
+                    if args.command == "continuation-worker":
+                        keys(request, "action data", "worker receiver command")
+                        result = network.continuation_worker(request["action"], request.get("data", {}))
+                    else:
+                        keys(request, "origin action data", "network command")
+                        dispatch = {"actor": network.run, "access-ui": network.access_ui,
+                                    "continuation-native": network.continuation_native}[args.command]
+                        result = dispatch(request["origin"], request["action"], request.get("data", {}))
+                elif args.command == "resume":
+                    result = resume(network, args.session, args.request, args.max_cost, args.max_time)
                 elif args.command == "enroll":
                     result = network.enroll(args.project_id)
                 elif args.command == "rebind":

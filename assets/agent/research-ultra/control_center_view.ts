@@ -10,7 +10,7 @@ import type { QueueMove } from "./control_center_queue";
 
 import type { AssetPage } from "./control_center_assets";
 
-export const PAGES = ["Overview", "Team", "Usage", "Work", "Project", "Health", "Context", "Memory", "Harness", "Timeline", "Intelligence", "Communication", "Hardware", "Network", "Impact", "Queue", "Principles", "Knowledge"] as const;
+export const PAGES = ["Overview", "Team", "Usage", "Work", "Project", "Health", "Context", "Memory", "Harness", "Timeline", "Intelligence", "Communication", "Hardware", "Network", "Impact", "Queue", "Goal", "Governance", "Principles", "Knowledge"] as const;
 export type Page = (typeof PAGES)[number];
 export type Tone = "accent" | "success" | "warning" | "error" | "dim";
 export interface Row { text: string; tone?: Tone; raw?: boolean }
@@ -65,7 +65,7 @@ function bodyRows(sections: Section[], width: number, stacked = false): Span[][]
 	});
 }
 
-const keysByPage = ["1", "2", "3", "4", "5", "6", "c", "m", "h", "e", "i", "a", "g", "n", "f", "u", "9", "0"];
+const keysByPage = ["1", "2", "3", "4", "5", "6", "c", "m", "h", "e", "i", "a", "g", "n", "f", "u", "b", "w", "9", "0"];
 const queueMoves = { "[": "up", "]": "down", "{": "top", "}": "bottom" } as const;
 const pageIds = PAGES.map(name => name.toLowerCase()).join(" ");
 const facetNames = EVENT_FACETS.join(" ");
@@ -86,6 +86,7 @@ function panelText(shortcut?: string) {
 		{ text: tr("n Network · f Impact") },
 		{ text: tr("u Workstation queue · [ / ] move · { / } first / last") },
 		{ text: tr("9 Research principles · 0 Research knowledge graph · z Manage assets") },
+		{ text: tr("b Research goals · w Research Governance · z Manage") },
 		{ text: tr("↑ / ↓  Scroll · PgUp / PgDn  Page · Home / End  First / last line") },
 		{ text: tr("7 / 8  Select a project task on Work") },
 		{ text: language() === "zh-CN" ? "浏览树和对话：↑↓ 或 j/k 选择 · Enter 展开 · d 详情 · / 搜索 · t 任务 · l 时间线 · o Agent · p 对话"
@@ -130,6 +131,7 @@ interface PanelOptions {
 	changeLanguage: () => void;
 	changeQueueRank: (id: string, move: QueueMove, expected: number) => Promise<void>;
 	openWorkbench: (page: AssetPage) => void;
+	editResearch?: (page: "Goal" | "Governance", selection?: string) => void;
 	read: (page: Page, selected?: string) => Frame;
 	refresh: (page: Page, force: boolean, selected?: string, view?: ObservatoryView) => void;
 	taskIds: () => readonly string[];
@@ -551,6 +553,10 @@ export function createPanel(host: ExtensionUiHost, options: PanelOptions) {
 			const route = PAGES[page()];
 			if (!showingHelp() && chord === "z" && (route === "Principles" || route === "Knowledge")) {
 				if (key.kind === "press") options.openWorkbench(route);
+				return true;
+			}
+			if (!showingHelp() && chord === "z" && (route === "Goal" || route === "Governance") && options.editResearch) {
+				if (key.kind === "press") options.editResearch(route, browserRows[browserPosition]?.row.id);
 				return true;
 			}
 			if (!showingHelp() && PAGES[page()] === "Queue") {

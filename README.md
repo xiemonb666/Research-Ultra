@@ -32,6 +32,7 @@ Research teams, shared work, and verifiable results in native OMP.
 | **科研影响观测** | 回查一条消息或工具结果怎样进入任务，再追到独立验收与配对对照。影响等级 E1–E4 分别记录行为、下游采用、独立验收和签名对照。 [贡献观测](COLLABORATION-IMPACT.zh-CN.md#贡献记录) |
 | **有来源的知识复用** | 通过 RU-SKB 将获权的知识版本及其适用条件绑定到本地任务。恢复长程任务时可按版本取回原件和待完成的义务。 [RU-SKB](RU-SKB.zh-CN.md) |
 | **科研原则与知识图谱** | 控制中心按 `9` 查看 RPG 原则治理，按 `0` 查看 RKG 知识与关系，按 `z` 进入管理工作台。 [RPG 与 RKG 手册](RPG-RKG.zh-CN.md) |
+| **科研目标、实验策略与训练进度** | 在 `/research goal` 按策略查看开发分数、候选、卡点和证据。在 Queue 和 Work 查看当前作业尝试的进度、loss、NLL 和准确率。 [控制中心](CONTROL-CENTER.zh-CN.md#目标治理和训练) |
 
 ## 快速开始
 
@@ -40,6 +41,8 @@ Research teams, shared work, and verifiable results in native OMP.
 ### 下载、校验和安装
 
 从 Release 的 Assets 下载 `Research-Ultra-0.3.4.zip` 和 `Research-Ultra-0.3.4.zip.sha256`，把它们放在同一目录。 [v0.3.4 下载页](https://github.com/xiemonb666/Research-Ultra/releases/tag/v0.3.4)
+
+工程预发行可从 [v0.4.0-rc.9 下载页](https://github.com/xiemonb666/Research-Ultra/releases/tag/v0.4.0-rc.9) 取得。预发行的工程检查与科研效果采用判据见[发行验证](RELEASE-VALIDATION.zh-CN.md#040-rc9-工作流重构)。
 
 ```powershell
 $zip = 'Research-Ultra-0.3.4.zip'
@@ -73,6 +76,8 @@ python -B $ru launch
 | `/research network` | 已授权会话、原始消息、精确回复和跨项目委托 |
 | `/research impact` | 科研影响、观测覆盖和证据链。按 `/` 可按模块、项目或证据等级筛选 |
 | `/research work` | 共享 Todo、任务履历、本机作业和资源占用 |
+| `/research goal` | 共享目标、开发集差距、候选进度及已发布确证，按 `z` 管理 |
+| `/research governance` | 当前科研模式、行为证据和可审阅的建议，按 `z` 管理 |
 | `/research timeline` | 按任务、会话、工具或事件定位原始记录 |
 
 跨项目协作使用同一工作站、同一 OS 用户下的安装根。目标项目需有可联系的 OMP 主会话。权限不足时，接收端弹窗列出申请范围，按 `Y` 或 `N` 决定。弹窗显示满 30 秒未选择时默认同意。通过 `launch --no-network` 可关闭本次会话的协作网络。 [权限与撤回](COLLABORATION-IMPACT.zh-CN.md#启用与授权)

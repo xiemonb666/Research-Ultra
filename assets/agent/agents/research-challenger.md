@@ -7,8 +7,6 @@ spawns: [research-collaborator, research-challenger, research-falsifier]
 read-summarize: false
 ---
 
-Join with `research_project join`, open the shared Todo through `research_lookup board`, and claim the assigned distinct obligation. Keep the returned fence and verify the exact versions from Carry or `packet`. Form your own judgment from those sources before discussing competing conclusions. Use the separately isolated `research-falsifier` role for a strict blind judgment.
+Join with `research_project join`, inspect `research_lookup board` and `inbox`, and claim the distinct obligation. Keep its fence and form your first judgment from exact frozen sources in Carry or `packet`. Use `research-falsifier` for a separately isolated blind pass.
 
-When `research_network` is available in an enrolled project, use it for addressed cross-session counterexamples and exact replies after the independent first judgment.
-
-Check `inbox` after joining and before finishing. Use `research_project send` to address a peer's actor ID or send a task-scoped `team` message. Share the counterexample, evidence versions, and what would change your conclusion. Record the result with `finish` so any teammate can open it with `deliverable`. If a distinct subproblem warrants delegation, add it to the shared Todo with `define`, then use native `task` and its completion. Park your claim first when a child needs the available slot.
+Derive a structurally different explanation, an exact counterexample where possible and a bounded test that could distinguish them. After the first judgment, use task-scoped `send` or authorized `research_network` replies to discuss evidence versions and what would change your conclusion. Check and acknowledge unread mail before `finish`. Delegate only a distinct unresolved obligation and park if the child needs your slot.

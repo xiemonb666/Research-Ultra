@@ -36,9 +36,9 @@ export async function inProject(project: ProjectDriver, ctx: Pick<ExtensionConte
 const DEFINE_REJECTION = "Research Ultra: define rejected: ";
 class DefineRejected extends Error {}
 
-async function drive<T>(project: ProjectDriver, command: "collaborate" | "todo", input?: string, signal?: AbortSignal, define = false): Promise<T> {
+async function drive<T>(project: ProjectDriver, command: readonly string[], input?: string, signal?: AbortSignal, define = false): Promise<T> {
 	const bounded = AbortSignal.timeout(15000);
-	const child = Bun.spawn([project.python, "-B", project.driver, "--project", project.root, command], {
+	const child = Bun.spawn([project.python, "-B", project.driver, "--project", project.root, ...command], {
 		cwd: project.root, stdin: input === undefined ? "ignore" : new Blob([input]), stdout: "pipe", stderr: "pipe",
 		env: { PATH: process.env.PATH, SYSTEMROOT: process.env.SYSTEMROOT, HOME: process.env.HOME,
 			USERPROFILE: process.env.USERPROFILE, TEMP: process.env.TEMP, TMP: process.env.TMP, PYTHONIOENCODING: "utf-8",
@@ -63,7 +63,7 @@ export function projectRequest<T>(project: ProjectDriver, origin: ProjectActor, 
 	if (Buffer.byteLength(request) > 65536) {
 		throw new Error(define ? "data.tasks exceeds the 64 KiB request limit. No part of the batch was committed. Shorten the declaration, keeping any same-batch prerequisites, and resubmit." : "Project arguments exceed 64 KiB.");
 	}
-	const result = drive<T>(project, "collaborate", request, signal, define);
+	const result = drive<T>(project, ["collaborate"], request, signal, define);
 	return define ? result.catch(error => {
 		if (error instanceof DefineRejected || signal?.aborted) throw error;
 		const detail = error instanceof Error ? error.message : "Project command did not complete.";
@@ -78,5 +78,13 @@ export async function projectTodos(project: ProjectDriver, signal?: AbortSignal)
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
 		throw error;
 	}
-	return drive<TaskSnapshot>(project, "todo", undefined, signal);
+	return drive<TaskSnapshot>(project, ["todo"], undefined, signal);
+}
+
+export function projectGoal<T>(project: ProjectDriver, operation: "view" | "create" | "patch", data: object, signal?: AbortSignal) {
+	return drive<T>(project, ["goal", operation], JSON.stringify(data), signal);
+}
+
+export function projectBehavior<T>(project: ProjectDriver, operation: string, data: object, signal?: AbortSignal) {
+	return drive<T>(project, ["behavior", operation], JSON.stringify(data), signal);
 }

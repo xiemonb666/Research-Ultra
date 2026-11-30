@@ -63,6 +63,33 @@ class AssetContract(TestCase):
     def approve(self, draft):
         return self.call("rpg", "approve", {"id": draft["id"], "expected": draft["head"], "version": draft["version"], "reason": "Explicit approval"})
 
+    def test_prompt_policy_and_terminal_counts_share_scoped_authority(self):
+        with patch("research_principles.wall", return_value=100) as clock:
+            policy = self.call("common", "policy", agent=True)
+            self.assertEqual((policy["policy"]["principles"], policy["policy"]["conflicts"], policy["checked_at"]), ([], [], 100))
+            draft = self.propose("timed", starts_at=110, expires_at=120, effect={"key": "data.control", "value": True})
+            status = self.call("common", "principle_status", agent=True)
+            self.assertEqual((status["effective_count"], status["pending_count"], status["project_label"]), (0, 1, "alpha"))
+            outside = self.call("common", "principle_status", project="outside", agent=True)
+            self.assertEqual((outside["effective_count"], outside["pending_count"]), (0, 0))
+            active = self.approve(draft)
+            policy = self.call("common", "policy", agent=True)["policy"]
+            self.assertEqual((policy["principles"], policy["recheck_at"]), ([], 110))
+            clock.return_value = 111
+            with Network(self.registry, self.projects["alpha"]) as network:
+                network.grant("alpha", "beta", {"governance"})
+            self.propose("cross-project-draft", "project", projects=["beta"])
+            local = self.approve(self.propose("mixed", "project", projects=["beta"], effect={"key": "data.control", "value": False}))
+            status = self.call("common", "principle_status", project="beta", agent=True)
+            self.assertEqual((status["effective_count"], status["pending_count"], status["blocked"], status["recheck_at"]), (2, 1, True, 120))
+            self.assertEqual({tuple(pin) for pin in status["pins"]}, {("timed", active["version"]), ("mixed", local["version"])})
+            with Network(self.registry, self.projects["alpha"]) as network:
+                network.grant("alpha", "beta", set(), revoke=True)
+            self.assertEqual(self.call("common", "principle_status", project="beta", agent=True)["pending_count"], 0)
+            self.assertEqual(self.call("common", "policy", project="beta", agent=True)["policy"]["pins"], [["timed", active["version"]]])
+            clock.return_value = 120
+            self.assertEqual(self.call("common", "policy", agent=True)["policy"]["principles"], [])
+
     def test_proposal_idempotency_scope_and_stale_revision(self):
         draft = self.propose("paired")
         self.assertEqual(self.propose("paired")["state"], "already_applied")
@@ -151,12 +178,13 @@ class AssetContract(TestCase):
             result = Scheduler(tasks, self.root / "owner.json", "critical", 0, ["frozen-task"]).run()
             self.assertEqual(result["states"], {"frozen-task": "failed"})
             seq = tasks.db.execute("SELECT seq FROM events WHERE task='frozen-task' AND name='failed'").fetchone()[0]
-            pending = self.call("common", "boundary", {"maintain": True}, agent=True)["maintenance"]["items"]
+            self.call("common", "maintenance_catch_up", agent=True)
+            pending = self.call("common", "maintenance", agent=True)["items"]
             event = next(row for row in pending if row["event"] == seq)
             draft = self.call("rkg", "get", {"id": event["draft"]}, agent=True)
             self.assertEqual((draft["kind"], draft["status"], draft["visibility"]), ("experiment_result", "draft", "private"))
             self.assertIn("recorded failed", draft["summary"])
-            self.call("common", "boundary", {"maintain": True}, agent=True)
+            self.call("common", "maintenance_catch_up", agent=True)
             self.assertEqual(len(self.call("rkg", "search", {"kind": "experiment_result"})["records"]), 1)
             acknowledgement = self.call("common", "maintenance_resolve", {"event": seq, "node": draft["id"]}, agent=True, key="record-fault")
             self.assertEqual(acknowledgement["resolution"]["node"], draft["id"])
@@ -166,7 +194,8 @@ class AssetContract(TestCase):
             tasks.approve(["success-proof"])
             run = Scheduler(tasks, self.root / "owner.json", "critical", 0, ["success-proof"]).run()
             self.assertEqual(run["states"], {"success-proof": "succeeded"})
-            maintenance = self.call("common", "boundary", {"maintain": True}, agent=True)["maintenance"]["items"]
+            self.call("common", "maintenance_catch_up", agent=True)
+            maintenance = self.call("common", "maintenance", agent=True)["items"]
             success = next(row for row in maintenance if row["task"] == "success-proof" and row["kind"] == "succeeded")
             record = self.call("rkg", "get", {"id": success["draft"]}, agent=True)
             self.assertIn(proof_protocol["protocol"], record["body"])

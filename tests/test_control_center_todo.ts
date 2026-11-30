@@ -1,8 +1,10 @@
 import { beforeEach, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { setLanguage } from "../assets/agent/research-ultra/control_center_i18n";
 import type { TaskSnapshot } from "../assets/agent/research-ultra/control_center_tasks";
 import { todoView, type TodoNode, type TodoOwnerInfo } from "../assets/agent/research-ultra/control_center_todo";
-import { parseBranchPlan, planBrowser, planHud, unifiedPlan } from "../assets/agent/research-ultra/shared_todo_plan";
+import { EMPTY_PLAN, explicitTodoTarget, parseBranchPlan, planBrowser, planHud, selectTodoRoot, sharedTodoTarget,
+	unifiedPlan, withTodoRoot } from "../assets/agent/research-ultra/shared_todo_plan";
 
 beforeEach(() => setLanguage("en"));
 const traceAgent = "a".repeat(24), studyAgent = "b".repeat(24);
@@ -55,7 +57,8 @@ test("five-level project tree counts each obligation once and reports the exact 
 	expect(tree.nodes.get("approved")?.owner?.id).toBe(studyAgent);
 	expect(tree.active).toBe("study");
 	expect(tree.summary).toEqual({ total: 8, owners: 2, counts: {
-		running: 1, blocked: 1, claimed: 1, assigned: 1, waiting: 1, delivered: 1, verified: 1, cancelled: 1, other: 0,
+		running: 1, blocked: 1, claimed: 1, owner_unknown: 0, assigned: 1, ready: 1, parked: 0,
+		waiting: 0, delivered: 1, verified: 1, cancelled: 1, other: 0,
 	} });
 	expect(tree.nodes.get("project")?.counts).toEqual(tree.summary.counts);
 	expect(snapshot.tasks[0]?.id).toBe("study");
@@ -73,12 +76,15 @@ test("focus includes deep scoped work and exact dependency links without merging
 	const panel = planBrowser(plan, "study", [], [], (name, index) => `${index}. ${name}`);
 	expect(panel.rows.filter(row => row.task === "study")).toHaveLength(1);
 	expect(panel.rows.find(row => row.id === "task:study")).toMatchObject({ parent: "task:replication", agent: studyAgent });
-	expect(panel.rows.find(row => row.id === "task:trace")?.parent).toBe("local-phase:0");
+	expect(panel.rows.find(row => row.id === "task:trace")?.parent).toBe("linked:Verification");
+	expect(panel.rows.find(row => row.id === "local-phase:0")?.parent).toBe("legacy-checklist");
+	expect(panel.rows.find(row => row.id === "legacy-checklist")).toMatchObject({ parent: "history", initialOpen: false });
 	expect(panel.rows.find(row => row.id === "task:same-title")?.parent).toStartWith("history:");
 	expect(panel.rows.find(row => row.id.startsWith("dependency:study:previous-control"))).toMatchObject({ parent: "task:study", task: "previous-control" });
 	expect(plan.historyCount).toBe(2);
 	expect(panel.rows.find(row => row.id === "task:study")?.label).toContain(title);
-	expect(plan.done).toBe(4);
+	expect(plan.done).toBe(3);
+	expect(plan.total).toBe(8);
 	expect(parseBranchPlan({ root: "project", placements: [{ task: "trace" }, { task: "trace" }] })).toBeUndefined();
 });
 
@@ -86,10 +92,13 @@ test("Todo attribution distinguishes local steps, shared roles and execution evi
 	const { snapshot, owners } = fixture();
 	snapshot.tasks.push(
 		task("runner", 11, { kind: "simulation", parent: "design", state: "running", started: 11 }),
-		task("queue", 12, { kind: "command", parent: "design" }),
+		task("queue", 12, { kind: "command", parent: "design", ready: 12 }),
 		task("adopted", 13, { kind: "simulation", parent: "design", state: "external", reference: "native-17" }),
 		task("unknown", 14, { kind: "simulation", parent: "design", state: "failed", creator: traceAgent }),
 		task("lost-claim", 15, { parent: "design", state: "claimed", owner: null, creator: traceAgent }),
+		task("parked", 16, { parent: "design", parked: 3 }),
+		task("remote-claim", 17, { parent: "design", state: "claimed", owner: studyAgent }),
+		task("blocked-claim", 18, { parent: "design", state: "claimed", owner: traceAgent, blocked: "evidence: revoked" }),
 	);
 	snapshot.collaboration!.assignments.push({ task: "lost-claim", owner: studyAgent, fence: 1 });
 	snapshot.tasks.find(t => t.id === "runner")!.deps = [{ task: "approved", require: "acceptance" }];
@@ -99,19 +108,23 @@ test("Todo attribution distinguishes local steps, shared roles and execution evi
 	const row = (id: string) => rows.find(item => item.id === id)!;
 	expect(row("local:0:0").label).toContain("[current session · no shared claim]");
 	expect(row("local:0:0").agent).toBeUndefined();
-	expect(row("task:trace").label).toContain("[claimed by 0-Trace]");
-	expect(row("task:offered").label).toContain("[assigned to 0-Trace]");
-	expect(row("task:approved").label).toContain("[finished by 1-Study]");
-	expect(row("dependency:runner:approved:acceptance:").label).toContain("[finished by 1-Study]");
+	expect(row("task:trace").label).toContain("[claimed by 0-Trace · Claimed]");
+	expect(row("task:offered").label).toContain("[assigned to 0-Trace · Offered · unclaimed]");
+	expect(row("task:approved").label).toContain("[finished by 1-Study · Independently accepted]");
+	expect(row("dependency:runner:approved:acceptance:").label).toContain("[finished by 1-Study · Independently accepted]");
 	expect(row("task:design").detail![0]!.rows.some(r => r.text.startsWith("Attribution"))).toBe(false);
-	expect(row("task:waiting").label).toContain("[unclaimed]");
-	expect(row("task:runner").label).toContain("[scheduler-managed]");
-	expect(row("task:queue").label).toContain("[awaiting queue]");
-	expect(row("task:adopted").label).toContain("[native adopted · native-17]");
-	for (const id of ["task:unknown", "task:lost-claim"]) {
-		expect(row(id).label).toContain("[attribution unavailable]");
-		expect(row(id).agent).toBeUndefined();
-	}
+	expect(row("task:waiting").label).toContain("[Can claim]");
+	expect(row("task:runner").label).toContain("[Computing · scheduler-managed]");
+	expect(row("task:queue").label).toContain("[Ready for scheduler · awaiting queue]");
+	expect(row("task:queue").detail?.[0]?.rows.some(r => r.text === "Scheduler ready at: 1970-01-01T00:00:12.000Z")).toBe(true);
+	expect(row("task:adopted").label).toContain("[Computing · native adopted · native-17]");
+	expect(row("task:parked").label).toContain("[Checkpoint parked]");
+	expect(row("task:remote-claim").label).toContain("[claimed by 1-Study · Claim held · owner status unknown]");
+	expect(row("task:blocked-claim")).toMatchObject({ agent: traceAgent, subtitle: "evidence: revoked" });
+	expect(row("task:blocked-claim").label).toContain("[claimed by 0-Trace · Blocked]");
+	expect(row("task:unknown").label).toContain("[attribution unavailable]");
+	expect(row("task:lost-claim").label).toContain("[Claim held · owner status unknown]");
+	expect(row("task:lost-claim").agent).toBeUndefined();
 	const native = unifiedPlan(local, undefined, "session", { placements: [] });
 	const layout = { measure: Bun.stringWidth, truncate: (s: string, w: number) => s.slice(0, w), wrap: (s: string) => [s] };
 	expect(planHud(native, 120, 14, false, false, layout, name => name)[0]?.text).toContain("[current session · no shared claim]");
@@ -147,7 +160,7 @@ test("legacy claims, gate blockers and review marks remain distinct", () => {
 	const tree = todoView(legacy)!;
 	expect(tree.active).toBeUndefined();
 	expect(tree.nodes.get("pending")?.state).toBe("waiting");
-	expect(tree.nodes.get("claim")?.owner?.id).toBe(traceAgent);
+	expect(tree.nodes.get("claim")).toMatchObject({ state: "owner_unknown", owner: { id: traceAgent }, claimFence: 2 });
 	expect(tree.nodes.get("blocked")?.state).toBe("blocked");
 	expect(tree.nodes.get("noted")).toMatchObject({ state: "delivered", total: 2 });
 	expect(tree.nodes.get("verified")?.state).toBe("verified");
@@ -169,5 +182,64 @@ test("cycle and orphan recovery preserve tasks while the edit surface stays boun
 	const layout = { measure: Bun.stringWidth, truncate: (value: string, width: number) => value.slice(0, width), wrap: (value: string) => [value] };
 	const rows = planHud(plan, 60, 20, true, false, layout, name => name);
 	expect(rows.length).toBeLessThanOrEqual(14);
-	expect(rows.at(-1)?.text).toContain("History and parallel work");
+	expect(rows.some(row => row.text.includes("History and parallel work"))).toBe(false);
+	expect(planBrowser(plan, undefined, [], [], name => name).rows.find(row => row.id === "history")).toBeDefined();
+});
+
+test("auto display and append resolve the same owned plan even when the ledger default is another root", () => {
+	const session = "session-a";
+	const fallback = `todo-plan-${createHash("sha256").update(JSON.stringify(["default", session])).digest("hex").slice(0, 32)}`;
+	const snapshot = publication([
+		task("plan-a", 1, { group: true, creator_root: session }),
+		task("open-claim", 2, { parent: "plan-a", state: "claimed", owner: traceAgent }),
+		task(fallback, 3, { group: true, creator_root: session }),
+		task("default-item", 4, { parent: fallback }),
+		task("foreign-plan", 5, { group: true, creator_root: "session-b" }),
+		task("foreign-claim", 6, { parent: "foreign-plan", state: "claimed", owner: studyAgent }),
+		task("background-job", 7, { kind: "simulation", state: "running", started: 11 }),
+	]);
+	const view = todoView(snapshot)!;
+	const local = [{ name: "Old work", tasks: [{ content: "Branch-only checklist", status: "in_progress" as const }] }];
+	const display = unifiedPlan(local, view, session, EMPTY_PLAN);
+	expect(display).toMatchObject({ root: "plan-a", total: 1, done: 0 });
+	expect(selectTodoRoot(view, session, EMPTY_PLAN)).toBe(display.root!);
+	expect(selectTodoRoot(view, "session-b", EMPTY_PLAN)).toBe("foreign-plan");
+	expect(selectTodoRoot(view, "new-session", EMPTY_PLAN)).toBeUndefined();
+	expect(selectTodoRoot(undefined, session, EMPTY_PLAN)).toBeUndefined();
+	const next = todoView(publication(snapshot.tasks.map(row => row.id === "open-claim" ? { ...row, state: "succeeded" } : row)))!;
+	expect(selectTodoRoot(next, session, EMPTY_PLAN)).toBe(fallback);
+	expect(selectTodoRoot(next, session, withTodoRoot(EMPTY_PLAN, display.root))).toBe("plan-a");
+	const layout = { measure: Bun.stringWidth, truncate: (value: string, width: number) => value.slice(0, width), wrap: (value: string) => [value] };
+	const hud = planHud(display, 120, 30, true, false, layout, name => name).map(row => row.text).join("\n");
+	expect(hud).toContain("open-claim");
+	for (const text of ["default-item", "foreign-claim", "background-job", "Branch-only checklist"]) expect(hud).not.toContain(text);
+	const rows = planBrowser(display, undefined, [], [], name => name).rows;
+	expect(rows.find(row => row.id === "background")?.parent).toBe("history");
+	expect(rows.find(row => row.id === "legacy-checklist")?.label).toBe("Legacy local checklist (this branch only)");
+});
+
+test("switching plan roots retains exact explicit bindings without enrolling the old branch", () => {
+	const view = todoView(publication([
+		task("plan-a", 1, { group: true, creator_root: "session" }), task("plan-b", 2, { group: true, creator_root: "session" }),
+		task("reference", 3, { title, creator_root: "someone-else" }),
+	]))!;
+	const original = parseBranchPlan({ root: "plan-a", placements: [{ task: "reference", phase: "Verification" }] })!;
+	const other = withTodoRoot(original, "plan-b");
+	expect(unifiedPlan([], view, "session", other).stages.map(row => row.id)).toEqual(["task:plan-b"]);
+	const again = unifiedPlan([], view, "session", withTodoRoot(other, "plan-a"));
+	expect(again.stages.map(row => row.id)).toEqual(["task:plan-a", "linked:Verification"]);
+	expect(parseBranchPlan(other)?.placements).toEqual([{ task: "reference", phase: "Verification", plan: "plan-a" }]);
+});
+
+test("a shared ID and local checklist item with the same selector require an explicit source", () => {
+	const local = [{ name: "Legacy", tasks: [{ content: "same", status: "pending" as const }] }];
+	const shared = { same: true, "only-shared": true };
+	const has = (id: string) => Object.hasOwn(shared, id);
+	expect(() => sharedTodoTarget(["same"], local, has, false)).toThrow("also names a local checklist item");
+	expect(sharedTodoTarget(["@same"], local, has, true)).toBe("same");
+	expect(sharedTodoTarget(["same"], local, () => false, false)).toBeUndefined();
+	expect(sharedTodoTarget(["only-shared"], local, has, false)).toBe("only-shared");
+	expect(explicitTodoTarget(["same", " '@only-shared' "])).toBe(true);
+	expect(explicitTodoTarget("Review @alice's evidence")).toBe(false);
+	expect(() => sharedTodoTarget(["@same", "local step"], local, has, true)).toThrow("Use one shared task ID");
 });

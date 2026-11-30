@@ -14,6 +14,7 @@ import { queueBrowser } from "../assets/agent/research-ultra/control_center_queu
 import { eventText, readLanguage, saveLanguage, setLanguage, term, tr } from "../assets/agent/research-ultra/control_center_i18n";
 import { linkedProjects, projectScope } from "../assets/agent/research-ultra/control_center_scope";
 import { mechanismBrowser } from "../assets/agent/research-ultra/control_center_mechanisms";
+import { goalBrowser, type Goal } from "../assets/agent/research-ultra/control_center_goals";
 import type { PanelBrowser } from "../assets/agent/research-ultra/control_center_panels";
 
 const now = Date.UTC(2026, 0, 8, 0, 0, 30);
@@ -25,6 +26,50 @@ function privateFile(name: string) {
 	dirs.push(dir);
 	return join(dir, name);
 }
+
+test("goal modes expose scoped actions and evidence without inflating the candidate count", () => {
+	const score = { candidate: "mixed", experiment: "probe", task: "probe-task", correct: 8, total: 10,
+		accuracy: "4/5", acceptance: "a".repeat(64), artifact: "results/measure.json", sha256: "b".repeat(64) };
+	const empty = { registered: 0, queued: 0, running: 0, succeeded: 0, awaitingReview: 0, accepted: 0, scored: 0, blocked: 0, failed: 0 };
+	const goal: Goal = { id: "quality", revision: 2, activeRevision: 2, title: "Improve accuracy", target: "9/10",
+		protocol: { metric: "accuracy", cohort: "c".repeat(64) }, development: { best: score }, proposals: [], notes: [], breakthroughs: [], reveals: [],
+		candidates: [
+			{ id: "mixed", title: "Mixed candidate", best: score, blockers: [],
+				funnel: { ...empty, registered: 4, queued: 2, succeeded: 2, awaitingReview: 1, accepted: 1, scored: 1, blocked: 3 },
+				experiments: [
+					{ id: "probe", mode: "exploration", task: "probe-task", revision: 1, status: "scored", blocker: null, score },
+					{ id: "legacy", mode: "investigation", task: "legacy-task", revision: 1, status: "awaiting_scientific_review", blocker: "awaiting scientific review" },
+					{ id: "formal", mode: "investigation", task: "formal-task", revision: 2, status: "awaiting_approval", blocker: "awaiting task approval" },
+					{ id: "confirm", mode: "confirmation", task: "confirm-task", revision: 2, status: "blocked", blocker: "acceptance: legacy-task not signed or revoked" },
+				] },
+			{ id: "draft", title: "Draft candidate", nextAction: "Register public plan", blockers: [], funnel: empty, experiments: [],
+				pendingTrain: { owner: "lead", nextAction: "Register public plan" } },
+		] };
+	const root = "goal:quality";
+	const rows = goalBrowser({ state: "ready", value: { goals: [goal] } }).rows;
+	const row = (id: string) => rows.find(item => item.id === id);
+	const detail = (id: string) => row(id)?.detail?.flatMap(section => section.rows.map(item => item.text));
+	expect(rows.filter(item => item.parent === root).map(item => item.label)).toEqual([
+		"Exploration", "Investigation", "Confirmation", "Pending registration",
+	]);
+	expect(row(root)?.subtitle).toContain("in validation 2 / 2");
+	const exploratory = `${root}:mode:exploration:candidate:mixed`;
+	const investigation = `${root}:mode:investigation:candidate:mixed`;
+	const confirmation = `${root}:mode:confirmation:candidate:mixed`;
+	expect(row(exploratory)?.task).toBe("probe-task");
+	expect(detail(`${exploratory}:experiment:probe`)).toContain(`Artifact: ${score.artifact} · SHA-256 ${score.sha256}`);
+	expect(detail(`${exploratory}:experiment:probe`)).toContain("Frozen goal: quality@1");
+	expect(row(`${root}:mode:investigation`)?.subtitle).toBe("Candidates: 1 · Experiments: 2");
+	expect(rows.filter(item => item.parent === investigation).map(item => item.task)).toEqual(["legacy-task", "formal-task"]);
+	expect(row(investigation)?.task).toBe("legacy-task");
+	expect(detail(investigation)).toContain("Next: Record an independent scientific review");
+	expect(detail(confirmation)).toContain("Status: Blocked");
+	expect(detail(confirmation)).toContain("Blocker: acceptance: legacy-task not signed or revoked · confirm-task");
+	expect(detail(confirmation)).toContain("Next: Open the task and resolve the blocker");
+	expect(row(`${confirmation}:experiment:confirm`)).toMatchObject({ parent: confirmation, task: "confirm-task" });
+	expect(detail(`${confirmation}:experiment:confirm`)).toContain("Frozen goal: quality@2");
+	expect(detail(`${root}:pending:candidate:draft`)).toContain("Next: Register public plan");
+});
 
 test("usage uses whole prompt denominator and omits missing latency and pricing", () => {
 	const [sol, astra] = usageSummary([

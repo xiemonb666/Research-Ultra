@@ -21,7 +21,7 @@ import { block as section, indexSections, observedRows, sourceState } from "./co
 import type { DiskKind, DiskRequest } from "./control_center_worker";
 import { createPanel, PAGES, textNode, type Frame, type Page, type Section } from "./control_center_view";
 import { collaborationSections, taskBadge, taskSections, type TaskSnapshot } from "./control_center_tasks";
-import { queueBrowser, type QueueMove, type QueueSnapshot } from "./control_center_queue";
+import { queueBrowser, withLiveTelemetry, type QueueMove, type QueueSnapshot } from "./control_center_queue";
 import { createAssetPanel, openAssetWorkbench } from "./control_center_assets";
 import { launchWave } from "./control_center_wave";
 import { gpuSection, readGpu, type GpuRead } from "./control_center_gpu";
@@ -36,6 +36,8 @@ import { organizationBrowser, type OrganizationAgent } from "./control_center_or
 import type { PanelBrowser } from "./control_center_panels";
 import { connectTodoDock, installTodoDockPort } from "./shared_todo_dock";
 import { EMPTY_PLAN, planBrowser, unifiedPlan, type UnifiedPlan } from "./shared_todo_plan";
+import { editGoal, goalBrowser, goalHeadline, type GoalView } from "./control_center_goals";
+import { behaviorBrowser, editBehavior, type BehaviorView } from "./control_center_governance";
 
 const NS = "research-ultra.center";
 const SHORTCUT = "alt+x";
@@ -65,7 +67,7 @@ const age = (value: number, now: number) => {
 const spark = (values: readonly number[]) => values.length ? values.map(n => SPARK[Math.min(7, Math.max(0, Math.round(n * 7)))]).join("") : UNKNOWN;
 const known = (label: string | undefined, choices: Readonly<Record<string, boolean>>) => label && Object.hasOwn(choices, label) ? label : UNKNOWN;
 type History = { rows: DailyRow[]; endDay: number; capped: boolean };
-type DiskData = History | RequestIndex | LabEvidence | OperationalEvidence | ProjectEvidence | MemoryEvidence | EventSlice | TaskSnapshot | ProjectScope | LinkedProjects | ResearchEvidence | QueueSnapshot;
+type DiskData = History | RequestIndex | LabEvidence | OperationalEvidence | ProjectEvidence | MemoryEvidence | EventSlice | TaskSnapshot | ProjectScope | LinkedProjects | ResearchEvidence | QueueSnapshot | GoalView | BehaviorView;
 type DiskValue = Source<DiskData> | { state: "same" };
 type ReadDisk = (kind: DiskKind, path: string, now: number, done: (value: DiskValue) => void, scope?: string, rootFile?: string, session?: string) => void;
 interface ReadSlot<T> { at: number; pending: boolean; path?: string; value?: Source<T> }
@@ -148,6 +150,8 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 	const history: ReadSlot<History> = { at: 0, pending: false };
 	const requests: ReadSlot<RequestIndex> = { at: 0, pending: false };
 	const workstation: ReadSlot<QueueSnapshot> = { at: 0, pending: false };
+	const goals: ReadSlot<GoalView> = { at: 0, pending: false };
+	const behavior: ReadSlot<BehaviorView> = { at: 0, pending: false };
 	const queuePath = resolve(homedir(), ".research-ultra-workstation", "queue-v1.sqlite");
 	const lab: ReadSlot<LabEvidence> = { at: 0, pending: false };
 	const operations: ReadSlot<OperationalEvidence> = { at: 0, pending: false };
@@ -216,6 +220,11 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 			observatory.refresh(view, force, now);
 			if (page === "Network" || page === "Impact") return;
 			if (page === "Principles" || page === "Knowledge") { assets.refresh(page, force, now); return; }
+			const root = scope()?.root;
+			const ledgerPath = root ? resolve(root, ".ru-tasks", "state.sqlite") : undefined;
+			if (page === "Overview" || page === "Goal") load(goals, "goals", ledgerPath, now, true);
+			if (page === "Governance") load(behavior, "behavior", ledgerPath, now, true, undefined, undefined, id);
+			if (page === "Goal" || page === "Governance") return;
 			if (page !== "Hardware" && page !== "Work" && page !== "Health" && page !== "Queue") {
 				const leaf = ctx.sessionManager.getLeafId();
 				if (!branch.value || leaf !== branch.leaf) {
@@ -233,9 +242,8 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 				}
 			}
 			if (page === "Work" || page === "Hardware" || page === "Queue") hardware.sample();
-			if (page === "Queue") load(workstation, "queue", queuePath, now, true);
+			if (page === "Work" || page === "Queue") load(workstation, "queue", queuePath, now, true);
 			if (page === "Usage") load(history, "history", useDb, now, force);
-			const root = scope()?.root;
 			if (["Overview", "Team", "Usage", "Timeline", "Intelligence"].includes(page)) load(requests, "requests", useDb, now, force, projectDir, rootFile);
 			if (["Project", "Harness", "Timeline"].includes(page)) {
 				load(lab, "lab", root, now, force, process.env.OMP_RU_LAB_STATE);
@@ -522,7 +530,7 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 		const advisors = owner?.getAdvisorStatusOverview()?.advisors;
 		const jobs = ctx.getAsyncJobSnapshot();
 		const live = usage.snapshot(now);
-		return [section(tr("Session"), [
+		return [goalHeadline(goals.value), section(tr("Session"), [
 			tr`Project tasks: ${taskBadge(tasks())}`,
 			{ text: `${name} / ${term(effort)}   ·   ${tr(ctx.isIdle() ? "Idle" : "Working")}${ctx.hasPendingMessages() ? tr("  ·  follow-up queued") : ""}`, tone: "success" },
 			tr`Sol ${live[0].recorded} · Astra ${live[1].recorded} settled model observations`,
@@ -554,6 +562,10 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 		const now = Date.now();
 		if (page === "Queue") return { note: tr`LOCAL · ${new Date(sampledAt).toLocaleTimeString("en-GB", { hour12: false })}`,
 			sections: [], browser: queueBrowser(workstation.value, now, hostSection(), gpu.value) };
+		if (page === "Goal") return { note: tr`LOCAL · ${new Date(sampledAt).toLocaleTimeString("en-GB", { hour12: false })}`,
+			sections: [], browser: goalBrowser(goals.value) };
+		if (page === "Governance") return { note: tr`LOCAL · ${new Date(sampledAt).toLocaleTimeString("en-GB", { hour12: false })}`,
+			sections: [], browser: behaviorBrowser(behavior.value) };
 		const started = performance.now();
 		const scoped = scope();
 		const researchValue = research.value?.state === "ready" ? research.value.value : undefined;
@@ -566,12 +578,12 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 			const [jobs, host] = workSections(now);
 			const current = plan();
 			const focus = selected ?? current.active?.shared?.task.id;
-			const snapshot = tasks();
+			const snapshot = withLiveTelemetry(tasks(), workstation.value?.state === "ready" ? workstation.value.value : undefined, scoped?.root, now);
 			const [queue, ...details] = taskSections(snapshot, focus, now);
 			const revision = snapshot?.tasks.find(row => row.id === focus)?.revision;
 			const taskDetails = [...taskResearchSections(researchValue, focus), ...observatory.delegates(focus, revision),
 				...details, gpuSection(gpu.value, now), host];
-			if (current.stages.length || snapshot?.collaboration && (current.history.length || current.background)) {
+			if (current.stages.length || current.legacy || current.missing.length || snapshot?.collaboration && (current.history.length || current.background)) {
 				browser = planBrowser(current, focus, taskDetails, [jobs], formatPhaseDisplayName);
 				sections = [];
 			} else sections = [jobs, queue, ...taskDetails];
@@ -716,6 +728,7 @@ export default function controlCenter(pi: ExtensionAPI) {
 			if (overlay || lifetime.signal.aborted) return;
 			const view = new AbortController();
 			overlay = view;
+			let editor: { page: "Goal" | "Governance"; selection?: string } | undefined;
 			const unavailable = () => {
 				view.abort();
 				ctx.ui.notify(tr("Research Ultra control center is unavailable."), "warning");
@@ -732,6 +745,7 @@ export default function controlCenter(pi: ExtensionAPI) {
 						changeLanguage: () => { selectLanguage(language() === "en" ? "zh-CN" : "en", ctx); },
 						changeQueueRank: (job, move, expected) => changeRank("move", job, move, expected),
 						openWorkbench: page => { void openAssetWorkbench(ctx, page, lifetime.signal); },
+						editResearch: (page, selection) => { editor = { page, selection }; done(undefined); },
 					});
 					sampleDashboard = panel.sample;
 					queueMicrotask(panel.sample);
@@ -743,6 +757,11 @@ export default function controlCenter(pi: ExtensionAPI) {
 				view.abort();
 				sampleDashboard = undefined;
 				overlay = undefined;
+			}
+			if (editor && !lifetime.signal.aborted) {
+				const edit = editor.page === "Goal" ? editGoal : editBehavior;
+				await edit(ctx, lifetime.signal, editor.selection);
+				void open(editor.page);
 			}
 		}
 		ctx.ui.setWidget(NS, () => collapsed);
@@ -802,7 +821,7 @@ export default function controlCenter(pi: ExtensionAPI) {
 						const owners = taskOwners(ctx, existing);
 						if ([...current.nodes.values()].some(node => node.owner && owners.get(node.owner.id)?.status !== node.owner.status)) sharedTodo.set(todoView(existing, owners));
 					}
-				} else if (value.state === "unset") { tasks.set(undefined); sharedTodo.set(undefined); }
+				} else { tasks.set(undefined); sharedTodo.set(undefined); }
 			});
 		};
 		const timer = setInterval(tick, TICK_MS);
@@ -812,6 +831,8 @@ export default function controlCenter(pi: ExtensionAPI) {
 			if (name === "close") { overlay?.abort(); return; }
 			if (name === "help") { void open("Overview", true); return; }
 			if (name === "rpg" || name === "rkg") { void open(name === "rpg" ? "Principles" : "Knowledge"); return; }
+			if (name === "goal edit") { if (!overlay) void editGoal(ctx, lifetime.signal).then(() => open("Goal")); return; }
+			if (name === "governance edit") { if (!overlay) void editBehavior(ctx, lifetime.signal).then(() => open("Governance")); return; }
 			if (name === "rpg manage" || name === "rkg manage") {
 				void openAssetWorkbench(ctx, name.startsWith("rpg") ? "Principles" : "Knowledge", lifetime.signal);
 				return;

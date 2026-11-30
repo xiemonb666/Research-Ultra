@@ -192,7 +192,8 @@ def normalize(raw, caps):
     profile = raw.get("profile")
     require(profile is None or isinstance(profile, str) and KEY.fullmatch(profile), "invalid measured workload profile")
     telemetry = raw.get("telemetry", "stdout")
-    require(telemetry in ("stdout", "events", "none"), "unknown telemetry source")
+    require(telemetry in ("stdout", "events", "training", "none"), "unknown telemetry source")
+    require(telemetry != "training" or argv is not None, "training telemetry requires a managed executable task")
     return {"id": task_id, "title": title, "kind": kind, "argv": argv, "exe_sha256": sha256(exe) if exe else None,
             "cwd": relative(raw.get("cwd", "."), root=True), "timeout": bounded_int(raw.get("timeout", 3600), 1, 604800, "timeout"),
             "resources": r, "gpu": gpu, "deps": normalized, "parent": ident(raw["parent"]) if "parent" in raw else None,

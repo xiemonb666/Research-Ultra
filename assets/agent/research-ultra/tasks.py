@@ -158,11 +158,13 @@ class Attempt:
                 require(folder.resolve() == folder, "attempt log path is redirected")
                 source = spec["telemetry"]
                 events = Events(folder / ("stdout.log" if source == "stdout" else "events.jsonl") if source != "none" else None,
-                                source == "stdout")
+                                source == "stdout", training=source == "training")
                 env = safe_env()
                 gpu = self.allocation["gpus"]
                 env.update(CUDA_VISIBLE_DEVICES=",".join("GPU-" + g[4:] for g in gpu), RU_TASK_ID=self.name,
                            RU_TASK_EVENTS=str(folder / "events.jsonl"), PYTHONIOENCODING="utf-8")
+                if source == "training":
+                    env["PYTHONPATH"] = str(Path(__file__).resolve().parent)
                 frame = None
                 if self.gpu_gate is not None:
                     frame, allowed = self.gpu_gate()
@@ -288,7 +290,8 @@ def view(store, *, host=None, gpu_frame=None, attempts=None, chain=None, now=Non
     job_rows = []
     for name, row in rows.items():
         spec, result = row["spec"], row["result"] or {}
-        live = attempts[name].snapshot() if attempts and name in attempts else {}
+        attempt = attempts.get(name) if attempts else None
+        live = attempt.snapshot() if attempt and row["started"] is not None and attempt.started == row["started"] else {}
         logs = store.base / "runs" / name
         extra = project.project_task(row, rows, gates, metadata.get(name, {}), protocols.get(name)) if project else {}
         if roots:
@@ -320,7 +323,9 @@ def view(store, *, host=None, gpu_frame=None, attempts=None, chain=None, now=Non
                                           and (name, kind) in gates and not gate_reason(
                                               store.project, row, {"task": name, "require": kind}, gates)],
                          "checkpoint": spec["checkpoint"] if spec["checkpoint"] in result.get("artifacts", {}) else None,
-                         "usage": live.get("usage") or result.get("usage"), "telemetry": live.get("telemetry") or result.get("telemetry"),
+                         "usage": live.get("usage") if row["state"] == "running" else result.get("usage"),
+                         "telemetry": live.get("telemetry") if row["state"] == "running" else result.get("telemetry"),
+                         "telemetry_source": spec["telemetry"],
                          **extra})
     observation = store.setting("observation") or {}
     if host is not None:
@@ -876,6 +881,12 @@ def cli():
     priority.add_argument("value", type=int)
     sub.add_parser("todo", help="read the current project ledger and full participant roster")
     sub.add_parser("collaborate", help="invoke the normal project tool bridge over stdin")
+    goal = sub.add_parser("goal", help="view or update the project's shared research goals")
+    goal.add_argument("operation", choices=("view", "create", "patch", "candidate", "note", "score", "reveal"))
+    goal.add_argument("specification", nargs="?", type=Path, help="JSON request (defaults to stdin)")
+    behavior = sub.add_parser("behavior", help="inspect or manage the project's research behavior policy")
+    behavior.add_argument("operation", choices=("view", "observe", "auto", "override", "pause", "accept", "reject", "dismiss"))
+    behavior.add_argument("specification", nargs="?", type=Path, help="JSON request (defaults to stdin)")
     sub.add_parser("knowledge-enroll").add_argument("id", type=ident)
     for name in ("knowledge-publish", "knowledge-search", "knowledge-open", "knowledge-link", "knowledge-bind"):
         sub.add_parser(name).add_argument("specification", type=Path)
@@ -951,6 +962,24 @@ def main(argv=None):
             print(sha256(project_file(args.project.resolve(strict=True), args.path)))
             return 0
         create = args.cmd in ("submit", "evidence-publish")
+        operator_read = args.cmd in ("goal", "behavior") and args.operation == "view"
+        if args.cmd in ("goal", "behavior"):
+            create = args.cmd == "goal" and args.operation == "create" or args.cmd == "behavior" and args.operation in ("auto", "override", "pause")
+            if args.specification is not None:
+                operator_data = read_plan(args.specification)
+            else:
+                raw_operator = sys.stdin.buffer.read(65537) if not sys.stdin.isatty() else b""
+                require(len(raw_operator) <= 65536, "project request exceeds 64 KiB")
+                operator_data = json.loads(raw_operator or b"{}")
+            if operator_read and not (args.project / ".ru-tasks" / "state.sqlite").is_file():
+                if args.cmd == "goal":
+                    empty = {"goals": []}
+                else:
+                    keys(operator_data, "session question focus brief context", "behavior view")
+                    empty = {"scope": {}, "state": {"revision": 0, "setting": "auto"},
+                             "effective": {"source": "uninitialized"}, "interventions": [], "detectors": []}
+                print(json_text(empty))
+                return 0
         collaboration_read = False
         if args.cmd == "collaborate":
             raw = sys.stdin.buffer.read(65537)
@@ -959,9 +988,9 @@ def main(argv=None):
             keys(request, "origin action data", "project tool command")
             action = request["action"]
             data = request.get("data", {})
-            collaboration_read = action in ("board", "inbox", "inbox_tip", "mail_wait", "restore", "restore_with_evidence",
+            collaboration_read = action in ("board", "todo_board", "inbox", "inbox_tip", "mail_wait", "restore", "restore_with_evidence",
                                             "knowledge", "knowledge_search", "knowledge_open", "deliverable", "discovery",
-                                            "packet", "offload_ready", "harness_inspect")
+                                            "packet", "offload_ready", "harness_inspect", "goal", "behavior", "behavior_startup")
             if action in ("join", "todo_create"):
                 _, _, _, _, _, lead, _ = validate_origin(request["origin"])
                 if action == "join":
@@ -970,7 +999,28 @@ def main(argv=None):
                 else:
                     native_request, native_plan, initial, phases = todo_create_args(data)
                     create = lead and native_plan is None
-        with Store(args.project, create=create, read_only=args.cmd == "todo" or collaboration_read) as store:
+        with Store(args.project, create=create, read_only=args.cmd == "todo" or collaboration_read or operator_read) as store:
+            if args.cmd in ("goal", "behavior"):
+                with (read_snapshot(store) if operator_read else store.tx()):
+                    if args.cmd == "goal":
+                        from research_goals import Goals
+
+                        goals = Goals(store)
+                        output = goals.view(operator_data) if operator_read else goals.change("operator", True, f"goal_{args.operation}", operator_data)
+                    else:
+                        from research_behavior import Behavior
+
+                        if create:
+                            Project(store, setup=True)
+                        behavior = Behavior(store)
+                        if operator_read:
+                            output = behavior.view(operator_data)
+                        elif args.operation == "observe":
+                            output = behavior.observe(operator_data)
+                        else:
+                            output = behavior.change("operator", True, args.operation, operator_data)
+                print(json_text(output))
+                return 0
             if args.cmd == "todo":
                 with read_snapshot(store):
                     snapshot = view(store, complete_members=True)
@@ -1039,6 +1089,11 @@ def main(argv=None):
                 print(json_text(output))
                 return 0
             if args.cmd == "collaborate":
+                if action == "behavior_startup":
+                    from research_behavior import Behavior
+
+                    print(json_text(Behavior(store).startup(data, request["origin"])))
+                    return 0
                 if action in ("knowledge_search", "knowledge_open"):
                     validate_origin(request["origin"])
                     knowledge = Knowledge(store)
@@ -1051,9 +1106,30 @@ def main(argv=None):
                     actor, main_agent = project.participant(request["origin"], join=action in ("join", "todo_create"))
                     if action == "todo_create":
                         result = project.todo_create(actor, native_request, native_plan, initial, phases)
+                    elif action == "todo_board":
+                        keys(data, "", "todo board")
+                        result = view(store, complete_members=True)
+                    elif action == "goal" or action in ("goal_patch", "goal_candidate", "goal_note", "goal_score"):
+                        from research_goals import Goals
+
+                        goals = Goals(store)
+                        result = goals.view(data, compact=True) if action == "goal" else goals.change(actor, False, action, data)
+                    elif action in ("behavior", "behavior_observe", "behavior_respond"):
+                        from research_behavior import Behavior
+
+                        origin = request["origin"]
+                        behavior = Behavior(store)
+                        if action == "behavior":
+                            result = behavior.view(data, origin=origin)
+                        elif action == "behavior_observe":
+                            result = behavior.observe(data, origin=origin)
+                        else:
+                            require(isinstance(data, dict) and data.get("action") in ("reject", "dismiss"),
+                                    "respond with reject or dismiss; policy changes require the operator")
+                            result = behavior.change(actor, False, data["action"], {k: v for k, v in data.items() if k != "action"}, origin=origin)
                     else:
                         result = project.execute(actor, main_agent, action, data, origin=request["origin"])
-                if not collaboration_read:
+                if not collaboration_read and not action.startswith(("goal_", "behavior_")):
                     degraded = store.event_signal_failed
                     try:
                         publish(store)

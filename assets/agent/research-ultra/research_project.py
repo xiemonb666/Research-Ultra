@@ -304,6 +304,16 @@ class Project:
         elif state == "invalid_evidence":
             projected.update(review="invalid_evidence", blocked=row["reason"])
         elif state in ("queued", "claimed", "succeeded"):
+            if state == "queued" and metadata and metadata.get("owner") is None:
+                parked = self.db.execute("""SELECT json_extract(e.data,'$.revision') AS revision
+                    FROM events e JOIN ru_checkpoints c ON c.task=e.task AND c.revision=json_extract(e.data,'$.revision')
+                    WHERE e.task=? AND e.name='research_task_parked' AND json_extract(e.data,'$.fence')=?
+                      AND c.revision=(SELECT max(revision) FROM ru_checkpoints WHERE task=c.task)
+                      AND json_extract(c.body,'$.status') IS NULL
+                      AND json_extract(c.body,'$.task_revision')=? ORDER BY e.seq DESC LIMIT 1""",
+                    (name, metadata.get("fence"), metadata.get("revision"))).fetchone()
+                if parked is not None:
+                    projected["parked"] = parked["revision"]
             current, error = bindings(self.store, row, rows, gates, authorize=False)
             captured = (result.get("bindings") if state == "succeeded" else
                         json.loads(metadata.get("bindings") or "null") if state == "claimed" else current)
@@ -1073,7 +1083,7 @@ class Project:
             from research_knowledge import Knowledge
             return Knowledge(self.store).link(args)
         if action == "science_question":
-            return Discovery(self.store).question(args)
+            return Discovery(self.store).question(args, origin=origin)
         if action == "science_experiment":
             return Discovery(self.store).experiment(args, origin=origin)
         if action == "discovery":

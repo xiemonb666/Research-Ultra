@@ -75,8 +75,9 @@ export function researchBrowser(page: "Harness" | "Project", research: ResearchE
 			const parent = prior && prior !== experiment && prior.question === experiment.question ? `experiment:${prior.id}`
 				: questions.has(experiment.question) ? `question:${experiment.question}` : undefined;
 			rows.push({ id: `experiment:${experiment.id}`, parent, label: experiment.id,
-				subtitle: `${term(experiment.state)} · ${term(experiment.assessment)}`, task: experiment.task, timeline: `task:${experiment.task}`,
+				subtitle: [experiment.mode && term(experiment.mode), term(experiment.state), term(experiment.assessment)].filter(Boolean).join(" · "), task: experiment.task, timeline: `task:${experiment.task}`,
 				detail: [block(experiment.id, [experiment.task, term(experiment.assessment),
+					...(experiment.mode ? [term(experiment.mode)] : []),
 					...(experiment.design ? [tr`Shared design preregistered ${experiment.design.id}@${experiment.design.version}`] : []),
 					...experiment.reviews.map(review => `${term(review.kind)} · #${review.revision ?? missing}`)])] });
 		}

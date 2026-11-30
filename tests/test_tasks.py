@@ -26,6 +26,7 @@ from task_events import Events
 from task_schedule import GPU_BENCHMARK, GPU_LOAD, GPU_RESERVED, GPU_STALE, GPU_TELEMETRY, Supply, gpu_blocker
 from task_protocol import EVENT_SIGNAL, Store, TaskError, sha256
 from tasks import Scheduler, atomic, external
+from training_telemetry import TrainingRecorder
 
 from task_process import host_capacity
 from workstation_queue import Workstation, queue_status
@@ -171,6 +172,27 @@ class Workflow(unittest.TestCase):
         self.assertEqual(self.call("run")["admitted"], 0)
         self.assertIn("lineage changed", self.rows()["child"]["reason"])
         self.assertFalse((self.project / "child.out").exists())
+
+    def test_training_mode_runs_normal_argv_and_retains_failed_progress(self):
+        script = ("from training_telemetry import TrainingRecorder; "
+                  "TrainingRecorder(rank=0).record(199, total=200, split='validation', "
+                  "metrics={'loss': (0, 'nats/token'), 'accuracy': (0, 'ratio')}); "
+                  "raise SystemExit(7)")
+        self.record({"id": "training", "argv": [sys.executable, "-B", "-c", script],
+                     "resources": {"cpu": 1, "ram_mib": 48}, "telemetry": "training"})
+        self.call("approve", "training")
+        self.call("run", "--queued", "--until", "training", code=1)
+        project = self.rows()["training"]
+        wave, = self.call("queue")["waves"]
+        queued, = wave["data"]["tasks"]
+        self.assertEqual((project["state"], project["exit_code"]), ("failed", 7))
+        self.assertIsNotNone(project["started"])
+        for key in ("state", "started", "telemetry_source", "telemetry"):
+            self.assertEqual(project[key], queued[key])
+        self.assertEqual(project["telemetry_source"], "training")
+        self.assertEqual(project["telemetry"]["progress"],
+                         {"done": 199, "total": 200, "unit": "optimizer steps", "eta_s": None})
+        self.assertEqual(project["telemetry"]["metrics"]["validation/loss"]["value"], 0)
 
     def test_operational_harness_validates_and_reuses_gate_advice_without_dispatch(self):
         self.assertIn("no tasks registered", self.call("status", code=2))
@@ -712,13 +734,44 @@ class Invariants(unittest.TestCase):
         source = Events(None, True)
         def feed(value, elapsed):
             source.feed(b"RU_EVENT " + json.dumps({"v": 1, **value}).encode(), at=time.time(), stamp=elapsed)
-        feed({"phase": "warmup", "progress": {"done": 3, "unit": "batches"}}, 1)
-        self.assertEqual(source.snapshot()["progress"], {"done": 3, "total": None, "unit": "batches", "eta_s": None})
-        feed({"phase": "train", "progress": {"done": 2, "total": 10, "unit": "steps"}}, 2)
-        self.assertIsNone(source.snapshot()["progress"]["eta_s"])
-        feed({"progress": {"done": 4, "total": 10, "unit": "steps"}}, 3)
-        self.assertEqual(source.snapshot()["progress"]["eta_s"], 3)
-        self.assertIsNone(source.snapshot(final=True)["progress"]["eta_s"])
+        with patch("task_events.time.monotonic", return_value=3):
+            feed({"phase": "warmup", "progress": {"done": 3, "unit": "batches"}}, 1)
+            self.assertEqual(source.snapshot()["progress"], {"done": 3, "total": None, "unit": "batches", "eta_s": None})
+            feed({"phase": "train", "progress": {"done": 2, "total": 10, "unit": "steps"}}, 2)
+            self.assertIsNone(source.snapshot()["progress"]["eta_s"])
+            feed({"progress": {"done": 4, "total": 10, "unit": "steps"}}, 3)
+            self.assertEqual(source.snapshot()["progress"]["eta_s"], 3)
+            self.assertIsNone(source.snapshot(final=True)["progress"]["eta_s"])
+
+    def test_training_recorder_heartbeat_cannot_refresh_eta_or_replace_real_zeros(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "events.jsonl"
+            with patch.dict(os.environ, {"RU_TASK_EVENTS": str(path)}):
+                TrainingRecorder(rank=1).record(0)
+                self.assertFalse(path.exists())
+                recorder = TrainingRecorder(rank=0)
+            source = Events(path, False, training=True)
+            with patch("task_events.time.monotonic") as mono, patch("task_events.time.time") as wall_clock:
+                def sample(step, stamp, **fields):
+                    mono.return_value, wall_clock.return_value = stamp, 1000 + stamp
+                    recorder.record(step, total=10, **fields)
+                    source.read()
+                    return source.snapshot()
+
+                sample(0, 1, phase="train", split="train", metrics={"loss": (0, "nats/token")})
+                self.assertEqual(sample(2, 3)["progress"]["eta_s"], 8)
+                self.assertEqual(sample(2, 8, phase="validation")["progress"]["eta_s"], 8)
+                stalled = sample(2, 18, split="validation", metrics={"loss": (0, "nats/token"), "accuracy": (0, "ratio")})
+                self.assertEqual((stalled["last_event"], stalled["last_step"]), (1018, 1003))
+                self.assertIsNone(stalled["progress"]["eta_s"])
+                self.assertEqual(stalled["metrics"]["train/loss"],
+                                 {"value": 0, "split": "train", "name": "loss", "unit": "nats/token", "trend": [0]})
+                self.assertEqual(stalled["metrics"]["validation/accuracy"]["value"], 0)
+                self.assertIsNone(sample(4, 19)["progress"]["eta_s"])
+                self.assertEqual(sample(6, 21)["progress"]["eta_s"], 4)
+                source.feed(b'{"v":1,"rank":1}', at=1022, stamp=22)
+                source.feed(b'{"v":1,"rank":0,"progress":{"done":6,"unit":"batches"}}', at=1022, stamp=22)
+                self.assertEqual((source.snapshot()["invalid"], source.snapshot()["last_event"]), (2, 1021))
 
 
 if __name__ == "__main__":

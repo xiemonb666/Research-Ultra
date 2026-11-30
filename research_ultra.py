@@ -53,6 +53,8 @@ PUBLIC_EXTRAS += ("COLLABORATION-IMPACT.zh-CN.md", "tests/test_research_network.
 PUBLIC_EXTRAS += ("RPG-RKG.zh-CN.md", "tests/test_research_assets.py", "tests/test_research_principles.py",
                   "tests/test_research_graph.py", "tests/test_graph_evidence.py", "tests/test_asset_migration.py",
                   "tests/verify_research_assets.py", "tests/verify_research_assets_live.py", "tests/measure_research_assets.py")
+PUBLIC_EXTRAS += ("tests/test_experiment_modes.py", "tests/test_research_goals.py", "tests/test_research_behavior.py")
+PUBLIC_EXTRAS += ("tests/test_control_center_training.ts", "tests/test_research_assets_policy.ts", "tests/test_behavior_runtime.ts")
 
 
 class ReleaseError(Exception):

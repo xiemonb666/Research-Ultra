@@ -441,6 +441,13 @@ def rollout_report(frozen_bytes, observations, billing):
     if (frozen["schema"] != 1 or observations["schema"] != 1 or observations["cohort_sha256"] != digest
             or billing.get("source") != PIXEL_PROVENANCE or not isinstance(frozen["pairs"], list) or not frozen["pairs"]):
         raise ValueError("expected frozen cohort, bound observations and exact Pixel receipts")
+    governance = frozen.get("governance")
+    if governance is not None:
+        margins = governance.get("noninferiority_ppm") if isinstance(governance, dict) else None
+        if not isinstance(margins, dict) or set(margins) != {"seconds", "tokens"} or any(
+            type(value) is not int or not 0 <= value <= 250_000 for value in margins.values()
+        ):
+            raise ValueError("freeze the time and token noninferiority margins before pairing")
     charges = {fingerprint(r["request_sha256"]): r for r in billing["matched"]}
     if len(charges) != len(billing["matched"]):
         raise ValueError("duplicate billing receipt")
@@ -500,7 +507,8 @@ def rollout_report(frozen_bytes, observations, billing):
             cache_gap = True
         quality_loss |= any(r["quality_veto"] is True for r in results) or (
             a["accepted"] is not None and b["accepted"] is not None and not set(a["accepted"]) <= set(b["accepted"]))
-        quality_gap |= any(not r["complete"] or r["accepted"] is None or set(r["accepted"]) != obligations
+        quality_gap |= any(not r["complete"] or r["accepted"] is None
+                           or (governance is None and set(r["accepted"]) != obligations)
                            or r["quality_veto"] is not False for r in results)
         coverage_gap |= any(not r["all_routes_matched"] or any(r[k] is None for k in
                             ("attempts", "gross_quota", "all_attempt_tokens", "seconds")) for r in results)
@@ -518,6 +526,15 @@ def rollout_report(frozen_bytes, observations, billing):
         n = sum(len(r["accepted"]) for r in results) if all(r["accepted"] is not None for r in results) else None
         return {**total, "accepted": n, **{k + "_per_accepted": total[k] / n if n and total[k] is not None else None
                                            for k in ("gross_quota", "all_attempt_tokens", "seconds")}}
+    def meets_governance(a, b):
+        seconds, tokens = a["seconds"], a["all_attempt_tokens"]
+        if not seconds or not tokens:
+            return False
+        new_seconds, new_tokens = b["seconds"], b["all_attempt_tokens"]
+        seconds_ok = new_seconds * 1_000_000 <= seconds * (1_000_000 + margins["seconds"])
+        tokens_ok = new_tokens * 1_000_000 <= tokens * (1_000_000 + margins["tokens"])
+        return (new_seconds * 5 <= seconds * 4 and tokens_ok) or (new_tokens * 5 <= tokens * 4 and seconds_ok)
+
 
     a, b = map(totals, ARMS)
     warm_gap = cache_gap or not comparable or any(n < 2 for n in comparable.values())
@@ -527,6 +544,9 @@ def rollout_report(frozen_bytes, observations, billing):
         efficiency = "quality_regression"
     elif quality_gap or coverage_gap or not a["all_attempt_tokens"]:
         efficiency = "unverified"
+    elif governance is not None:
+        efficiency = ("unverified" if not a["accepted"] or not b["accepted"] else
+                      "observed_thresholds_met" if meets_governance(a, b) else "thresholds_not_met")
     elif (b["all_attempt_tokens"] * 10 <= a["all_attempt_tokens"] * 9 and
           all(b[k] <= a[k] for k in ("gross_quota", "attempts", "seconds"))):
         efficiency = "observed_thresholds_met"
@@ -540,9 +560,14 @@ def rollout_report(frozen_bytes, observations, billing):
         decision = "review_cache_regression"
     else:
         decision = efficiency
+    accepted_units = sum(len(row[0]["deliverables"]) for row in pre)
+    acceptance = {arm: {"pairs": len(pre), "assigned": accepted_units, "accepted": arm_totals["accepted"],
+                        "fully_accepted_pairs": sum(row[arm]["accepted"] == sorted(frozen_pair["deliverables"])
+                                                    for row, (frozen_pair, *_rest) in zip(rows, pre))}
+                  for arm, arm_totals in zip(ARMS, (a, b))}
     return {"cohort_sha256": digest, "decision": decision, "cache_gate": cache_gate, "efficiency_gate": efficiency,
             "coverage_gap": coverage_gap, "warm_coverage_gap": warm_gap, "pairs": rows,
-            "totals": dict(zip(ARMS, (a, b))), "promotion_changed": False}
+            "totals": dict(zip(ARMS, (a, b))), "acceptance": acceptance, "promotion_changed": False}
 
 
 def main():

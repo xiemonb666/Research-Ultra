@@ -116,6 +116,24 @@ class RolloutContract(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "bound observations"):
             rollout(data[0] + b"\n", data[1], data[2])
 
+    def test_governance_counts_failed_pairs_and_requires_noninferiority(self):
+        raw, observations, receipts = rollout_fixture(prefix_lost=False, candidate_reads=40, candidate_input=40, pairs=3)
+        raw = json.dumps({**json.loads(raw), "governance": {"noninferiority_ppm": {"seconds": 50_000, "tokens": 50_000}}}).encode()
+        observations["cohort_sha256"] = hashlib.sha256(raw).hexdigest()
+        for arm in observations["pairs"]["pair-2"].values():
+            arm["accepted"] = []
+        for pair in observations["pairs"].values():
+            pair["candidate"]["seconds"] = 4
+        slow = rollout(raw, observations, receipts)
+        self.assertEqual(slow["efficiency_gate"], "thresholds_not_met")
+        self.assertEqual(slow["acceptance"]["candidate"], {"pairs": 3, "assigned": 3, "accepted": 2, "fully_accepted_pairs": 2})
+        self.assertEqual(slow["totals"]["candidate"]["seconds_per_accepted"], 6)
+        for pair in observations["pairs"].values():
+            pair["candidate"]["seconds"] = 2
+        self.assertEqual(rollout(raw, observations, receipts)["efficiency_gate"], "observed_thresholds_met")
+        observations["pairs"]["pair-0"]["candidate"]["accepted"] = []
+        self.assertEqual(rollout(raw, observations, receipts)["efficiency_gate"], "quality_regression")
+
 
 class CacheAuditContract(unittest.TestCase):
     def test_exact_bill_redacts_id_and_does_not_treat_absent_write_as_zero(self):

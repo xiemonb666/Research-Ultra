@@ -59,6 +59,16 @@ PEER = "RU_XT_SEED_PEER_B0FF"
 BLIND = "RU_XT_BLIND_CONTROL_95F3"
 BLIND_KEY = "ru-local-blind-check"
 BLIND_ANSWERS = ("Sealed Sol negative control 193 mm.", "Sealed Astra qualification 193 mm.")
+BLIND_POLICY = "blind-project-live-policy"
+BLIND_POLICY_MARKER = "BLIND_PROJECT_GOVERNANCE_C7D4"
+BLIND_POLICY_MODE = "integration"
+BLIND_PRINCIPLES = {
+    "id": "blind-scientific-principles",
+    "version": 1,
+    "text": ("Distinguish observations from inference and ground claims in the released evidence. "
+             "Compare competing explanations against the same controls and state what would change your conclusion. "
+             "Report uncertainty, counterevidence, and the limits of what the evidence supports."),
+}
 SEED_DONE = "Native Todo fixture is ready."
 WAKE_SEND = "RU_XT_WAKE_IDLE_PEER_07B1"
 WAKE_POINTER = "Research Ultra urgent project mail #"
@@ -385,10 +395,20 @@ class LocalRoute:
         effort = body.get("reasoning", {}).get("effort")
         assert lane and effort == "max", f"fixture lane={lane}, model={model}, effort={effort}"
         if lane == BLIND:
-            joined_prompt = "\n".join(prompts)
-            assert not body.get("tools") and "193 mm" in joined_prompt
-            assert not any(answer in joined_prompt for answer in BLIND_ANSWERS) and SECRET not in joined_prompt
-            self.blind_inputs.append(model)
+            assert body.get("stream") is True and not any(
+                body.get(key) for key in ("tools", "conversation", "previous_response_id")
+            ), "blind reviewers must receive self-contained requests without tools"
+            assert all(item.get("role") in {"user", "developer", "system"} for item in inputs), "unexpected blind request history"
+            common, = (text(item) for item in inputs if item.get("role") == "user")
+            # OMP 19.2 injects this reminder into the user turn for each isolated cwd.
+            common = re.sub(r"\A<system-reminder>\nToday: \d{4}-\d{2}-\d{2}; current working directory: '[^\r\n]*'\. "
+                            r"Do not repeat this information in your reply\.\n</system-reminder>(?:\n\n)?", "", common, count=1)
+            wire = json.dumps(body)
+            forbidden = (*BLIND_ANSWERS, SECRET, BLIND_POLICY, BLIND_POLICY_MARKER, f"Mode {BLIND_POLICY_MODE} (",
+                         "Research Ultra behavior guidance", "Research Ultra RPG current effective snapshot",
+                         "Applicable RPG mode rule", "research-ultra:behavior:v1")
+            assert all(marker not in wire for marker in forbidden), "blind request disclosed project governance or sealed context"
+            self.blind_inputs.append((model, common))
             return completion(serial, model, 3100).replace(b"Fixture acknowledged.", BLIND_ANSWERS[MODELS.index(model)].encode("ascii"))
         assert model == MODELS[int(lane in {ASTRA, PEER})]
         marker = WAKE_SEND if lane == SEED else WAKE_POINTER if lane == PEER else None
@@ -573,25 +593,60 @@ def prepare_fixture(installation, route):
     return root_journal(installation, active["session"]), [lead, sol, astra, peer]
 
 
+def seed_default_plan(installation, members):
+    return installation.collab(origin_for(members, members[0]), "todo_create", request="render-default-root",
+                               phases=[{"name": "Default", "items": ["An alternate ledger default plan."]}])["plan"]
+
+
 def verify_blind(root, args, url, route):
     work = root / "blind-work"
     work.mkdir()
     installation = Install(root / "blind", args.native, work, url, SOURCE)
     control = work / "blind-control.txt"
-    control.write_bytes(b"The independent negative control was 193 mm.\n")
+    control_text = "The independent negative control was 193 mm.\n"
+    control.write_bytes(control_text.encode("ascii"))
+    (work / "unreleased.txt").write_text(SECRET, encoding="ascii")
     publish(installation, "blind-control", control, 1)
+    assert installation.command("network", "enroll", "blind-gate") == {"project": "blind-gate"}
+    policy = installation.base / "blind-policy.json"
+    write_json(policy, {"id": BLIND_POLICY, "expected": 0, "title": "Blind fixture live project policy",
+                        "summary": BLIND_POLICY_MARKER, "body": f"Apply {BLIND_POLICY_MARKER} within the project.",
+                        "scope": "project", "level": "HARD", "effect": {"key": "rbg-mode", "value": BLIND_POLICY_MODE}})
+    draft = installation.command("assets", "rpg", "propose", str(policy))
+    write_json(policy, {"id": BLIND_POLICY, "expected": draft["head"], "version": draft["version"],
+                        "reason": "Activate the synthetic project policy for the isolation check."})
+    active = installation.command("assets", "rpg", "approve", str(policy))
+    assert active["state"] == "active", active
+    effective = installation.command("tasks", "behavior", "view", request={"brief": True})["effective"]
+    assert (effective["source"], effective["mode"], effective["rule"]) == (
+        "rpg", BLIND_POLICY_MODE, {"id": BLIND_POLICY, "version": active["version"], "scope": "project", "level": "HARD"}
+    ), effective
     enrollment = installation.base / "blind.json"
     write_json(enrollment, {"id": "render-blind", "question": BLIND, "evidence": [["blind-control", 1]],
                             "outputTokens": 2048, "wallSeconds": 18})
     installation.command("tasks", "blind-enroll", str(enrollment))
+    [pair] = db_rows(work / LEDGER, "SELECT body,input_digest FROM ru_blind_pairs WHERE id='render-blind'")
+    assert json.loads(pair["body"])["principles"] == BLIND_PRINCIPLES, pair
     assert "must be sealed" in installation.command("tasks", "blind-reveal", "render-blind", expected=2)
     assert installation.command("tasks", "blind-run", "render-blind", "--loopback", installation.server, timeout=40)["state"] == "sealed"
     sealed = installation.command("tasks", "blind-status", "render-blind")
-    assert sealed["reports"] == [{"role": role, "state": "sealed"} for role in ("sol", "astra")], sealed
-    assert route.blind_inputs == list(MODELS)
+    assert sealed == {"pair": "render-blind", "state": "sealed", "route": "local",
+                      "reports": [{"role": role, "state": "sealed"} for role in ("sol", "astra")]}, sealed
+    models = [model for model, _ in route.blind_inputs]
+    assert models == list(MODELS), models
+    sol, astra = (prompt for _, prompt in route.blind_inputs)
+    assert sol == astra, "both arms must receive the identical common packet"
+    input_digest = sha256(sol.encode("utf-8")).hexdigest()
+    assert input_digest == pair["input_digest"], "delivered common packet differs from enrolled input"
+    common = json.loads(sol)
+    assert set(common) == {"question", "evidence", "principles"} and common["question"] == BLIND, common
+    [record] = common["evidence"]
+    assert (record["id"], record["version"], record["text"]) == ("blind-control", 1, control_text), record
+    assert common["principles"] == BLIND_PRINCIPLES, common
     public = installation.command("tasks", "blind-reveal", "render-blind")
     assert public["state"] == "released" and tuple(row["text"] for row in public["reports"]) == BLIND_ANSWERS
-    return {"requests": len(route.blind_inputs), "models": route.blind_inputs, "evidence": "blind-control@1", "sealed": sealed["reports"]}
+    return {"requests": len(models), "models": models, "evidence": "blind-control@1", "sealed": sealed["reports"],
+            "input_sha256": input_digest, "principles": common["principles"]}
 
 
 def copy_sessions(source, source_base, target_base):
@@ -612,7 +667,7 @@ def todo_export(term, target):
     return target.read_text(encoding="utf-8")
 
 
-def native_plan(term, export, *, candidate):
+def native_plan(term, export, journal, *, candidate):
     # Import a pre-existing session checklist for the explicit legacy binding test.
     source = export.with_name(f"{export.stem}-legacy.md")
     legacy = [f"# {PHASE}", *(f"- [ ] {content}" for content in (NATIVE_FIRST, NATIVE_ACTIVE, NATIVE_DONE))]
@@ -620,15 +675,20 @@ def native_plan(term, export, *, candidate):
     slash(term, f'/todo import "{source.name}"', "Imported 1 phase(s), 3 task(s)")
     slash(term, f"/todo start {NATIVE_ACTIVE}", f"Started: {NATIVE_ACTIVE}")
     slash(term, f"/todo done {NATIVE_DONE}", f"Marked completed: {NATIVE_DONE}")
+    saved = next(entry["data"]["phases"] for entry in reversed(records(journal)) if entry.get("customType") == "user_todo_edit")
+    assert saved == [{"name": PHASE, "tasks": [
+        {"content": NATIVE_FIRST, "status": "pending"}, {"content": NATIVE_ACTIVE, "status": "in_progress"},
+        {"content": NATIVE_DONE, "status": "completed"},
+    ]}], saved
+    if candidate:
+        term.see("TODO · Current research plan")
     exported = todo_export(term, export)
     expected = [f"# {PHASE}", f"- [ ] {NATIVE_FIRST}", f"- [/] {NATIVE_ACTIVE}", f"- [x] {NATIVE_DONE}"]
-    legacy_text = exported.rstrip("\n")
     if candidate:
-        sections = [section for section in legacy_text.split("\n\n") if section.startswith(f"# {PHASE}\n")]
-        assert len(sections) == 1, exported
-        legacy_text = sections[0]
-    assert legacy_text.splitlines() == expected, exported
-    return legacy_text + "\n"
+        assert "@render-" in exported and not any(row in exported.splitlines() for row in expected), exported
+    else:
+        assert exported.splitlines() == expected, exported
+    return "\n".join(expected) + "\n"
 
 
 def panel_open(term, command):
@@ -747,16 +807,17 @@ def plan_headers(term):
     return sum(row.startswith("TODO") for row in rows), sum(row.startswith("RU shared Todo") for row in rows)
 
 
-def capture_arm(installation, label, journal, directory, *, candidate, members, previous=None):
+def capture_arm(installation, label, journal, directory, *, candidate, members, previous=None, default_plan=None):
     frames = []
     with installation.terminal(label, session=journal) as (term, receipt):
         start = identity(term, receipt)
         assert start["session"] == members[0]["session"], start
         launch = snapshot(term, receipt)
-        native_before = native_plan(term, installation.work / f"{label}-native.md", candidate=candidate)
+        native_before = native_plan(term, installation.work / f"{label}-native.md", journal, candidate=candidate)
         slash(term, "/todo collapse")
         slash(term, "/todo expand")
-        term.see(NATIVE_ACTIVE)
+        if not candidate:
+            term.see(NATIVE_ACTIVE)
         if label == "previous":
             term.see("RU shared Todo")
             term.wait(lambda: plan_headers(term) == (1, 1), "previous has independent native and shared Todo headers")
@@ -769,7 +830,7 @@ def capture_arm(installation, label, journal, directory, *, candidate, members, 
             slash(term, "/todo focus render-study", "Selected plan render-study")
             term.see("TODO · Current research plan")
             term.see(PROOF)
-            assert plan_headers(term) == (1, 0) and not any(item in term.visible for item in (SIBLING, "Historical decoy"))
+            assert plan_headers(term) == (1, 0) and not any(item in term.visible for item in (SIBLING, "Historical decoy", NATIVE_ACTIVE, NATIVE_DONE))
         frames.append(screen(term, directory, f"{label}-wide-expanded"))
         slash(term, "/todo collapse")
         term.drain(.25)
@@ -778,7 +839,7 @@ def capture_arm(installation, label, journal, directory, *, candidate, members, 
         term.see(PROOF if candidate else NATIVE_ACTIVE)
         frames.append(screen(term, directory, f"{label}-narrow-collapsed"))
         slash(term, "/todo expand")
-        term.see(NATIVE_ACTIVE)
+        term.see(PROOF if candidate else NATIVE_ACTIVE)
         frames.append(screen(term, directory, f"{label}-narrow-expanded"))
         if candidate:
             slash(term, "/todo collapse")
@@ -820,16 +881,40 @@ def capture_arm(installation, label, journal, directory, *, candidate, members, 
             rows = exported.splitlines()
             bound_rows = [row for row in rows if NATIVE_FIRST in row]
             assert len(bound_rows) == 1 and bound_rows[0].startswith(f"- [ ] @render-bind {NATIVE_FIRST}"), exported
-            assert all(row in rows for row in (f"# {PHASE}", f"- [/] {NATIVE_ACTIVE}", f"- [x] {NATIVE_DONE}")), exported
+            assert f"# {PHASE}" in rows and all(text not in exported for text in (NATIVE_ACTIVE, NATIVE_DONE)), exported
             assert db_rows(installation.work / LEDGER, "SELECT seq,name,data FROM events ORDER BY seq") == before_bind
             bound = next(entry for entry in reversed(records(journal)) if entry.get("customType") == "user_todo_edit")
             assert {"task": "render-bind", "phase": PHASE} in bound["data"]["researchPlan"]["placements"], bound
+            assert bound["data"]["phases"] == [{"name": PHASE, "tasks": [
+                {"content": NATIVE_ACTIVE, "status": "in_progress"}, {"content": NATIVE_DONE, "status": "completed"},
+            ]}], bound
             panel_open(term, "/todo history")
             frames += walk_panel(term, directory, "candidate-history", ("History and parallel work",))
+            select_browser_item(term, NATIVE_ACTIVE, NATIVE_ACTIVE)
+            term.see("Legacy local checklist (this branch only)")
+            select_browser_item(term, NATIVE_DONE, NATIVE_DONE)
             select_browser_item(term, "render-archive-55", "Historical decoy 55")
             term.type("d")
             frames += walk_panel(term, directory, "candidate-last-decoy", ("Historical decoy 55", "render-archive-55"))
             panel_close(term)
+            slash(term, "/todo focus auto", "Selected plan auto")
+            term.see(PROOF)
+            slash(term, '/todo append "Regression" "Check the currently displayed plan."', "Shared plan @render-study")
+            source = installation.work / "render-selector.md"
+            source.write_text("# Duplicate\n- [ ] render-bind\n", encoding="utf-8")
+            slash(term, f'/todo import "{source.name}"', "Imported 1 phase(s), 1 task(s)")
+            before_duplicate = db_rows(installation.work / LEDGER, "SELECT seq,name,data FROM events ORDER BY seq")
+            slash(term, "/todo start render-bind", "This ID also names a local checklist item")
+            assert db_rows(installation.work / LEDGER, "SELECT seq,name,data FROM events ORDER BY seq") == before_duplicate
+            local = next(entry["data"]["phases"] for entry in reversed(records(journal)) if entry.get("customType") == "user_todo_edit")
+            assert local == [{"name": "Duplicate", "tasks": [{"content": "render-bind", "status": "pending"}]}], local
+            [appended] = db_rows(installation.work / LEDGER, "SELECT data FROM events WHERE name='native_todo_created' ORDER BY seq DESC LIMIT 1")
+            appended = json.loads(appended["data"])
+            assert appended["plan"] == "render-study" and appended["plan"] != default_plan, appended
+            [task] = appended["tasks"]
+            [parent] = db_rows(installation.work / LEDGER, "SELECT json_extract(spec,'$.parent') AS parent FROM tasks WHERE id=?", (task,))
+            [root] = db_rows(installation.work / LEDGER, "SELECT json_extract(spec,'$.parent') AS parent FROM tasks WHERE id=?", (parent["parent"],))
+            assert root["parent"] == appended["plan"], (task, parent, root)
         return {"frames": frames, "startup": launch, "panel": after, "native_plan": native_before}
 
 
@@ -838,6 +923,7 @@ def render_comparison(root, args, url, route):
     work.mkdir()
     seed = Install(root / "native-seed", args.native, work, url, SOURCE)
     journal, members = prepare_fixture(seed, route)
+    default_plan = seed_default_plan(seed, members)
     baseline_requests = len(route.requests)
     baseline_labels = route.task_labels
     assert baseline_requests > 0 and {model for _, model in route.requests} == set(MODELS)
@@ -852,9 +938,11 @@ def render_comparison(root, args, url, route):
         disabled = snapshot(term, receipt)
     for label, installation in (("plain", plain), ("previous", previous), ("candidate", candidate)):
         session = copy_sessions(journal, seed.sessions, installation.sessions)
-        results[label] = capture_arm(installation, label, session, args.artifacts, candidate=label == "candidate", members=members, previous=previous)
+        results[label] = capture_arm(installation, label, session, args.artifacts, candidate=label == "candidate", members=members,
+                                     previous=previous, default_plan=default_plan)
         new_events = db_rows(ledger, "SELECT seq,name,data FROM events WHERE seq>? ORDER BY seq", (before[-1]["seq"],))
-        assert [event["name"] for event in new_events] == (["research_task_transfer"] if label == "candidate" else []), new_events
+        expected = ["research_task_transfer", "registered", "registered", "research_task_defined", "research_task_defined", "native_todo_created"]
+        assert [event["name"] for event in new_events] == (expected if label == "candidate" else []), new_events
     assert len({row["native_plan"] for row in results.values()}) == 1, results
     enabled = results["candidate"]["startup"]
     assert {**disabled, "tools": sorted(disabled["tools"])} == {**enabled, "tools": sorted(enabled["tools"])}, (disabled, enabled)

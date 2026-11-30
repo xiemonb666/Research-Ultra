@@ -10,6 +10,18 @@
 
 `frontier` 保留预算内有判别力的科学设计。`ledger_frontier` 对通过任务规格、项目证据、依赖、审批和声明资源上界检查的设计再算前沿。`ledger_blocker` 标明暂时不可选的原因。实际派发由现有 Agent 槽、设备和审批检查决定。实验可科学有用但暂缺前置验收。
 
+## 实验策略
+
+实验登记时随协议冻结 `mode`。省略时按 Investigation 解释历史协议。研究治理面板的行为模式可以随证据切换，实验策略与已登记协议保持绑定。
+
+| 模式 | 登记与证据要求 |
+| --- | --- |
+| `exploration` | 提交科学问题、干预、最小可证伪结果、有限预算和停止条件。可省略 `controls` 与 `predictions`，可以直接登记成本合适的学习实验。结果进入探索记录。 |
+| `investigation` | 显式模式登记 `mechanism`、`math`、正负对照和区分竞争解释的预测。验收核对干预、可复算原件及适用范围。 |
+| `confirmation` | 在 Investigation 字段之外登记 `confirmation`，包含 `baseline:{method,matching,rationale}`、`keyAblations` 与逐项 `ablations`、独立种子 `seeds`、`corroboration:{task,basis}`、`metric:{name,unit}` 与 `uncertainty:{method,conditions}`。独立复核任务须有实际 `acceptance` 依赖。 |
+
+`discovery` 与 `advance` 的 `data` 可指定 `mode`。已完成但待复核的探索结果保留在探索记录中。同一问题下，独立且已批准的后续探针仍可被选择。依赖其独立验收的任务继续等待。已提交实验的模式、父协议及验收记录永久保留。
+
 ## 操作入口
 
 | CLI | OMP 工具 | 必需资料 |

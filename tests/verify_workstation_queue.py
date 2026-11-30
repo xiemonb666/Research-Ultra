@@ -1,20 +1,154 @@
-"""Exercise the installed workstation queue in two native OMP terminals without a GPU payload."""
+"""Exercise the workstation queue and training telemetry in native OMP terminals."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from datetime import UTC, datetime
 import json
+from math import ceil
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 from verify_control_center import SOURCE, Terminal, capture
+
+
+STEPS = 20
+P95_BOUND_MS = 3_000
+
+
+def first_visible(terminal, expected, label):
+    observed = None
+
+    def match():
+        nonlocal observed
+        if not terminal.screen.alternate:
+            return False
+        screen = terminal.visible.splitlines()
+        lines = {}
+        for field, text in expected.items():
+            line = next((line.strip() for line in screen if text in line), None)
+            if line is None:
+                return False
+            lines[field] = line
+        observed = {"monotonic_ns": time.monotonic_ns(), "utc_ns": time.time_ns(), "lines": lines}
+        return True
+
+    terminal.wait(match, label, timeout=7)
+    return observed
+
+
+def training_latency(root, register, open_terminal, call, screens):
+    project, observer = root / "Training", root / "Observer"
+    project.mkdir()
+    observer.mkdir()
+    control = project / "training-control"
+    control.mkdir()
+    task, artifact = "optimizer-probe", "optimizer-probe.out"
+    register(project, [{"id": task, "kind": "training", "telemetry": "training",
+                        "argv": [sys.executable, "-B", str(SOURCE / "tests/task_payload.py"),
+                                 "training", artifact, str(STEPS), str(control)],
+                        "timeout": 150, "resources": {"cpu": 1, "ram_mib": 48}, "artifacts": [artifact]}], 1)
+    work, queue = open_terminal(project), open_terminal(observer)
+    for terminal in (work, queue):
+        terminal.see("Alt+X open", timeout=16)
+    work.type(f"/research run {task}\r")
+    work.see("registered with OMP")
+    work.type("/research work\r")
+    queue.type("/research queue\r")
+    queue.see(f"{project.name} / {task}")
+    queue.type("\r")
+    for terminal in (work, queue):
+        terminal.see("Awaiting first telemetry event")
+
+    wave, = call(project, "tasks", "queue")["waves"]
+    queued, = wave["data"]["tasks"]
+    attempt = call(project, "tasks", "inspect", task)
+    assert Path(wave["project"]) == project and wave["state"] == "running" and wave["data"]["targets"] == [task], wave
+    assert queued["id"] == task and attempt["approved"] and attempt["started"] is not None, attempt
+    for row in (queued, attempt):
+        assert (row["state"], row["started"], row["telemetry_source"]) == ("running", attempt["started"], "training"), row
+        assert (row["telemetry"] or {}).get("last_event") is None, row
+        assert not row["allocation"]["gpus"], row
+    started_utc = datetime.fromtimestamp(int(attempt["started"] * 1000) / 1000, UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    attempt_text = f"Attempt started {started_utc}"
+    views = {
+        "queue": (queue, {"wave": f"Queue ID {wave['id']}", "task": f"{task} · running", "attempt": attempt_text}),
+        "work": (work, {"task": f"{task}  [running]", "attempt": attempt_text}),
+    }
+    for terminal, identity in views.values():
+        first_visible(terminal, identity, f"running {task} attempt {started_utc}")
+
+    samples = []
+    with ThreadPoolExecutor(max_workers=2) as observers:
+        for step in range(1, STEPS + 1):
+            # Stagger releases across the one-second panel refresh interval.
+            time.sleep(.1 * (step * 7 % 10))
+            loss = step**2
+            expected = {
+                "progress": {"done": step, "total": STEPS, "unit": "optimizer steps"}, "split": "train",
+                "metrics": {"loss": {"value": loss, "unit": "squared error"},
+                            "learning_rate": {"value": .25, "unit": "ratio"}},
+            }
+            display = {"progress": f"{100 * step // STEPS}% {step}/{STEPS} optimizer steps",
+                       "loss": f"train/loss {loss} squared error", "learning_rate": "train/learning_rate 0.25 ratio"}
+            pending = {name: observers.submit(first_visible, terminal, {**identity, **display},
+                                              f"{name} optimizer step {step}/{STEPS} with metrics")
+                       for name, (terminal, identity) in views.items()}
+            (control / str(step)).touch()
+            seen = {name: future.result() for name, future in pending.items()}
+            samples.append({"step": step, "expected": expected, "first_visible": seen})
+
+    if screens:
+        capture(queue, screens / "training-latency-queue.png")
+        capture(work, screens / "training-latency-work.png")
+    (control / "finish").touch()
+    queue.see(f"Queue ID {wave['id']} · priority 0 · finished")
+    final = call(project, "tasks", "inspect", task)
+    assert (final["state"], final["started"], final["exit_code"]) == ("succeeded", attempt["started"], 0), final
+    assert float((project / artifact).read_text(encoding="ascii")) == STEPS * (STEPS + 1) / 4
+
+    emitted = [json.loads(line) for line in (control / "emissions.jsonl").read_text(encoding="ascii").splitlines()]
+    assert len(emitted) == STEPS == len(samples), (len(emitted), len(samples))
+    event_file = project / ".ru-tasks" / "runs" / task / "events.jsonl"
+    events = [json.loads(line) for line in event_file.read_text(encoding="ascii").splitlines()]
+    assert events == [{"v": 1, "rank": 0, "phase": "training", **sample["expected"]} for sample in samples], events
+    previous_visible = 0
+    for sample, emission in zip(samples, emitted, strict=True):
+        step = sample["step"]
+        assert (emission["task"], emission["step"], Path(emission["event_file"])) == (task, step, event_file), emission
+        assert emission["pid"] == emitted[0]["pid"], emission
+        emitted_ns = emission["monotonic_ns"]
+        times = {name: hit["monotonic_ns"] for name, hit in sample["first_visible"].items()}
+        assert previous_visible < emitted_ns <= min(times.values()), (sample, emission)
+        previous_visible = max(times.values())
+        sample["emission"] = {key: emission[key] for key in ("monotonic_ns", "utc_ns")}
+        sample["latency_ms"] = {name: (at - emitted_ns) / 1e6 for name, at in times.items()}
+        sample["latency_ms"]["both"] = (previous_visible - emitted_ns) / 1e6
+
+    rank = ceil(.95 * len(samples))
+    p95 = {view: sorted(sample["latency_ms"][view] for sample in samples)[rank - 1] for view in (*views, "both")}
+    report = {
+        "attempt": {"project": str(project), "task": task, "started_epoch_s": attempt["started"], "started_utc": started_utc,
+                    "wave": wave["id"], "native_job": wave["native_job"], "pid": emitted[0]["pid"], "event_file": str(event_file)},
+        "terminals": {name: terminal.pty.pid for name, (terminal, _) in views.items()},
+        "clock": "Latency uses Windows monotonic nanoseconds from just before recorder append to the first matching ConPTY screen. UTC is Unix epoch nanoseconds.",
+        "emitted_count": len(emitted), "p95_nearest_rank": rank, "p95_ms": p95, "bound_ms": P95_BOUND_MS, "samples": samples,
+    }
+    if screens:
+        (screens / "training-latency.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print("RU_TRAINING_LATENCY", json.dumps(report), flush=True)
+    assert p95["both"] <= P95_BOUND_MS, f"both views p95 {p95['both']:.1f} ms exceeds {P95_BOUND_MS} ms"
+    print(f"PASS: {len(emitted)} optimizer callbacks reached both native views at p95 {p95['both']:.1f} ms.")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--screens", type=Path)
+    parser.add_argument("--training-latency", action="store_true", help="run only the 20-sample Queue and Work latency gate")
     args = parser.parse_args()
     if args.screens:
         args.screens.mkdir(parents=True, exist_ok=True)
@@ -40,9 +174,27 @@ def main():
             return json.loads(result.stdout)
 
         call(root, "install")
+        if args.training_latency:
+            (profile / "omp/agent/research-ultra-ui.json").write_text('{"locale":"en"}', encoding="ascii")
         threads = os.process_cpu_count() or 1
         command = [*manager, "launch", "--no-project-tools", "--no-observatory", "--", "--no-session", "--no-title", "--no-rules",
                    "--no-context-files", "--no-skills", "--no-lsp", "--model", "pixel/gpt-6.2-sol"]
+
+        def register(project, tasks, cpu):
+            plan = project / "plan.json"
+            plan.write_text(json.dumps({"schema": 1, "limits": {"cpu": cpu, "ram_mib": 128}, "tasks": tasks}), encoding="utf-8")
+            call(project, "tasks", "submit", str(plan))
+            call(project, "tasks", "approve", *(task["id"] for task in tasks))
+
+        def open_terminal(project):
+            terminal = Terminal(command, project, env)
+            cleanup.callback(terminal.close)
+            return terminal
+
+        if args.training_latency:
+            training_latency(root, register, open_terminal, call, args.screens)
+            return
+
         projects = [root / "Training", root / "Evaluation"]
         for project in projects:
             project.mkdir()
@@ -52,14 +204,8 @@ def main():
                       "argv": [sys.executable, "-B", str(SOURCE / "tests/task_payload.py"),
                                "barrier", f"{task}.out"], "timeout": 25,
                       "resources": {"cpu": threads, "ram_mib": 48}, "artifacts": [f"{task}.out"]} for task in inventory]
-            plan = project / "plan.json"
-            plan.write_text(json.dumps({"schema": 1, "limits": {"cpu": threads, "ram_mib": 128}, "tasks": tasks}), encoding="utf-8")
-            call(project, "tasks", "submit", str(plan))
-            call(project, "tasks", "approve", *inventory)
-        lead = Terminal(command, projects[0], env)
-        cleanup.callback(lead.close)
-        peer = Terminal(command, projects[1], env)
-        cleanup.callback(peer.close)
+            register(project, tasks, threads)
+        lead, peer = (open_terminal(project) for project in projects)
         lead.see("Alt+X 打开", timeout=16)
         peer.see("Alt+X 打开", timeout=16)
         lead.type("/research run --priority 0 train-probe train-followup\r")

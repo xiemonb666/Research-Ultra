@@ -17,6 +17,13 @@ PAIR_TABLE = """CREATE TABLE IF NOT EXISTS ru_blind_pairs(
 REPORT_TABLE = """CREATE TABLE IF NOT EXISTS ru_blind_reports(
     pair TEXT NOT NULL REFERENCES ru_blind_pairs(id), role TEXT NOT NULL, state TEXT NOT NULL,
     receipt TEXT, report TEXT, PRIMARY KEY(pair,role))"""
+_GENERIC_PRINCIPLES = {
+    "id": "blind-scientific-principles",
+    "version": 1,
+    "text": ("Distinguish observations from inference and ground claims in the released evidence. "
+             "Compare competing explanations against the same controls and state what would change your conclusion. "
+             "Report uncertainty, counterevidence, and the limits of what the evidence supports."),
+}
 INSTRUCTIONS = {
     "sol": "Independently derive the mechanism and a falsifiable prediction from the released material.",
     "astra": "Independently challenge the proposed explanations and specify a discriminating counterexample.",
@@ -26,7 +33,16 @@ INSTRUCTIONS = {
 def packet(evidence, body):
     records = evidence.packet({"evidence": body["evidence"], "bytes": 32768})["records"]
     require(all("shared" not in record for record in records), "blind review requires explicitly released local evidence")
-    return {"question": body["question"], "evidence": records}
+    inputs = {"question": body["question"], "evidence": records}
+    # Older enrollments omit this field and retain their original packet digest.
+    if "principles" in body:
+        principles = body["principles"]
+        keys(principles, "id version text", "blind scientific principles")
+        require(ident(principles.get("id")) == principles["id"], "invalid blind scientific principles ID")
+        bounded_int(principles.get("version"), 1, 2**31 - 1, "blind scientific principles version")
+        label(principles.get("text"), 2048, "blind scientific principles text")
+        inputs["principles"] = principles
+    return inputs
 
 
 def enroll(store, specification):
@@ -36,7 +52,8 @@ def enroll(store, specification):
     output = bounded_int(specification.get("outputTokens"), 1024, 128000, "authorized output ceiling per Agent")
     # Only explicit root references become part of the contract. packet() resolves and checks their closure.
     wall_seconds = bounded_int(specification.get("wallSeconds", 65), 15, 600, "authorized wall seconds per Agent")
-    body = {"question": question, "evidence": specification.get("evidence"), "outputTokens": output, "wallSeconds": wall_seconds}
+    body = {"question": question, "evidence": specification.get("evidence"), "outputTokens": output,
+            "wallSeconds": wall_seconds, "principles": _GENERIC_PRINCIPLES}
     inputs = packet(Evidence(store), body)
     store.db.execute(PAIR_TABLE)
     store.db.execute(REPORT_TABLE)
@@ -57,7 +74,7 @@ def read_pair(store, pair):
 
 def current_input(store, row):
     inputs = packet(Evidence(store), json.loads(row["body"]))
-    require(fingerprint(inputs) == row["input_digest"], "common evidence changed since enrollment")
+    require(fingerprint(inputs) == row["input_digest"], "common blind input changed since enrollment")
     return inputs
 
 

@@ -8,16 +8,16 @@
   <script src="/assets_workbench.js" defer></script>
 </head>
 <body>
-  <a class="skip-link" href="#workspace">Skip to workspace</a>
+  <a id="skip-workspace" class="skip-link" href="#workspace">Skip to workspace</a>
   <header class="topbar">
     <div class="topbar-inner">
       <a class="brand" href="#workspace">
         <svg viewBox="0 0 28 28" aria-hidden="true"><path d="M14 3 25 9v10l-11 6L3 19V9Z"/><path d="m3 9 11 6 11-6M14 15v10M8.5 6l11 6v4"/></svg>
-        <span>Research Ultra<span class="brand-subtitle">Asset Workbench</span></span>
+        <span>Research Ultra<span id="brand-subtitle" class="brand-subtitle">Research workbench</span></span>
       </a>
       <nav class="primary-nav" aria-label="Research assets">
-        <button id="tab-principles" type="button" data-tab="rpg" aria-current="page">Principles</button>
-        <button id="tab-knowledge" type="button" data-tab="rkg">Knowledge</button>
+        <button id="tab-principles" type="button" data-tab="rpg" aria-current="page"><span class="nav-code">RPG</span><span id="principles-label">Principles</span></button>
+        <button id="tab-knowledge" type="button" data-tab="rkg"><span class="nav-code">RKG</span><span id="knowledge-label">Knowledge graph</span></button>
       </nav>
       <div class="session-tools">
         <span id="project-label" class="project-label"></span>

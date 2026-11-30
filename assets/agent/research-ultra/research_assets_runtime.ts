@@ -1,6 +1,8 @@
+import { Database } from "bun:sqlite";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { isAbsolute, join, dirname } from "node:path";
 import { createHash } from "node:crypto";
+import { lstatSync, realpathSync, watch, type FSWatcher } from "node:fs";
 import type { ProjectActor, ProjectDriver } from "./research_project_client";
 import { inProject } from "./research_project_client";
 
@@ -10,9 +12,10 @@ const MAX_REQUEST = 2 * 1024 * 1024;
 const MAX_RESULT = 2 * 1024 * 1024;
 const REQUEST_MS = 5000;
 const MAX_POLICY_BYTES = 5300;
-const MAINTENANCE_INTERVAL = 6000;
+const MAINTENANCE_DELAY_MS = 500;
+const POLICY_UNAVAILABLE = "Research Ultra could not verify current RPG principles. Read research_principles effective before a governed decision.";
 
-export interface AssetsDriver { project: ProjectDriver; args: string[]; env: Record<string, string | undefined> }
+export interface AssetsDriver { project: ProjectDriver; catalog: string; registry: string; args: string[]; env: Record<string, string | undefined> }
 export function assetsDriver(project: ProjectDriver): AssetsDriver | undefined {
 	const db = process.env.OMP_RU_ASSETS_DB, network = process.env.OMP_RU_ASSETS_NETWORK;
 	if (!db || !network || !isAbsolute(db) || !isAbsolute(network)) return;
@@ -20,7 +23,7 @@ export function assetsDriver(project: ProjectDriver): AssetsDriver | undefined {
 	env.PYTHONIOENCODING = "utf-8";
 	env.OMP_RU_KNOWLEDGE_DB = project.knowledge;
 	env.OMP_RU_NETWORK_DB = network;
-	return { project, args: [project.python, "-B", join(dirname(project.driver), "research_assets.py"),
+	return { project, catalog: db, registry: network, args: [project.python, "-B", join(dirname(project.driver), "research_assets.py"),
 		"--db", db, "--network", network, "--project", project.root], env };
 }
 
@@ -43,42 +46,247 @@ interface EffectivePrinciples {
 	principles: { id: string; version: number; title: string; summary: string; scope: string; level: string; task_kinds?: string[] }[];
 	conflicts: unknown[];
 	blocked: boolean;
+	recheck_at: number | null;
+	context: { project: string; session: string; root: string; role: string };
 }
-interface MaintenanceResult { items: { event: number; kind: string; task: string; draft?: string | null }[] }
-interface UpdateResult { items: { event: number; id: string; version: number | null; action: string }[] }
+interface PolicyRead { policy: EffectivePrinciples; checked_at: number; anchor: string; locator: string }
+interface MaintenanceProgress { cursor: number | null; head: number | null }
 interface DecisionResult { event: number }
-interface BoundaryResult { policy: EffectivePrinciples; maintenance: MaintenanceResult; updates: UpdateResult;
-	related: { id: string; version: number; kind: string; validation: string }[] }
+interface DatabaseObservation {
+	db: Database;
+	mark: string;
+	version(): number;
+	current(): boolean;
+}
+interface AssetClock { catalog: string; registry: string }
+interface PolicyCache {
+	identity: ProjectActor;
+	clock: AssetClock;
+	binding: { project: string; anchor: string; locator: string };
+	checkedAt: number;
+	recheckAt: number | null;
+	text: string;
+}
 
 // Existing run targets are checked by the task driver at dispatch, including when the catalog is unavailable.
 const PROJECT_DECISIONS = { science_question: true, science_experiment: true, harness_enroll: true, harness_stage: true, advance: true, reopen: true };
-const RESEARCH_QUERY = /\b(?:experiment|hypothes\w+|research|mechanism|baseline|architecture|ablation|counterexample)\b|研究|机制|实验|对照|架构|假设|反例|复验|迁移/u;
-const COMMON_QUERY_WORD = /^(?:research|mechanism|experiment|architecture|baseline|hypothesis|about|could|explain|compare|prior|which)$/i;
+
+function sameActor(current: ProjectActor | undefined, origin: ProjectActor) {
+	return current !== undefined && current.session === origin.session && current.root === origin.root && current.native === origin.native &&
+		current.depth === origin.depth && current.role === origin.role && current.parent === origin.parent;
+}
+
+function databaseMark(path: string) {
+	const stat = lstatSync(path, { bigint: true });
+	if (!stat.isFile() || realpathSync(path) !== path) throw new Error("Research asset database path changed.");
+	// Keep writes and WAL checkpoints out of the file identity. The clocks below detect committed changes.
+	return `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
+}
+
+function observe(path: string): DatabaseObservation {
+	const mark = databaseMark(path);
+	const db = new Database(path, { readonly: true, create: false });
+	try {
+		db.exec("PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=0");
+		return {
+			db, mark,
+			version() {
+				return db.query<{ data_version: number }, []>("PRAGMA data_version").get()!.data_version;
+			},
+			current: () => databaseMark(path) === mark,
+		};
+	} catch (error) {
+		db.close();
+		throw error;
+	}
+}
+
+async function observeAssets<T>(driver: AssetsDriver, work: (catalog: DatabaseObservation, registry: DatabaseObservation) => T | Promise<T>) {
+	// Keep observation handles short-lived, including on Windows where an open handle can obstruct replacement.
+	const catalog = observe(driver.catalog);
+	try {
+		const registry = observe(driver.registry);
+		try { return await work(catalog, registry); } finally { registry.db.close(); }
+	} finally { catalog.db.close(); }
+}
+
+function policyClock(catalog: DatabaseObservation, registry: DatabaseObservation,
+	{ project, anchor, locator }: PolicyCache["binding"], session: string): AssetClock | undefined {
+	// This observes invalidation only. Python verifies enrollment, native identity, authority and the effective rules.
+	const catalogVersion = catalog.version(), registryVersion = registry.version();
+	const tip = catalog.db.query<{ seq: number; at: number }, []>("SELECT seq,at FROM asset_events ORDER BY seq DESC LIMIT 1").get();
+	const exists = registry.db.query("SELECT 1 FROM sqlite_schema WHERE name='checkout_rebinds' AND type='table'").get();
+	const rebind = exists && registry.db.query("SELECT 1 FROM checkout_rebinds WHERE project=? AND done=0 LIMIT 1").get(project);
+	const { value } = registry.db.query<{ value: string }, [string, string, string, string]>(`SELECT json_array(
+		(SELECT json_array(path) FROM projects WHERE id=?1),
+		(SELECT json_array(id,root,role,depth) FROM actors WHERE project=?1 AND session=?2),
+		(SELECT json_array(locator,anchor,event,digest) FROM asset_authorities
+			WHERE locator=?3 OR anchor=?4 ORDER BY (locator=?3) DESC LIMIT 1),
+		(SELECT json_group_array(json_array(a,b,since)) FROM (
+			SELECT a,b,since FROM grants WHERE (a=?1 OR b=?1)
+			AND EXISTS (SELECT 1 FROM json_each(scopes) WHERE value='governance') ORDER BY a,b))) AS value`).get(project, session, locator, anchor)!;
+	if (!catalog.current() || !registry.current() || catalogVersion !== catalog.version() || registryVersion !== registry.version()) return;
+	return { catalog: `${catalog.mark}:${tip?.seq ?? 0}:${tip?.at ?? 0}`, registry: `${registry.mark}:${Boolean(rebind)}:${value}` };
+}
+
+function renderPolicy(policy: EffectivePrinciples) {
+	if (!policy.principles.length && !policy.conflicts.length && !policy.blocked) return "";
+	const lines = [];
+	if (policy.blocked) {
+		lines.push("An unresolved HARD principle conflict blocks new governed decisions. Open research_principles conflicts.");
+	} else if (policy.conflicts.length) {
+		lines.push("Review scoped RPG conflicts with research_principles conflicts before relying on the affected rules.");
+	}
+	if (policy.principles.length) lines.push(`Research Ultra RPG current effective snapshot ${policy.digest.slice(0, 16)}. Use current versions when past notes differ.`);
+	let bytes = Buffer.byteLength(lines.join("\n"));
+	const truncated = "Read research_principles effective for the complete current inventory before making a governed decision.";
+	for (const item of policy.principles) {
+		const scope = item.task_kinds?.length ? `${item.scope}, ${item.task_kinds.join(", ")}` : item.scope;
+		const line = `${item.level} ${item.id}@${item.version} [${scope}] ${item.summary.replace(/\s+/g, " ")}`;
+		bytes += 1 + Buffer.byteLength(line);
+		if (bytes + 1 + truncated.length > MAX_POLICY_BYTES) {
+			lines.push(truncated);
+			break;
+		}
+		lines.push(line);
+	}
+	return lines.join("\n");
+}
+
+function validTime(checkedAt: number, recheckAt: number | null) {
+	const now = Date.now() / 1000;
+	return Number.isFinite(checkedAt) && now + 0.001 >= checkedAt && (recheckAt === null || now < recheckAt);
+}
+
+function installMaintenance(pi: ExtensionAPI, driver: AssetsDriver, actor: (ctx: ExtensionContext) => ProjectActor | undefined) {
+	const directory = join(driver.project.root, ".ru-tasks"), path = join(directory, "state.sqlite");
+	type Attachment = { ctx: ExtensionContext; origin: ProjectActor; lifetime: AbortController; watcher?: FSWatcher; queued: boolean; processed?: string };
+	let active: Attachment | undefined;
+	let flight = false;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const stop = () => {
+		if (timer) clearTimeout(timer);
+		timer = undefined;
+		const old = active;
+		active = undefined;
+		old?.lifetime.abort();
+		old?.watcher?.close();
+	};
+	function schedule(target: Attachment) {
+		if (target !== active) return;
+		target.queued = true;
+		if (flight || timer) return;
+		timer = setTimeout(() => {
+			timer = undefined;
+			if (active !== target) return;
+			target.queued = false;
+			flight = true;
+			void catchUp(target).catch(() => {}).finally(() => {
+				flight = false;
+				if (active?.queued) schedule(active);
+			});
+		}, MAINTENANCE_DELAY_MS);
+		timer.unref();
+	}
+	async function catchUp(target: Attachment) {
+		const { ctx, origin, lifetime } = target;
+		if (!await inProject(driver.project, ctx) || target !== active || ctx.sessionManager.getSessionId() !== origin.session) return;
+		if (!target.watcher && lstatSync(directory).isDirectory() && realpathSync(directory) === directory) {
+			try {
+				const watcher = watch(directory, { persistent: false }, (_event, file) => {
+					if (file === "events.signal" || file === null) schedule(target);
+				});
+				const lost = () => {
+					if (target.watcher !== watcher) return;
+					target.watcher = undefined;
+					watcher.close();
+				};
+				watcher.on("error", lost).on("close", lost);
+				target.watcher = watcher;
+			} catch { /* The next work or session boundary checks the durable ledger. */ }
+		}
+		const source = observe(path);
+		let head: number;
+		try {
+			head = source.db.query<{ head: number }, []>("SELECT coalesce(max(seq),0) AS head FROM events").get()!.head;
+			if (!source.current()) return;
+		} finally { source.db.close(); }
+		if (target.processed === `${source.mark}:${head}`) return;
+		const result = await assetRequest<MaintenanceProgress>(driver, origin, "common", "maintenance_catch_up", {}, undefined, lifetime.signal);
+		if (target !== active || result.cursor === null || result.head === null) return;
+		target.processed = `${source.mark}:${result.cursor}`;
+		if (result.cursor < result.head) schedule(target);
+	}
+	const attach = (_event: unknown, ctx: ExtensionContext) => {
+		stop();
+		const origin = actor(ctx);
+		if (origin?.role !== "main") return;
+		active = { ctx, origin, lifetime: new AbortController(), queued: false };
+		schedule(active);
+	};
+	pi.on("session_start", attach);
+	pi.on("session_switch", attach);
+	pi.on("session_branch", attach);
+	pi.on("session_clear", attach);
+	pi.on("session_shutdown", stop);
+	pi.on("agent_end", (_event, ctx) => {
+		if (active?.origin.session === ctx.sessionManager.getSessionId()) schedule(active);
+		else attach(_event, ctx);
+	});
+}
 
 export function installAssets(pi: ExtensionAPI, project: ProjectDriver, actor: (ctx: ExtensionContext) => ProjectActor | undefined) {
 	const driver = assetsDriver(project);
 	if (!driver) return;
-	const refreshTimes = new Map<string, number>();
-	const lookups = new Map<string, string[]>();
+	let cache: PolicyCache | undefined;
 	let generation = 0;
+	let lifetime = new AbortController();
 	const reset = () => {
 		generation++;
-		refreshTimes.clear();
-		lookups.clear();
+		cache = undefined;
+		lifetime.abort();
+		lifetime = new AbortController();
 	};
+	pi.on("session_start", reset);
 	pi.on("session_switch", reset);
+	pi.on("session_branch", reset);
 	pi.on("session_clear", reset);
+	pi.on("session_tree", reset);
 	pi.on("session_shutdown", reset);
-	pi.on("before_agent_start", (event, ctx) => {
-		if (event.reason !== "prompt") return;
-		const session = ctx.sessionManager.getSessionId();
-		const prompt = event.prompt.slice(0, 600).toLowerCase();
-		lookups.delete(session);
-		if (!RESEARCH_QUERY.test(prompt)) return;
-		const candidates = prompt.match(/[a-z][a-z0-9_-]{3,31}|[\p{Script=Han}]{3,16}/gu) ?? [];
-		const terms = [...new Set(candidates.filter(term => !COMMON_QUERY_WORD.test(term)))].slice(0, 3);
-		if (terms.length) lookups.set(session, terms);
-	});
+	installMaintenance(pi, driver, actor);
+
+	async function currentPolicy(origin: ProjectActor, attached: () => boolean, signal: AbortSignal) {
+		const previous = cache;
+		if (previous && sameActor(previous.identity, origin) && validTime(previous.checkedAt, previous.recheckAt)) {
+			const hit = await observeAssets(driver, (catalog, registry) => {
+				const clock = policyClock(catalog, registry, previous.binding, origin.session);
+				return clock?.catalog === previous.clock.catalog && clock.registry === previous.clock.registry;
+			}).catch(() => false);
+			if (!attached()) return "";
+			if (hit && validTime(previous.checkedAt, previous.recheckAt)) return previous.text;
+		}
+		cache = undefined;
+		const budget = AbortSignal.any([signal, AbortSignal.timeout(REQUEST_MS)]);
+		for (let attempt = 0; attempt < 2 && attached() && !budget.aborted; attempt++) {
+			const read = await observeAssets(driver, async (catalog, registry) => {
+				const catalogVersion = catalog.version(), registryVersion = registry.version();
+				const { policy, checked_at, anchor, locator } = await assetRequest<PolicyRead>(driver, origin, "common", "policy", {}, undefined, budget);
+				if (!attached()) return;
+				const { project, session, root, role } = policy.context;
+				if (session !== origin.session || root !== origin.root || role !== origin.role) throw new Error("Research policy context changed.");
+				const binding = { project, anchor, locator };
+				const clock = policyClock(catalog, registry, binding, origin.session);
+				if (!clock || catalogVersion !== catalog.version() || registryVersion !== registry.version() || !validTime(checked_at, policy.recheck_at)) return;
+				return { identity: origin, binding, clock, checkedAt: checked_at, recheckAt: policy.recheck_at, text: renderPolicy(policy) };
+			});
+			if (!attached()) return "";
+			if (read && validTime(read.checkedAt, read.recheckAt)) {
+				cache = read;
+				return read.text;
+			}
+		}
+		return POLICY_UNAVAILABLE;
+	}
 	const register = (domain: "rpg" | "rkg", name: string, label: string, description: string) => pi.registerTool({
 		name, label, description, approval: "read", loadMode: "essential", strict: false,
 		parameters: pi.zod.object({ operation: pi.zod.string(), data: pi.zod.record(pi.zod.string(), pi.zod.unknown()).optional(), key: pi.zod.string().optional() }),
@@ -88,6 +296,8 @@ export function installAssets(pi: ExtensionAPI, project: ProjectDriver, actor: (
 				if (!origin || !await inProject(project, ctx)) throw new Error("Research assets require a verified project participant.");
 				const op = args.operation;
 				const lane = op.startsWith("common:") ? "common" : domain === "rkg" && op.startsWith("evidence:") ? "evidence" : domain;
+				if (op === "common:maintenance_catch_up") throw new Error("Use common:maintenance to inspect committed review work.");
+				if (op === "common:policy" || op === "common:principle_status") throw new Error("Use research_principles effective to inspect the current scope.");
 				const result = await assetRequest(driver, origin, lane, lane === domain ? op : op.slice(op.indexOf(":") + 1),
 					args.data ?? {}, args.key, signal);
 				return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
@@ -97,58 +307,31 @@ export function installAssets(pi: ExtensionAPI, project: ProjectDriver, actor: (
 		},
 	});
 	register("rpg", "research_principles", "Research principles", [
-		"Manage research principles in RPG. Recognize explicit requests for durable rules, project mission, stage goals, and session constraints.",
-		"Use effective for the current scoped rules, list for summaries, get {id,version} for full text, history and diff for revisions, and impact for affected scopes.",
-		"Use propose {id,expected:0,title,summary,body,scope,level,projects?,session?,stage?}. Scope is global, project, stage or session. Level is HARD, DEFAULT or GUIDANCE. A global proposal has no projects list, and 'wait for approval' is implicit.",
-		"Use revise {id,expected,changes} or rollback {id,expected,version,reason} with a stable key. Approval, activation, exceptions and deletions are operator decisions in the RPG workbench.",
-		"Use common:decision {kind,subject,reason,knowledge:[{id,version}]} for significant commitments. Link exact RKG and experiment versions. A policy is normative; evidence remains separate.",
+		"Read scoped rules with effective, conflicts, or get {id,version}. For durable rules, missions or scoped constraints use help, then propose or revise with a stable key. Operator approval governs activation and exceptions.",
+		"Record significant commitments with common:decision {kind,subject,reason,knowledge:[{id,version}]}; pin exact evidence separately.",
 	].join(" "));
 	register("rkg", "research_graph", "Research knowledge graph", [
-		"Search the authorized RKG before designing mechanisms, choosing experiments, reviewing failures or transferring knowledge. search {query?,kind?,category?,project?,tag?,status?,evidence_kind?,limit?}; get {id,version?}; graph {id,mode:'ancestors'|'descendants'|'neighborhood',depth?}.",
-		"A result uses create {id?,kind:'experiment_result',title,summary,body,evidence?:[[id,version]]}. Link a new node to an existing source with edge {action:'create',kind:'derived_from',source,target,reason}.",
-		"Save durable ideas, alternatives, deductions, results and failure boundaries using create. Give writes a stable key and revisions the current expected version. Use evidence-backed contribute, edge, review, and history; preserve counterexamples and abandoned ideas. Experiment exit alone cannot justify a verified claim.",
-		"Use help for operation shapes. Open verified execution evidence with evidence:open {id,version}; use the evidence ID listed in the draft, not the task ID. For an unlinked execution, use evidence:append {expected:0,source:{kind:'task',id,version}}.",
-		"Use common:maintenance to see pending source events, then common:maintenance_resolve {event,node} after citing the source in the node, or {event,reason} for a non-transferable observation. Use common:subscribe, common:updates and common:ack for relevant authorized changes.",
+		"Read matching authorized RKG records on demand with search {query,kind?,limit?}, then get {id,version}. Use help for write shapes; record durable findings and counterexamples with exact evidence and stable keys.",
+		"Open execution sources with evidence:open {id,version} using the source evidence ID. Exit status alone is insufficient for a verified claim.",
+		"At relevant handoffs inspect common:maintenance or common:updates. Cite the source or a non-transferable rationale in common:maintenance_resolve.",
 	].join(" "));
 	pi.on("context", async ({ messages }, ctx) => {
-		const attached = generation;
+		const hasOverlay = messages.some(message => message.role === "custom" && message.customType === OVERLAY);
+		const prior = hasOverlay ? messages.filter(message => message.role !== "custom" || message.customType !== OVERLAY) : messages;
+		const stripped = hasOverlay ? { messages: prior } : undefined;
+		const turn = generation;
 		const origin = actor(ctx);
-		if (!origin || !await inProject(project, ctx).catch(() => false)) return;
+		if (!origin) return stripped;
 		const { sessionManager: manager } = ctx;
-		let output: string[];
-		try {
-			const now = Date.now();
-			const refresh = now - (refreshTimes.get(origin.session) ?? 0) >= MAINTENANCE_INTERVAL;
-			const terms = lookups.get(origin.session);
-			const { policy, maintenance, updates, related } = await assetRequest<BoundaryResult>(driver, origin, "common", "boundary", { maintain: refresh, terms });
-			if (terms === lookups.get(origin.session)) lookups.delete(origin.session);
-			if (refresh) refreshTimes.set(origin.session, now);
-			output = [`Research Ultra RPG current effective snapshot ${policy.digest.slice(0, 16)}. Use current versions when past notes differ.`];
-			let bytes = Buffer.byteLength(output[0]!);
-			for (const item of policy.principles) {
-				const scope = item.task_kinds?.length ? `${item.scope}, ${item.task_kinds.join(", ")}` : item.scope;
-				const line = `${item.level} ${item.id}@${item.version} [${scope}] ${item.summary.replace(/\s+/g, " ")}`;
-				bytes += Buffer.byteLength(line);
-				if (bytes > MAX_POLICY_BYTES) {
-					output.push("Read research_principles effective for the complete current inventory before making a governed decision.");
-					break;
-				}
-				output.push(line);
-			}
-			if (policy.blocked) output.push("An unresolved HARD principle conflict blocks new governed decisions. Open research_principles conflicts.");
-			for (const { event, kind, task, draft } of maintenance.items.slice(0, 4)) {
-				output.push(`RKG maintenance: project ledger #${event}, ${task}, ${kind}.${draft ? ` Open draft ${draft} to inspect the execution source and record the scientific finding or failure boundary.` : " Assess durable knowledge before stage handoff."}`);
-			}
-			if (updates.items.length) output.push(`RKG has ${updates.items.length} scoped subscription updates. Use common:updates to inspect exact IDs.`);
-			if (related.length) output.push(`RKG related records: ${related.map(item => `${item.id}@${item.version} (${item.kind}, ${item.validation})`).join("; ")}. Check applicability before reuse.`);
-		} catch {
-			output = ["Research Ultra could not verify the current RPG principles. Refresh with research_principles before any governed decision or new formal experiment; treat historical policy text as archival."];
-		}
-		// A child-completion entry may advance the journal while the policy is being read.
-		if (generation !== attached || manager.getSessionId() !== origin.session) return;
-		return { messages: [...messages.filter(msg => msg.role !== "custom" || msg.customType !== OVERLAY), {
-			role: "custom", customType: OVERLAY, content: output.join("\n"), display: false, timestamp: 0,
-		}] };
+		const leaf = manager.getLeafId(), file = manager.getSessionFile(), cwd = ctx.cwd;
+		const attached = () => {
+			if (turn !== generation || manager.getSessionId() !== origin.session || manager.getLeafId() !== leaf || manager.getSessionFile() !== file || ctx.cwd !== cwd) return false;
+			return sameActor(actor(ctx), origin);
+		};
+		if (!await inProject(project, ctx).catch(() => false) || !attached()) return stripped;
+		const text = await currentPolicy(origin, attached, lifetime.signal).catch(() => POLICY_UNAVAILABLE);
+		if (!text || !attached()) return stripped;
+		return { messages: [...prior, { role: "custom", customType: OVERLAY, content: text, display: false, timestamp: 0 }] };
 	});
 
 	return async (ctx: ExtensionContext, origin: ProjectActor, action: string, data: object, callId: string, signal?: AbortSignal) => {
