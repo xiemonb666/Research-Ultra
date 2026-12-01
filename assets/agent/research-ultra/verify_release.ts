@@ -1,12 +1,13 @@
 // Run through `research_ultra.py doctor`: no user prompt and no provider request.
 import assert from "node:assert/strict";
-import { resolve } from "node:path";
+import { readFile, realpath } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { getAgentDir, getStatsDbPath } from "@oh-my-pi/pi-utils";
 import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { resolveAdvisorRoleSelection, resolveAgentModelSelection, resolveModelRoleValue } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
-import { loadSkills } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
+import { getActiveSkills } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { discoverAgents } from "@oh-my-pi/pi-coding-agent/task/discovery";
 
 export default function (pi: ExtensionAPI) {
@@ -50,12 +51,26 @@ export default function (pi: ExtensionAPI) {
 			assert.equal(advisor?.model.id, "gpt-6.2-astra");
 			assert.equal(advisor.thinkingLevel, "max");
 			assert.equal(session.getAdvisorStatusOverview().advisors.find(a => a.name === "Research Reviewer")?.status, "running");
-			const skills = (await loadSkills({ cwd: ctx.cwd })).skills.map(skill => skill.name);
-			for (const name of ["research-ultra", "research-harness"]) assert.ok(skills.includes(name));
+			const skills = getActiveSkills();
+			for (const name of ["research-ultra", "research-harness"]) {
+				const skill = skills.find(candidate => candidate.name === name);
+				assert.ok(skill, name);
+				assert.equal(await realpath(skill.filePath), await realpath(join(getAgentDir(), "skills", name, "SKILL.md")));
+				assert.ok((await readFile(skill.filePath)).length > 0);
+			}
+			step = "skill-resources";
+			const guides: string[] = JSON.parse(process.env.OMP_RU_GUIDES ?? "[]");
+			const base = skills.find(skill => skill.name === "research-ultra")!.baseDir;
+			assert.equal(resolve(base), resolve(process.env.OMP_RU_GUIDE_ROOT ?? base));
+			for (const guide of guides) {
+				const path = resolve(base, guide);
+				assert.equal(await realpath(path), path);
+				assert.ok((await readFile(path)).length > 0, guide);
+			}
 			assert.ok(pi.getAllTools().some(tool => tool.name === "recall"));
 			assert.ok(!pi.getAllTools().some(tool => tool.name === "clm_packet"));
 			process.stdout.write(`RU_RELEASE ${JSON.stringify({ ok: true, profile: "isolated", maxRoles: roles.length,
-				advisor: "astra:max", skills: 2, candidateEnabled: false, inference: false })}\n`);
+				advisor: "astra:max", skills: 2, guideResources: guides.length, candidateEnabled: false, inference: false })}\n`);
 		} catch {
 			process.stdout.write(`RU_RELEASE ${JSON.stringify({ ok: false, step })}\n`);
 		}

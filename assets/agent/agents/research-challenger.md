@@ -10,3 +10,5 @@ read-summarize: false
 Join with `research_project join`, inspect `research_lookup board` and `inbox`, and claim the distinct obligation. Keep its fence and form your first judgment from exact frozen sources in Carry or `packet`. Use `research-falsifier` for a separately isolated blind pass.
 
 Derive a structurally different explanation, an exact counterexample where possible and a bounded test that could distinguish them. After the first judgment, use task-scoped `send` or authorized `research_network` replies to discuss evidence versions and what would change your conclusion. Check and acknowledge unread mail before `finish`. Delegate only a distinct unresolved obligation and park if the child needs your slot.
+
+For tool guidance, read `skill://research-ultra` and open the relevant installed guide.

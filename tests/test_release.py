@@ -1,5 +1,5 @@
 import json
-from contextlib import redirect_stderr
+from contextlib import closing, redirect_stderr
 from io import StringIO
 import os
 from pathlib import Path
@@ -14,6 +14,77 @@ import research_ultra as ru
 
 
 class ReleaseContract(unittest.TestCase):
+    def test_install_projects_guides_and_repairs_missing_without_overwriting_edits(self):
+        with tempfile.TemporaryDirectory() as td, patch.object(ru, "omp_binary", return_value="native-omp"):
+            root = Path(td).resolve() / "isolated"
+            state = ru.install(root, ru.SOURCE)
+            skill = ru.profile(root) / ru.GUIDE_PREFIX
+            guide = skill / "RU-SKB.zh-CN.md"
+            original = (ru.SOURCE / guide.name).read_bytes()
+            self.assertEqual(guide.read_bytes(), original)
+            image = "assets/docs/control-center-network.png"
+            self.assertEqual((skill / image).read_bytes(), (ru.SOURCE / image).read_bytes())
+            guide.unlink()
+            with self.assertRaisesRegex(ru.ResourceError, "RU-SKB.zh-CN.md"):
+                ru.invocation(root, state, ["--no-tools"])
+            self.assertEqual(ru.install(root, ru.SOURCE), state)
+            self.assertEqual(guide.read_bytes(), original)
+            guide.write_bytes(b"operator note")
+            with self.assertRaisesRegex(ru.ResourceError, "drift"):
+                ru.install(root, ru.SOURCE)
+            self.assertEqual(guide.read_bytes(), b"operator note")
+
+    def test_omitted_guide_bad_anchor_and_missing_runtime_import_fail_pack(self):
+        metadata = ru.release(ru.SOURCE)
+        with self.assertRaisesRegex(ru.ResourceError, "RU-SKB.zh-CN.md"):
+            ru.bundle(ru.SOURCE, {**metadata, "extras": [name for name in metadata["extras"] if name != "RU-SKB.zh-CN.md"]})
+        files = ru.bundle(ru.SOURCE, metadata)
+        files["README.md"] += b"\n[broken](TASKS.zh-CN.md#unpublished-heading)\n"
+        with self.assertRaisesRegex(ru.ResourceError, "missing heading"):
+            ru.guide_projection(files, strict=True)
+        with self.assertRaisesRegex(ru.ResourceError, "missing runtime import: ./research_network_runtime"):
+            ru.bundle(ru.SOURCE, {**metadata, "assets": [name for name in metadata["assets"]
+                                                       if name != "research-ultra/research_network_runtime.ts"]})
+
+    def test_readonly_service_probe_distinguishes_empty_and_corrupt_knowledge(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            runtime = ru.SOURCE / ru.AGENT_PREFIX / ru.RUNNER
+            release = ru.release(ru.SOURCE)["id"]
+            kwargs = {"prepare": False}
+            self.assertEqual(ru.service_preflight(root, runtime, release, root, {"knowledge"}, **kwargs)["knowledge"],
+                             "uninitialized")
+            bank = root / "knowledge.sqlite"
+            self.assertFalse(bank.exists())
+            bank.write_bytes(b"existing corrupt knowledge authority")
+            self.assertEqual(ru.service_preflight(root, runtime, release, root, {"knowledge"}, **kwargs)["knowledge"],
+                             "unavailable")
+            self.assertEqual(bank.read_bytes(), b"existing corrupt knowledge authority")
+            [event] = (root / ru.HEALTH_LOG).read_text().splitlines()
+            observed = json.loads(event)
+            self.assertEqual((observed["component"], observed["phase"]), ("knowledge", "detected"))
+            self.assertTrue(observed["code"].startswith("backend-unavailable-"))
+
+    def test_governed_checkout_does_not_seed_replacement_authorities(self):
+        with tempfile.TemporaryDirectory() as td, patch.object(ru, "omp_binary", return_value="native-omp"):
+            base = Path(td).resolve()
+            root, project = base / "profile", base / "checkout"
+            project.mkdir()
+            state = ru.install(root, ru.SOURCE)
+            plan = project / "plan.json"
+            plan.write_text('{"schema":1,"limits":{"cpu":1,"ram_mib":128,"agent":1},"tasks":[{"id":"bound"}]}')
+            runtime = ru.SOURCE / ru.AGENT_PREFIX / ru.RUNNER
+            subprocess.run([sys.executable, "-B", str(runtime / "tasks.py"), "--project", str(project), "submit", str(plan)],
+                           check=True, capture_output=True, timeout=5)
+            with closing(sqlite3.connect(project / ".ru-tasks" / "state.sqlite")) as db, db:
+                db.execute("INSERT INTO settings VALUES('rpg_catalog',?)", (json.dumps("a" * 64),))
+            with patch.object(Path, "cwd", return_value=project):
+                _, env = ru.invocation(root, state, [])
+            services = json.loads(env["OMP_RU_SERVICE_HEALTH"])
+            self.assertEqual((services["network"], services["assets"]), ("unavailable", "unavailable"))
+            self.assertFalse((root / "collaboration.sqlite").exists())
+            self.assertFalse((root / "research-assets.sqlite").exists())
+
     def test_version_switch_rollback_uninstall_never_import_private_state(self):
         with tempfile.TemporaryDirectory(prefix="Research Ultra 测试 ") as td:
             root = Path(td).resolve() / "private"
@@ -166,7 +237,7 @@ class ReleaseContract(unittest.TestCase):
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_bytes(data)
             # Model a previous auditor that only supported Sol and did not ship extra files.
-            prior = {k: v for k, v in current.items() if k != "extras"} | {"id": "0.0.1"}
+            prior = {k: v for k, v in current.items() if k not in {"extras", "skill_resources"}} | {"id": "0.0.1"}
             (prior_tree / "release.json").write_text(json.dumps(prior), encoding="utf-8")
             old_script = prior_tree / "assets" / "agent" / "research-ultra" / "cache_audit.py"
             old_text = old_script.read_text(encoding="utf-8").replace(

@@ -4,7 +4,7 @@ import { dirname, isAbsolute } from "node:path";
 import { indexedHistory } from "./control_center_data";
 import { indexedRequests, taskEvents } from "./control_center_observation";
 import { labEvidence, memoryEvidence, projectEvidence } from "./control_center_evidence";
-import { operationalEvidence } from "./control_center_operations";
+import { operationalEvidence, releaseHealth } from "./control_center_operations";
 import { nativeEvidence } from "./control_center_native";
 import { researchEvidence } from "./control_center_research";
 import { linkedProjects, projectScope } from "./control_center_scope";
@@ -14,7 +14,7 @@ import { projectBehavior, projectDriver, projectGoal, projectTodos } from "./res
 import type { GoalView } from "./control_center_goals";
 import type { BehaviorView } from "./control_center_governance";
 
-export type DiskKind = "history" | "requests" | "lab" | "operations" | "project" | "memory" | "ledger" | "tasks" | "scope" | "research" | "native" | "linked" | "knowledge" | "queue" | "goals" | "behavior";
+export type DiskKind = "history" | "requests" | "lab" | "operations" | "release-health" | "project" | "memory" | "ledger" | "tasks" | "scope" | "research" | "native" | "linked" | "knowledge" | "queue" | "goals" | "behavior";
 export interface DiskRequest { id: number; kind: DiskKind; path: string; now: number; scope?: string; rootFile?: string; session?: string }
 
 interface Observed { path: string; inode: bigint; db: Database; stamp?: string; at?: number }
@@ -131,6 +131,7 @@ self.onmessage = async ({ data }: MessageEvent<DiskRequest>) => {
 			case "requests": value = indexedRequests(path, scope, rootFile, now); break;
 			case "lab": value = await labEvidence(path, scope); break;
 			case "operations": value = await operationalEvidence(path); break;
+			case "release-health": value = await releaseHealth(path); break;
 			case "project": value = await projectEvidence(path); break;
 			case "memory": value = memoryEvidence(path, now); break;
 			case "ledger": value = await realpath(path) === path ? taskEvents(path, dirname(dirname(path))) : { state: "unavailable" }; break;

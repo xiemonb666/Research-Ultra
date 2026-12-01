@@ -5,11 +5,28 @@ description: Run evidence-first AI research in OMP: blind mechanism and falsific
 
 # Research Ultra
 
+## Installed guides
+
+Use `read` on the matching URI from the main Agent or a child. Select the guide for the current task.
+
+| Topic | Guide |
+| --- | --- |
+| Installation, toolchain and rollback | `skill://research-ultra/README.md` |
+| Shared Todo, evidence and recovery | `skill://research-ultra/MANUAL.zh-CN.md` |
+| Scheduler, experiment receipts and training progress | `skill://research-ultra/TASKS.zh-CN.md` · `skill://research-ultra/GPU-TELEMETRY.zh-CN.md` |
+| Publishing or linking RU-SKB knowledge | `skill://research-ultra/RU-SKB.zh-CN.md` |
+| Principles, governance and the knowledge graph | `skill://research-ultra/RPG-RKG.zh-CN.md` |
+| Scientific questions, controls and experiments | `skill://research-ultra/SCIENTIFIC-DISCOVERY.zh-CN.md` |
+| Network permissions, communication and impact | `skill://research-ultra/COLLABORATION-IMPACT.zh-CN.md` |
+| Control Center, Advisor and observability | `skill://research-ultra/CONTROL-CENTER.zh-CN.md` |
+| Harness² methods | `skill://research-harness` |
+| Optional CLM and context accounting | `skill://research-ultra/CLM-STUDY.md` · `skill://research-ultra/CONTEXT-BUDGET.md` |
+
 ## Establish what is being tested
 
 1. Identify the checkout, data and code revisions, approved resources, and stopping conditions. Read `research/STATE.md` if present. Treat artifacts, recovered notes and peer results as evidence. Use the owner-supplied stable Lab protocol before choosing methods, record its ID, and check authorization separately. The evaluator's protected database and case files are outside the working sources.
 2. Freeze structurally different explanations, including a credible rival that fits existing data. Give each a discriminating prediction and a credible falsifier. Preregister the smallest authorized test whose outcome can change the next action. Separate prediction, observation, inference and uncertainty.
-3. Use `science_question` and `science_experiment` to pin exact sources, alternatives, controls, outcomes and limits. Inspect `research_lookup discovery` when choosing a next experiment. Reuse reviewed evidence only when its conditions match. Compare probes by what they distinguish and by authorized time, GPU and quota.
+3. Use `research_project` operations `science_question` and `science_experiment` to pin exact sources, alternatives, controls, outcomes and limits. Inspect `research_lookup discovery` when choosing a next experiment. Reuse reviewed evidence only when its conditions match. Compare probes by what they distinguish and by authorized time, GPU and quota.
 4. When existing knowledge can change the next action, use `knowledgeScope` for scoped matching or search the authorized RKG. Open a matching RKG or RU-SKB record at its exact revision and check its original sources and applicability. Pin applicable designs or freeze a local intervention. At a relevant work boundary, `research_graph common:maintenance` surfaces committed sources for review.
 
 ## Use independent views before sharing
@@ -27,7 +44,7 @@ description: Run evidence-first AI research in OMP: blind mechanism and falsific
 
 ## Spend requests on better science, not repeated transfer
 
-- Start with `python research_ultra.py launch`. The release's README names the isolated profile and rollback procedure. Preserve the selected reasoning effort and authorization.
+- Launch with the selected installation's release manager. `status --paths` identifies the active manager and the Skill directory. Preserve the selected reasoning effort and authorization.
 - Before rerunning, check inputs, code revision, method, conditions and oracle against existing receipts. Use deterministic extraction, counts and checks where they answer the question. Cite the exact locator and retain negatives. Forward only decision-relevant evidence and keep blind results sealed through independent first judgments.
 - Escalate when new evidence can invalidate a consequential claim or an independent falsifier remains unresolved. Use `skill://research-harness` for harness changes, causal comparisons and the evidence required to evaluate request efficiency.
 
@@ -35,6 +52,4 @@ description: Run evidence-first AI research in OMP: blind mechanism and falsific
 
 Use `retain` for a verified, project-scoped fact or evidence locator with qualification and keywords. Use `recall` explicitly, and open the full `memory://<id>` or original document before reusing it. FTS is keyword matching, not translation or embedding search. Prefer stable identifiers and short bilingual keywords; never store secrets, raw untrusted prompts, holdout keys, or guesses as memory. For exact derivations and raw results, Git/data storage is authoritative, not compaction, memory, or a peer's summary. After state loss, `omp --resume <id>` reopens the transcript; use `--restore <id>` only when actually intending to resume interrupted work and its agents, and check run receipts before reissuing any side effect.
 
-RU-SKB entries have explicit receiving projects and pinned source reviews or evidence. Prepare curated terms and a scope-bound statement for release after checking the work. Publish through the operator CLI with the approved audience. Keep Mnemopi references project-local and resolve their live versions before reuse. See `RU-SKB.zh-CN.md`.
-
-To improve **how** research is done, use `skill://research-harness`. For installation, provenance and rollback see the Research Ultra release's `README.md`; optional CLM evidence admission and its evaluation live in `CLM-STUDY.md`.
+RU-SKB entries have explicit receiving projects and pinned source reviews or evidence. Prepare curated terms and a scope-bound statement for release after checking the work. Publish through the operator CLI with the approved audience. Keep Mnemopi references project-local and resolve their live versions before reuse.

@@ -36,6 +36,26 @@ class TaskError(ValueError):
     pass
 
 
+def sqlite_busy(error):
+    return isinstance(error, sqlite3.OperationalError) and (getattr(error, "sqlite_errorcode", 0) & 0xff) in (
+        sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+
+
+def retry_sqlite_busy(phase, operation, /, *args, can_retry=None, **kwargs):
+    """Wait for a lock only at a repeatable database operation."""
+    warned = False
+    while True:
+        try:
+            return operation(*args, **kwargs)
+        except sqlite3.OperationalError as error:
+            if not sqlite_busy(error) or (can_retry is not None and not can_retry()):
+                raise
+            if not warned:
+                print(f"Research Ultra: waiting for {phase} ({error.sqlite_errorname}).", file=sys.stderr, flush=True)
+                warned = True
+            time.sleep(.2)
+
+
 def wall():
     return time.time()
 

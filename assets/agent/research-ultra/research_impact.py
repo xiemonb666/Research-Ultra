@@ -15,6 +15,7 @@ from pathlib import Path
 
 import harness_operations
 from impact_contrast import Contrasts
+from release_health import PHASES as HEALTH_PHASES, journal as health_journal
 from scientific_discovery import Discovery
 from task_protocol import (STATE_DIR, Store, artifact_inventory, bindings, fingerprint, gate_reason,
                            input_error, json_text, receipt_seal, require)
@@ -1033,6 +1034,11 @@ def arguments(argv=None):
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("ingest", help="index up to 256 native events from stdin").add_argument("--sync", action="store_true")
     sub.add_parser("sync", help="index newly committed local events")
+    health = sub.add_parser("health", help="read workstation release incidents without opening the project impact index")
+    health.add_argument("--component")
+    health.add_argument("--phase", choices=HEALTH_PHASES)
+    health.add_argument("--version")
+    health.add_argument("--limit", type=limit, default=64)
     sub.add_parser("attribute", help="index an outcome and its explicit provenance links from stdin")
     sub.add_parser("check")
     sub.add_parser("contrast-plan", help="freeze a paired intervention and independent evaluator from stdin")
@@ -1065,6 +1071,10 @@ def arguments(argv=None):
 def run(args):
     require(args.project.is_absolute() and args.db.is_absolute(), "project and database paths must be absolute")
     require(code(args.release, 180), "invalid release ID")
+    if args.cmd == "health":
+        path = os.environ.get("OMP_RU_HEALTH_LOG")
+        return health_journal(Path(path) if path else None, component=args.component,
+                              phase=args.phase, version=args.version, limit=args.limit)
     project = args.project.resolve(strict=True)
     require(project.is_dir() and args.db.resolve() == args.db, "invalid project or redirected impact database")
     if args.cmd in ("report", "query", "chain", "export"):

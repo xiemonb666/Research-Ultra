@@ -243,7 +243,7 @@ export function registerSharedTodo(pi: ExtensionAPI, project: ProjectDriver | un
 	const z = pi.zod;
 	pi.registerTool({
 		name: "todo", label: "Todo", loadMode: "essential", approval: "write", strict: false,
-		description: "Track the current shared research plan. init takes list:[{phase,items}] or phase/items. append adds stable @task-IDs to the current plan. view lists the current shared status and owners. start claims one @id and returns a fence. done takes the @id, fence and result to deliver work. Independent acceptance is separate. Legacy session checklist items can still be addressed by full text.",
+		description: "Track the current shared research plan. init takes list:[{phase,items}] or phase/items. append adds stable @task-IDs to the plan. view lists shared status and owners. start claims one @id and returns a fence. done takes the @id, fence and result. Independent acceptance is separate. Legacy checklist items also accept full text. Read skill://research-ultra/MANUAL.zh-CN.md.",
 		parameters: z.object({ op: z.enum(["init", "append", "view", "start", "done", "drop", "rm", "release"]).optional(),
 			list: z.array(z.object({ phase: z.string(), items: z.array(z.string()) })).optional(), phase: z.string().optional(),
 			items: z.array(z.string()).optional(), task: z.union([z.string(), z.array(z.string())]).optional(),

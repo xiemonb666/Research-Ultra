@@ -6,7 +6,7 @@ from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 from uuid import uuid4
 
-from task_protocol import Store, TaskError, clean_label, json_text, require, wall
+from task_protocol import Store, TaskError, clean_label, json_text, require, retry_sqlite_busy, sqlite_busy, wall
 
 DB_NAME = "queue-v1.sqlite"
 LIVE = "state IN ('waiting','running')"
@@ -26,11 +26,15 @@ def regular(root, name):
 
 
 @contextmanager
-def transaction(db):
+def transaction(db, *, reservation=False):
     db.execute("BEGIN IMMEDIATE")
     try:
         yield
-        db.commit()
+        if reservation:
+            # The project reservations already committed. Wait on COMMIT without rerunning admission.
+            retry_sqlite_busy("workstation reservation commit", db.commit, can_retry=lambda: db.in_transaction)
+        else:
+            db.commit()
     except BaseException:
         db.rollback()
         raise
@@ -39,23 +43,28 @@ def transaction(db):
 @contextmanager
 def database(root, *, write=False):
     path = regular(root, DB_NAME)
-    if not write and not path.is_file():
-        yield None
-        return
+    marker = regular(root, "owner.json")
+    if not path.is_file():
+        require(not marker.exists(), "workstation queue is missing with an outstanding owner; verify the queue and existing processes")
+        if not write:
+            yield None
+            return
     if write:
         root.mkdir(exist_ok=True)
-    uri = path.as_uri() + ("?mode=rwc" if write else "?mode=ro")
+    mode = "ro" if not write else "rw" if marker.exists() else "rwc"
+    uri = path.as_uri() + f"?mode={mode}"
     with closing(sqlite3.connect(uri, uri=True, timeout=4, isolation_level=None)) as db:
         db.row_factory = sqlite3.Row
         version = db.execute("PRAGMA user_version").fetchone()[0]
-        if version == 0 and not write:
-            yield None
-            return
         if version == 0:
+            require(not marker.exists(), "workstation queue is uninitialized with an outstanding owner")
+            if not write:
+                yield None
+                return
             try:
                 db.execute("PRAGMA journal_mode=WAL").fetchone()
             except sqlite3.OperationalError as error:
-                if (error.sqlite_errorcode & 0xff) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                if not sqlite_busy(error):
                     raise
             db.executescript("""
                 BEGIN IMMEDIATE;
@@ -102,11 +111,18 @@ def has_owner(root, ticket):
         with closing(sqlite3.connect(uri, uri=True, timeout=0)) as db:
             db.execute("SELECT count(*) FROM sqlite_schema").fetchone()
     except sqlite3.OperationalError as exc:
-        if exc.sqlite_errorcode in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+        if sqlite_busy(exc):
             return True
         if exc.sqlite_errorcode != sqlite3.SQLITE_CANTOPEN:
             raise
     return False
+
+
+def clear_idle_marker(db, marker):
+    # A failed scheduler keeps its live row and marker for reconciliation.
+    with transaction(db):
+        if not db.execute(f"SELECT 1 FROM waves WHERE {LIVE} OR state='fenced' LIMIT 1").fetchone():
+            marker.unlink(missing_ok=True)
 
 
 def completed_external(project, task):
@@ -254,10 +270,7 @@ class Workstation:
                 try:
                     yield station
                 finally:
-                    # A failed scheduler keeps its live row and marker. The next reader can verify separation.
-                    with transaction(db):
-                        if not db.execute(f"SELECT 1 FROM waves WHERE {LIVE} OR state='fenced' LIMIT 1").fetchone():
-                            marker.unlink(missing_ok=True)
+                    retry_sqlite_busy("workstation owner cleanup", clear_idle_marker, db, marker)
 
     def competition(self):
         """Read reservations and higher-ranked offers in the admission transaction."""

@@ -5,6 +5,8 @@ description: Improve how Research Ultra works using matched baseline/candidate r
 
 # Research Harness Lab
 
+For the installed operations and observation guides, use `read` on `skill://research-ultra/CONTROL-CENTER.zh-CN.md` or `skill://research-ultra/COLLABORATION-IMPACT.zh-CN.md`. Release-health events record incidents and recovery in the Harness² page. A graded development contrast and independent acceptance are required for a methods finding.
+
 The execution protocol and the improvement library are separate. The live OMP config, tools, approvals, source data, evaluator and holdout answers are not a candidate's edit surface. In this release, automatic comparisons run **declarative Markdown instructions** with a pinned Pixel model and no candidate tools. Any proposed changes to agents, tool guidance, scripts, memory policy or middleware can be reviewed as text; running executable experiments or installing them requires a separate trusted check and explicit intervention. Do not claim the text lane validates code or tool-loop behavior.
 
 ## Task-level: Propose → Probe → Compose
@@ -23,5 +25,5 @@ After a real blocked or failed action, inspect the exact run and independent rev
 
 - Use Lab `learn` for executed, graded development contrasts. Record the trace and contrast digests, conditions, transferable observation, falsifier and negative results. Read `lessons --query` when a new problem matches and recheck applicability. Preserve the stable reference and holdout isolation.
 - Evaluate packets and supervision policies against a representative task with a separate oracle and retrievable raw evidence. Keep model, effort, route, tier, evidence and tool access matched. Include all attempts, cold/warm and long-context strata, and any quality regressions. Reuse a matching receipt or deterministic check when it answers the question.
-- Use the release runbook for `audit lifecycle`, `cache_report.py`, `lab.py pareto`, `context_probe.py`, CLM and context-budget studies. Exact billed attempts on the same request inventory and accepted outcomes are needed for spend claims. Keep operational traces distinct from the no-tools Lab contrasts and preserve source versions, blind dissent and quality gates.
+- Read `skill://research-ultra/MANUAL.zh-CN.md` for the runbook, `skill://research-ultra/CLM-STUDY.md` for CLM and `skill://research-ultra/CONTEXT-BUDGET.md` for context and cost studies. Exact billed attempts on the same request inventory and accepted outcomes are needed for spend claims. Keep operational traces distinct from the no-tools Lab contrasts and preserve source versions, blind dissent and quality gates.
 - Use Lab `status` and `show` to inspect the comparison. Operator `promote` and `rollback` act on the selected project protocol pointer.

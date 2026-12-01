@@ -413,12 +413,12 @@ export default function projectTools(pi: ExtensionAPI) {
 		description: [
 			"Use join for a shared project. Define work with data.tasks:[{id,work,...}] (1–12). work is the full assignment even when spec.goal is present. parent groups work; deps:[{task,require}] and evidence:[[id,version]] set gates separately. group:true creates a nonclaimable group.",
 			"claim {task,expected?,reserve?,carry?} returns a fence. finish {task,fence,result} records delivery. assign {task,expected,fence,to}; revise {task,expected,changes,reason,fence?}; park saves a checkpoint and releases a slot.",
-			"Run approved local tasks via run {targets} as project main. Use science_experiment to freeze mode (exploration, investigation or confirmation) and optional goal:{id,revision,candidate}. advance selects one approved local step with an optional mode filter. See research-ultra for complete shapes and approval boundaries.",
+			"Run approved local tasks via run {targets} as project main. Use science_experiment to freeze mode (exploration, investigation or confirmation) and optional goal:{id,revision,candidate}. advance selects one approved local step with an optional mode filter. Read skill://research-ultra/MANUAL.zh-CN.md and skill://research-ultra/TASKS.zh-CN.md for schemas and approval boundaries.",
 			"For shared goals use goal_candidate {id,key,candidate,title?,owner?,nextAction?,baseline?}, goal_note {id,key,text,candidate?,sources?,fromNetwork?}, or goal_patch {id,key,expected,changes,reason?} to propose changes. goal_score {id,key,experiment} checks the accepted task's metric artifact.",
 			"Use behavior_respond {action:'reject'|'dismiss',id,expected,reason,evidence?} to record evidence against an inapplicable intervention.",
 			"Send with a stable key and exact actor, task, evidence or replyTo as applicable. Use priority:2 only for one urgent new same-root action. Acknowledge processed IDs. fromNetwork cites an exact message read by this actor.",
 		].join("\n") +
-			(knowledge ? " knowledge_link takes {id, version, local, expected} to pin an authorized RU-SKB version as local evidence." : ""),
+			(knowledge ? " knowledge_link takes {id, version, local, expected} to pin an authorized RU-SKB version as local evidence. Read skill://research-ultra/RU-SKB.zh-CN.md." : ""),
 		// Keep the provider's object root and let define reject unexpected fields instead of OMP healing them away.
 		parameters: pi.zod.object({ operation: pi.zod.enum(knowledge ? [...WRITE, "knowledge_link"] as const : WRITE),
 			data: pi.zod.record(pi.zod.string(), pi.zod.unknown()).optional() }).passthrough(),
@@ -439,7 +439,7 @@ export default function projectTools(pi: ExtensionAPI) {
 			"behavior {question?,focus?} reads the current scoped mode and evidence-backed recommendations.",
 			"inbox {task?,mode:'summary'?,replyTo?}, inbox {message:id} or {notice:id} opens addressed mail. wait {task,kind?,replyTo?,after?,seconds?} waits for committed IDs.",
 			"deliverable {task} reads the result and review. packet {evidence:[[id,version]],task?,reserve:tokens} opens authorized evidence. restore {task,reserve?,carry?} reloads a checkpoint.",
-		].join(" ") + (knowledge ? " Search released cross-project knowledge with knowledge_search {query, kind?}; open an exact revision with knowledge_open {id, version, reserve}." : ""),
+		].join(" ") + (knowledge ? " Search released cross-project knowledge with knowledge_search {query, kind?}; open an exact revision with knowledge_open {id, version, reserve}. Read skill://research-ultra/RU-SKB.zh-CN.md." : ""),
 		parameters: pi.zod.object({ operation: pi.zod.enum(knowledge ? [...READ, "knowledge_search", "knowledge_open"] as const : READ),
 			data: pi.zod.record(pi.zod.string(), pi.zod.unknown()).optional() }),
 		execute: (id, { operation, data }, signal, _update, ctx) => execute(id, operation, data, signal, ctx),

@@ -1,5 +1,16 @@
 # Research Ultra releases
 
+## 0.4.0-rc.9-resources.1
+
+- Install one verified projection of the release guides and local link targets under `skill://research-ultra`. Validate the same resource inventory at package, activation, and startup boundaries.
+- Add `status --paths`, native Skill file checks, and read-only local service reporting in `doctor`. Keep the previous snapshot available for rollback.
+- Record infrastructure incidents and recovery in the Harness² operational and research impact views.
+
+## 0.4.0-rc.9-sqlite.1
+
+- Defer scheduling and telemetry updates during recoverable SQLite contention. Keep owned tasks running and preserve the two-ledger reservation check before dispatch.
+- Report SQLite result codes on scheduler failures and let already running tasks finish under their original supervision and timeout.
+
 ## 0.4.0-rc.9
 
 - Group goal candidates by their frozen experiment strategies. Show task links, blockers and the next step for each experiment.

@@ -104,6 +104,7 @@ function panelText(shortcut?: string) {
 		{ text: tr`Open a page with ${"/research <english-id>"}, e.g. ${"/research work"}.` },
 		{ text: tr`Page IDs: ${pageIds}`, tone: "dim" },
 		{ text: tr("/jobs  View job logs and controls · Alt+A  Agent Hub · /advisor status  Reviewers") },
+		{ text: language() === "zh-CN" ? "模块手册可用 read 打开 skill://research-ultra" : "Open skill://research-ultra with read for the module guides" },
 	] }];
 	return {
 		tabs,

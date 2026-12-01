@@ -29,7 +29,7 @@ from task_events import Events
 from task_process import Child, host_capacity
 from task_protocol import (ATTESTATIONS, COLLAB_KIND, COLLAB_SCOPE, SCHEMA, Store, TaskError, artifact_inventory, attest, bindings,
                            clean_label, gate_reason, ident, input_error, json_text, keys, project_file, receipt_seal, require,
-                           safe_env, wall)
+                           retry_sqlite_busy, safe_env, sqlite_busy, wall)
 from task_schedule import Supply, measured_profiles, order, paths
 from workstation_queue import Workstation, change_queue, external_reservation, queue_recover, queue_status, transaction
 
@@ -143,6 +143,7 @@ class Attempt:
         entered, cpu_previous = time.monotonic(), None
         folder = self.base / "runs" / self.name
         operation = "opening the task ledger"
+        launch_entered = False
         try:
             # Hash outside the DB write lock. Recheck gate identity and shutdown under the same lock as dispatch.
             with Store(self.project) as store:
@@ -197,6 +198,7 @@ class Attempt:
                             selected = None
                         if selected != self.allocation["research_step"]:
                             return "research_step_deferred", "accepted evidence or research selection changed before launch", result
+                    launch_entered = True
                     folder.mkdir(exist_ok=False)
                     result["bindings"] = recorded
                     operation = "starting the owned process"
@@ -251,6 +253,8 @@ class Attempt:
         except (OSError, ValueError, sqlite3.Error) as exc:
             detail = getattr(exc, "sqlite_errorname", None) or getattr(exc, "winerror", None) or getattr(exc, "errno", None)
             reason = f"{operation}: {type(exc).__name__}" + (f" ({detail})" if detail is not None else "")
+            if sqlite_busy(exc) and not launch_entered:
+                return "ledger_deferred", reason, result
             if child is not None:
                 try:
                     drained = child.stop()
@@ -268,10 +272,6 @@ class Attempt:
             return "uncertain", "resource release unconfirmed; workstation admission fenced", result
         if state == "succeeded":
             reason = input_error(self.project, spec) or materialize(self.project, spec, result)
-            if not reason:
-                with Store(self.project) as store:
-                    bound, error = bindings(store, self.row, store.tasks(), store.gates(), verify=True)
-                reason = error or ("dependency version changed during execution" if bound != result["bindings"] else None)
             if reason:
                 state = "invalid_evidence"
         elif spec["checkpoint"] and self.started is not None and not input_error(self.project, spec):
@@ -349,9 +349,9 @@ def view(store, *, host=None, gpu_frame=None, attempts=None, chain=None, now=Non
     return snapshot
 
 
-def publish(store, **opts):
-    # Project-local cache; the ledger remains authoritative after an interrupted publication.
-    with store.tx():
+def publish(store, *, live=False, **opts):
+    # Live telemetry is a cache. It must not hold the project or knowledge-bank writer lock.
+    with read_snapshot(store) if live else store.tx():
         snapshot = view(store, **opts)
         path = store.base / "view.json"
         for retry in range(3):
@@ -506,7 +506,7 @@ class Scheduler:
                 result["overlap"] = attempt.overlap
             except Exception:
                 state, reason, result = "uncertain", "worker returned no containment proof", {"exit_code": None}
-            if state in ("gpu_deferred", "research_step_deferred"):
+            if state in ("gpu_deferred", "research_step_deferred", "ledger_deferred"):
                 with store.tx():
                     store.db.execute("UPDATE tasks SET state='queued',allocation=NULL,reason=? WHERE id=?", (reason, name))
                     data = {"reason": reason}
@@ -518,8 +518,8 @@ class Scheduler:
                     self.reasons[name] = reason
                     # End this wave without selecting a replacement or retrying the reserved task.
                     self.advance_deferred = True
-                    continue
-                self.observe_gpu(result["gpu_frame"])
+                elif state == "gpu_deferred":
+                    self.observe_gpu(result["gpu_frame"])
                 continue
             with store.tx():
                 if state == "succeeded":
@@ -588,7 +588,7 @@ class Scheduler:
         self.station_fenced = fenced
         if not present:
             self.stop.set()
-            return None
+            return None, reasons
         foreign_gpus = {uuid for allocation in foreign for uuid in allocation["gpus"]}
         released = self.foreign_gpus - foreign_gpus
         self.foreign_gpus = foreign_gpus
@@ -648,7 +648,15 @@ class Scheduler:
                         if allocation is None:
                             break
             if allocation:
-                reason = self.claim(row, spec, allocation, pool, active)
+                try:
+                    reason = self.claim(row, spec, allocation, pool, active)
+                except sqlite3.OperationalError as error:
+                    if not sqlite_busy(error):
+                        raise
+                    self._note_busy("project admission", error)
+                    # Keep earlier committed reservations and stop admitting from this ledger for this pass.
+                    reasons[name] = (row["ready"], "project ledger busy before admission")
+                    break
                 if reason is None:
                     supply.add(allocation)
                     active.append(allocation)
@@ -662,7 +670,6 @@ class Scheduler:
                 if self.station and offers and offers[-1]["task"] == name:
                     offers.pop()
             reasons[name] = (row["ready"], reason)
-            # The same transaction preserves queue age for work that did not start.
             if self.policy == "critical" and internal and protect is None:
                 resource, gpus = supply.protected(spec)
                 protect = (resource, gpus, name)
@@ -672,19 +679,44 @@ class Scheduler:
             else:
                 next_task = next((row["id"] for row in ready if row["id"] in reasons), next(iter(reasons), None))
             self.station.reserve(offers[:1], owned, next_task)
-        with store.tx():
-            for name, (ready_at, reason) in reasons.items():
-                if rows[name]["reason"] != reason or rows[name]["ready"] != ready_at:
-                    store.db.execute("UPDATE tasks SET ready=?,reason=? WHERE id=? AND state='queued'", (ready_at, reason, name))
-                    if rows[name]["reason"] != reason:
-                        store.event(name, "blocked", {"reason": reason})
         candidates = [name for name in scores if name in selected]
         longest = max(candidates, key=lambda n: (scores[n], len(chains[n]), n), default=None)
         chain = {"tasks": chains[longest], "estimated_s": scores[longest] if known[longest] else None,
                  "protected": protect[2] if protect else None} if longest else None
         self.audit["passes"] += 1
         self.audit["admission_s"] += time.monotonic() - tick
-        return chain
+        return chain, reasons
+
+    def _record_reasons(self, rows, reasons):
+        changes = [(name, ready_at, reason) for name, (ready_at, reason) in reasons.items()
+                   if rows[name]["reason"] != reason or rows[name]["ready"] != ready_at]
+        if not changes:
+            return
+        store = self.store
+        with store.tx():
+            for name, ready_at, reason in changes:
+                row = rows[name]
+                changed = store.db.execute("UPDATE tasks SET ready=?,reason=? WHERE id=? AND state='queued' AND digest=? "
+                                           "AND ready IS ? AND reason IS ?", (ready_at, reason, name, row["digest"], row["ready"], row["reason"]))
+                if changed.rowcount and row["reason"] != reason:
+                    store.event(name, "blocked", {"reason": reason})
+
+    def _note_busy(self, phase, error):
+        counts = self.audit.setdefault("sqlite_contention", {})
+        if phase not in counts:
+            print(f"Research Ultra: deferring {phase} ({error.sqlite_errorname}).", file=sys.stderr, flush=True)
+        counts[phase] = counts.get(phase, 0) + 1
+
+    def _finish_ledger(self, status, ownership, chain):
+        store = self.store
+        with store.tx():
+            previous = store.setting("supervisor")
+            if not self.station or (previous or {}).get("workstation_job") == self.station.ticket:
+                store.set("supervisor", {"state": status, "at": wall(), "policy": self.policy, **ownership})
+            store.set("last_run", self.audit)
+            store.set("observation", {"at": wall(), "host": self.host, **gpu_public(self.gpu_frame), "critical_path": chain})
+            store.event(None, "supervisor_stopped", {"state": status, **ownership, **self.audit})
+            return store.db.execute("SELECT max(seq) FROM events").fetchone()[0]
 
     def run(self):
         store = self.store
@@ -723,68 +755,82 @@ class Scheduler:
                 try:
                     while True:
                         self.wake.clear()
-                        self.collect()
-                        rows = store.tasks()
-                        selected = self.priority_scope(rows)
-                        probe = any(r["spec"]["gpu"] and r["id"] in selected and (r["state"] == "running" or
-                                    r["state"] == "queued" and r["approved"] and r["spec"]["argv"] is not None) for r in rows.values())
-                        now = time.monotonic()
-                        if gpu_future and gpu_future.done():
-                            sampled = gpu_future.result()
-                            self.observe_gpu(sampled)
-                            gpu_future = None
-                        refresh = self.gpu_at < self.gpu_release_at
-                        initial_gpu = (probe or refresh) and self.gpu_at == 0
-                        if (probe or refresh) and gpu_future is None and now - self.gpu_at >= REUSE_S and (refresh or not self.stop.is_set()):
-                            gpu_future = pool.submit(collect_gpu, since=self.gpu_release_at)
-                            gpu_future.add_done_callback(lambda _: self.wake.set())
-                        self.host = host_capacity()
-                        if not self.stop.is_set() and not self.advance_deferred:
-                            if self.station:
-                                with transaction(self.station.db):
-                                    chain = self.admit(store.tasks(), pool)
-                                for name, attempt in self.pending.items():
-                                    self.start_attempt(name, attempt, pool)
-                                self.pending.clear()
-                            else:
-                                chain = self.admit(rows, pool)
-                        tick = time.monotonic()
-                        publish(store, host=self.host, gpu_frame=self.gpu_frame, attempts={k: a for k, (a, _) in self.active.items()}, chain=chain, now=wall())
-                        if self.station and "uncertain" not in self.settled.values():
+                        phase = "collecting completions"
+                        try:
+                            self.collect()
+                            phase = "reading the task ledger"
                             rows = store.tasks()
-                            self.station.publish(rows, self.priority_scope(rows), {k: a for k, (a, _) in self.active.items()})
-                        self.audit["view_s"] += time.monotonic() - tick
-                        if self.active:
-                            quiet_since = time.monotonic()
-                        elif not self.gpu_refresh and (self.advance_deferred or self.stop.is_set() or self.station_fenced or not initial_gpu and (
-                              self.targets and all(rows[n]["state"] in FINISHED for n in self.targets) or
-                              self.wait is not None and time.monotonic() - quiet_since >= self.wait or
-                              self.wait is None and not any(rows[n]["state"] == "queued" for n in selected))):
-                            break
+                            selected = self.priority_scope(rows)
+                            probe = any(r["spec"]["gpu"] and r["id"] in selected and (r["state"] == "running" or
+                                        r["state"] == "queued" and r["approved"] and r["spec"]["argv"] is not None) for r in rows.values())
+                            now = time.monotonic()
+                            if gpu_future and gpu_future.done():
+                                sampled = gpu_future.result()
+                                self.observe_gpu(sampled)
+                                gpu_future = None
+                            refresh = self.gpu_at < self.gpu_release_at
+                            initial_gpu = (probe or refresh) and self.gpu_at == 0
+                            if (probe or refresh) and gpu_future is None and now - self.gpu_at >= REUSE_S and (refresh or not self.stop.is_set()):
+                                gpu_future = pool.submit(collect_gpu, since=self.gpu_release_at)
+                                gpu_future.add_done_callback(lambda _: self.wake.set())
+                            self.host = host_capacity()
+                            if not self.stop.is_set() and not self.advance_deferred:
+                                phase = "workstation admission" if self.station else "admission"
+                                if self.station:
+                                    with transaction(self.station.db, reservation=True):
+                                        rows = store.tasks()
+                                        chain, reasons = self.admit(rows, pool)
+                                    for name, attempt in self.pending.items():
+                                        self.start_attempt(name, attempt, pool)
+                                    self.pending.clear()
+                                else:
+                                    chain, reasons = self.admit(rows, pool)
+                                phase = "recording queue reasons"
+                                self._record_reasons(rows, reasons)
+                            tick = time.monotonic()
+                            attempts = {k: a for k, (a, _) in self.active.items()}
+                            phase = "publishing the live project view"
+                            publish(store, live=True, host=self.host, gpu_frame=self.gpu_frame, attempts=attempts, chain=chain, now=wall())
+                            if self.station and "uncertain" not in self.settled.values():
+                                phase = "publishing the live workstation view"
+                                rows = store.tasks()
+                                self.station.publish(rows, self.priority_scope(rows), attempts)
+                            self.audit["view_s"] += time.monotonic() - tick
+                            if self.active:
+                                quiet_since = time.monotonic()
+                            elif not self.gpu_refresh and (self.advance_deferred or self.stop.is_set() or self.station_fenced or not initial_gpu and (
+                                  self.targets and all(rows[n]["state"] in FINISHED for n in self.targets) or
+                                  self.wait is not None and time.monotonic() - quiet_since >= self.wait or
+                                  self.wait is None and not any(rows[n]["state"] == "queued" for n in selected))):
+                                break
+                        except sqlite3.OperationalError as error:
+                            # A half-committed cross-ledger reservation requires reconciliation.
+                            if not sqlite_busy(error) or self.pending:
+                                raise
+                            self._note_busy(phase, error)
                         self.wake.wait(RUN_TICK)
+                except sqlite3.Error as error:
+                    failed_wave = True
+                    # Leave owned children supervised through exit or their original timeout.
+                    self.audit["sqlite_failure"] = {"phase": phase, "code": getattr(error, "sqlite_errorname", None)}
+                    raise
                 except BaseException:
                     failed_wave = True
                     self.stop.set()
                     raise
         finally:
-            self.collect()
+            retry_sqlite_busy("recording task completions", self.collect)
             uncertain = "uncertain" in self.settled.values() or failed_wave and bool(self.pending)
-            status = "fenced" if uncertain else "interrupted" if self.stop.is_set() or self.station_fenced else "quiescent"
+            status = "fenced" if uncertain else "interrupted" if failed_wave or self.stop.is_set() or self.station_fenced else "quiescent"
             self.audit.update({"wall_s": time.monotonic() - begun, "states": self.settled, "reasons": self.reasons})
-            with store.tx():
-                previous = store.setting("supervisor")
-                if not self.station or (previous or {}).get("workstation_job") == self.station.ticket:
-                    store.set("supervisor", {"state": status, "at": wall(), "policy": self.policy, **ownership})
-                store.set("last_run", self.audit)
-                store.set("observation", {"at": wall(), "host": self.host, **gpu_public(self.gpu_frame), "critical_path": chain})
-                store.event(None, "supervisor_stopped", {"state": status, **ownership, **self.audit})
-                stop_seq = store.db.execute("SELECT max(seq) FROM events").fetchone()[0]
+            stop_seq = retry_sqlite_busy("settling the task ledger", self._finish_ledger, status, ownership, chain)
             if self.armed and not uncertain:
                 self.marker.unlink()
-            snapshot = publish(store)
+            snapshot = retry_sqlite_busy("publishing the final project view", publish, store)
             if self.station:
-                rows = store.tasks()
-                self.station.publish(rows, self.priority_scope(rows), {}, settled=True, fenced=uncertain, outcome=status)
+                rows = retry_sqlite_busy("reading the final task ledger", store.tasks)
+                retry_sqlite_busy("publishing the final workstation view", self.station.publish, rows,
+                                  self.priority_scope(rows), {}, settled=True, fenced=uncertain, outcome=status)
             for _, lease in self.leases.values():
                 lease.__exit__(None, None, None)
         self.harness_wave = (snapshot, review_scope, start_seq, stop_seq) if status == "quiescent" else None
@@ -1273,7 +1319,9 @@ def main(argv=None):
     except TaskError as error:
         print(f"Research Ultra: {error}", file=sys.stderr)
     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, RecursionError) as error:
-        print(f"Research Ultra: {type(error).__name__}; local operation failed (no automatic replay)", file=sys.stderr)
+        detail = getattr(error, "sqlite_errorname", None)
+        failure = f"{type(error).__name__} ({detail})" if detail else type(error).__name__
+        print(f"Research Ultra: {failure}; local operation failed (no automatic replay)", file=sys.stderr)
     return 2
 
 

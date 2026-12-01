@@ -566,6 +566,7 @@ export function installNetwork(pi: ExtensionAPI, project: ProjectDriver, identit
 			"Open a scoped request with a question, context, deliverable, acceptance and applicable RU-SKB versions. Respond in the receiving project. Bind a local unclaimed Todo revision and deliver its committed result. A dependency requires current independent acceptance.",
 			"Use wait with a finite seconds bound and optional after cursor. Waiting returns durable IDs. Open the original evidence before acting. Team connects authorized peers on the same question.",
 			"To request specific cross-project permissions, use access_request {session,scopes,key} with the exact receiving main-session ID. Only that terminal decides. Use access_status {request} for the result.",
+			"Read skill://research-ultra/COLLABORATION-IMPACT.zh-CN.md for delivery receipts and permissions.",
 		].join(" "),
 		parameters: pi.zod.object({ operation: pi.zod.enum(OPERATIONS), data: pi.zod.record(pi.zod.string(), pi.zod.unknown()).optional() }),
 		execute: async (_id, { operation, data }, signal, _update, ctx) => {

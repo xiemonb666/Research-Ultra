@@ -7,13 +7,13 @@
 ```powershell
 python -B research_ultra.py install
 python -B research_ultra.py doctor
-python -B research_ultra.py status
+python -B research_ultra.py status --paths
 ```
 
-`doctor` 不发提示、使用本地测试值验证角色解析、Advisor、Skills、缓存和隔离；它不测试个人 Pixel key 是否能支付。用自己的终端凭据机制设 `PIXEL_API_KEY`，不把 key 写入语料、清单、命令行或共享收据。工作目录切到可信的科研项目根，以绝对路径调用发行管理器。可选 `--root`（写在子命令之前）需始终选同一个隔离安装根。
+`doctor` 用本地测试值验证角色、Advisor、已加载的 Skill 路径、手册可读性和本机后端。`ready` 表示现有实例通过探针，`uninitialized` 表示尚未建立，`unenrolled` 表示当前项目未登记，`unavailable` 表示探针失败。支付可用性另由网关确认。通过自己的终端凭据机制设置 `PIXEL_API_KEY`。工作目录切到可信的科研项目根。自定义 `--root` 写在子命令之前，并在安装、状态和启动中选择同一个根。
 
 ```powershell
-$ru = '<解压位置>\research_ultra.py'
+$ru = (python -B research_ultra.py status --paths | ConvertFrom-Json).launcher
 python -B $ru launch
 python -B $ru launch -- config path
 # 在调用方已决定科学预算后，才按需要设置实际数值：
@@ -25,6 +25,8 @@ python -B $ru launch -- --max-time 20m --warn-cost 2 --max-cost 3
 **Alt+X** 打开全屏控制中心，`←` / `→` 切页，`Esc` 或 `q` 返回原草稿。`/research work` 直达任务页。批量、训练、数据与分析任务通过通用编排显式登记和审批，`/research run <ID>` 复用原生后台完成唤醒。打开界面只读取本地状态。[控制中心](CONTROL-CENTER.zh-CN.md) · [通用编排](TASKS.zh-CN.md)
 
 `/research rpg` 查看生效原则。`/research rkg` 查看知识索引。两页按 `z` 打开管理工作台。正式权限、收据和迁移操作见 [RPG 与 RKG](RPG-RKG.zh-CN.md)。
+
+主 Agent 与子 Agent 通过原生 `read` 打开 `skill://research-ultra` 或具体手册，例如 `skill://research-ultra/RU-SKB.zh-CN.md`。工具权限由当前角色、项目绑定和启用选项决定。
 
 ### 共享研究项目
 
@@ -72,7 +74,7 @@ python -B $ru launch -- --max-time 20m --warn-cost 2 --max-cost 3
 4. 用本机队列派发已授权的实验计划。在干净 Git checkout 冻结可信命令、种子和输入字节，并登记资源、超时及独立输出路径。先做小型 CPU 对照，再按明确授权申请长程或 GPU 资源。完成后核对执行记录、产物和验收，使用 `run.py verify` 只读核对已有收据。
 
 ```powershell
-$tools = "$HOME\.research-ultra\omp\agent\research-ultra"
+$tools = Join-Path (python -B $ru status --paths | ConvertFrom-Json).agent 'research-ultra'
 python -B "$tools\experiment_design.py" "$tools\examples\dev-rank-followup.json"
 python -B "$tools\run.py" verify '<收据根>\<运行ID>'
 ```
@@ -97,9 +99,9 @@ python -B $ru audit episodes
 
 ## 4. 更新、撤回和团队接续
 
-退出此 profile 的运行实例。从新包运行 `install` 与 `doctor`；另存个人配置，永不覆盖不属于发行清单的文件。用**最新管理器**执行 `rollback` 恢复之前快照，再验收 `status`、`doctor` 和同一研究的原件定位。`uninstall` 只撤销已校验的受管文件；模型目录、会话、个人配置和完整快照保留，不需要删除个人唯一副本。0.1.0/0.1.1 的验证器不可对科研原件使用。
+从可信新包执行 `install`、`status --paths` 与 `doctor`。安装、升级和回滚先校验版本快照及受管资源，再切换激活版本。现有训练继续由原作业拥有者监督，使用原版本驱动和资源预约。需要回退时，用**最新管理器**执行 `rollback`，再检查 `status --paths`、`doctor` 和 Skill 读取。遇到缺失的受管手册，使用同一可信发行重新执行 `install`。遇到内容漂移，先保留改动并恢复已核对的原版。`uninstall` 仅撤销受管资源，保留私有配置、会话和快照。
 
-**选择性迁移，不复制 profile：**新操作者用自己的隔离安装根、凭据、模型目录和覆盖配置。只把经授权的项目材料复制到新项目的证据目录，不写入 `versions/` 或 `omp/agent/`。对可完整转交的收据，复制 `spec.json`、`result.json`、两份日志和声明的 `artifacts/` 到未占用的收据目录；将 `$tools` 指向接收方安装根内的 `omp/agent/research-ultra` 再重验：
+**选择性迁移。** 接收方在目标机器用同一发行 ZIP 安装，运行 `status --paths` 和 `doctor`，再按授权迁移项目证据。可完整转交的收据包含 `spec.json`、`result.json`、两份日志和声明的 `artifacts/`。将 `$tools` 指向 `status --paths` 输出的 `agent` 下的 `research-ultra`，再验证复制到新位置的收据。
 
 ```powershell
 python -B "$tools\run.py" verify '<已授权的收据副本目录>'
@@ -110,6 +112,8 @@ python -B "$tools\run.py" verify '<已授权的收据副本目录>'
 ## 5. 持续改进
 
 在真实研究中记录一个高价值缺陷；冻结 stable 与候选、新鲜独立验收及安全边界。用对照确认行为，而不是接受模型自评。可组合的方案重新执行；把适用条件、反例、错误率/产出、时间、实际费用及尚不知晓的量一起记入经验。生产升版只能由独立证据和获批预算决定；有明确科研增益可接受小额增支，原来的正确项退化、重大泄漏或缓存系统性退化不能用便宜来抵账。无工具 Lab 仅晋升文本协议；宿主、模型和长任务的证据单独保留，详见 [成熟度范围](READINESS.md)。
+
+本机资源或后端异常写入安装根的 `release-health.jsonl`。控制中心的 Harness² 和科研影响视图可以回查发现、修复与恢复事件。事件只包含发行、组件、状态、时间和定位 ID。科研收益仍需独立科学验收或配对收据。
 
 隔离的阶段视图对照使用 `launch --clm-manifest <审核过的阶段清单>`；按[清单版本](studies/context-research/PLAN.md)使用 `research_view`。阶段指针不代表已读、仍可见或未撤回；先回取有版本绑定的原件，再作依赖判断。`context_probe.py` 仅用开发对照选择下一对照，不接受留出答案，也无权修改生产或发付费请求。出现错证、错误续步或前缀改写，停止候选，另开原生精读会话；普通发行回滚仍用新管理器。
 

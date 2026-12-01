@@ -31,11 +31,11 @@ class ImpactContract(unittest.TestCase):
         self.project = self.root / "project"
         self.project.mkdir()
         self.database = self.root / "observatory.sqlite"
-        for key in ("OMP_RU_KNOWLEDGE_DB", "OMP_RU_NETWORK_DB"):
+        scoped = ("OMP_RU_KNOWLEDGE_DB", "OMP_RU_NETWORK_DB", "OMP_RU_ASSETS_DB", "OMP_RU_ASSETS_NETWORK", "OMP_RU_HEALTH_LOG")
+        for key in scoped:
             if key in os.environ:
                 self.addCleanup(os.environ.__setitem__, key, os.environ.pop(key))
-        self.env = {key: value for key, value in os.environ.items()
-                    if key not in ("OMP_RU_KNOWLEDGE_DB", "OMP_RU_NETWORK_DB")}
+        self.env = {key: value for key, value in os.environ.items() if key not in scoped}
         self.origins = (
             {"session": "root", "root": "root", "native": "Main", "role": "main", "depth": 0},
             {"session": "worker", "root": "root", "native": "Peer", "role": "research-collaborator",
@@ -74,6 +74,22 @@ class ImpactContract(unittest.TestCase):
         return {"id": identity, "at": 1767225600.5, "module": "model", "operation": identity, "phase": phase,
                 "session": "session-1", "actor": "Main", "role": "research reviewer", "depth": 0, "effort": "high",
                 "source": "native", "locator": f"native:{identity}", "coverage": "assistant_usage", **extra}
+
+    def test_workstation_incidents_keep_release_and_ignore_torn_record(self):
+        log = self.root / "release-health.jsonl"
+        self.env["OMP_RU_HEALTH_LOG"] = str(log)
+        self.assertEqual(self.cli("health")["state"], "unset")
+        rows = [dict(schema=1, id=f"release-health:{i:032x}", at=1767225600 + i, release=version,
+                     component="skill-resources", phase=phase, code="missing-guide") for i, (version, phase) in enumerate((
+            ("1.0.0", "detected"), ("1.0.1", "remediated"), ("1.0.1", "recovered")))]
+        log.write_text("\n".join(map(json.dumps, rows)), encoding="ascii")
+        reply = self.cli("health", "--component", "skill-resources")
+        self.assertTrue(reply["partial"])
+        self.assertEqual(reply["events"], rows[1::-1])
+        with log.open("a", encoding="ascii") as stream:
+            stream.write("!\n" + json.dumps(rows[-1]) + "\n")
+        self.assertEqual(self.cli("health", "--phase", "recovered", "--version", "1.0.1")["events"], [rows[-1]])
+        self.assertFalse(self.database.exists())
 
     def test_ingest_retry_dedup_and_model_measurement_coverage(self):
         prepared = self.envelope("prepared", "prepared", source="native-provider", coverage="preparation_only")

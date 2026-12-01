@@ -309,11 +309,13 @@ export function installAssets(pi: ExtensionAPI, project: ProjectDriver, actor: (
 	register("rpg", "research_principles", "Research principles", [
 		"Read scoped rules with effective, conflicts, or get {id,version}. For durable rules, missions or scoped constraints use help, then propose or revise with a stable key. Operator approval governs activation and exceptions.",
 		"Record significant commitments with common:decision {kind,subject,reason,knowledge:[{id,version}]}; pin exact evidence separately.",
+		"Read skill://research-ultra/RPG-RKG.zh-CN.md for examples and authority requirements.",
 	].join(" "));
 	register("rkg", "research_graph", "Research knowledge graph", [
 		"Read matching authorized RKG records on demand with search {query,kind?,limit?}, then get {id,version}. Use help for write shapes; record durable findings and counterexamples with exact evidence and stable keys.",
 		"Open execution sources with evidence:open {id,version} using the source evidence ID. Exit status alone is insufficient for a verified claim.",
 		"At relevant handoffs inspect common:maintenance or common:updates. Cite the source or a non-transferable rationale in common:maintenance_resolve.",
+		"Read skill://research-ultra/RPG-RKG.zh-CN.md for examples and authority requirements.",
 	].join(" "));
 	pi.on("context", async ({ messages }, ctx) => {
 		const hasOverlay = messages.some(message => message.role === "custom" && message.customType === OVERLAY);

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { realpath } from "node:fs/promises";
-import { join } from "node:path";
+import { lstat, open, realpath } from "node:fs/promises";
+import { isAbsolute, join } from "node:path";
 import { type Source, withReadOnlyDb } from "./control_center_data";
 import { object, type Observation } from "./control_center_observation";
 
@@ -18,6 +18,53 @@ export interface OperationalEvidence {
 	negative: number;
 	discarded: number;
 	events: Observation[];
+}
+
+export interface ReleaseHealth {
+	partial: boolean;
+	rows: { id: string; at: number; release: string; component: string; phase: string; code: string }[];
+}
+
+export async function releaseHealth(path: string): Promise<Source<ReleaseHealth>> {
+	try {
+		if (!isAbsolute(path) || !(await lstat(path)).isFile() || await realpath(path) !== path) return { state: "unavailable" };
+		const file = await open(path, "r");
+		let offset: number, data: string;
+		try {
+			const { size } = await file.stat();
+			offset = Math.max(0, size - 65_536);
+			const buffer = Buffer.alloc(size - offset);
+			const { bytesRead } = await file.read(buffer, 0, buffer.length, offset);
+			data = buffer.toString("utf8", 0, bytesRead);
+		} finally { await file.close(); }
+		const lines = data.split("\n");
+		const tail = lines.pop();
+		if (offset) lines.shift();
+		let partial = Boolean(offset || tail);
+		const rows: ReleaseHealth["rows"] = [];
+		const seen = new Set<string>();
+		const phaseNames = ["detected", "remediated", "recovered"];
+		const safeCode = /^[a-z][a-z0-9-]{0,47}$/;
+		for (const line of lines.reverse()) {
+			let row: Record<string, unknown> | undefined;
+			try { if (line.length <= 1024) row = object(JSON.parse(line)); } catch { /* torn line */ }
+			if (!row || Object.keys(row).length !== 7 || row.schema !== 1 || typeof row.at !== "number" ||
+				!Number.isFinite(row.at) || row.at <= 0 || row.at > 253402300799 ||
+				typeof row.id !== "string" || !/^release-health:[a-f0-9]{32}$/.test(row.id) || seen.has(row.id) ||
+				typeof row.phase !== "string" || !phaseNames.includes(row.phase) ||
+				typeof row.release !== "string" || !/^\d+\.\d+\.\d+(?:-[a-z0-9.-]+)?$/.test(row.release) ||
+				typeof row.component !== "string" || !safeCode.test(row.component) || typeof row.code !== "string" || !safeCode.test(row.code)) {
+				partial = true;
+				continue;
+			}
+			if (rows.length === 64) { partial = true; break; }
+			seen.add(row.id);
+			rows.push({ id: row.id, at: row.at, release: row.release, component: row.component, phase: row.phase, code: row.code });
+		}
+		return { state: "ready", value: { rows, partial } };
+	} catch (error) {
+		return { state: (error as NodeJS.ErrnoException).code === "ENOENT" ? "unset" : "unavailable" };
+	}
 }
 
 function reviewGate(value: unknown): string | undefined {

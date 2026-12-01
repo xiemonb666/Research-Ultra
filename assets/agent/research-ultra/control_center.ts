@@ -16,7 +16,7 @@ import { HardwareMonitor } from "./control_center_hardware";
 import { journalProjection, type JournalProjection } from "./control_center_journal";
 import { alias, projectDirectory, requestObservation, sessionAlias, type EventSlice, type Observation, type RequestIndex } from "./control_center_observation";
 import { createObservatory, type ObservatoryView } from "./control_center_observatory";
-import type { OperationalEvidence } from "./control_center_operations";
+import type { OperationalEvidence, ReleaseHealth } from "./control_center_operations";
 import { block as section, indexSections, observedRows, sourceState } from "./control_center_sections";
 import type { DiskKind, DiskRequest } from "./control_center_worker";
 import { createPanel, PAGES, textNode, type Frame, type Page, type Section } from "./control_center_view";
@@ -67,7 +67,7 @@ const age = (value: number, now: number) => {
 const spark = (values: readonly number[]) => values.length ? values.map(n => SPARK[Math.min(7, Math.max(0, Math.round(n * 7)))]).join("") : UNKNOWN;
 const known = (label: string | undefined, choices: Readonly<Record<string, boolean>>) => label && Object.hasOwn(choices, label) ? label : UNKNOWN;
 type History = { rows: DailyRow[]; endDay: number; capped: boolean };
-type DiskData = History | RequestIndex | LabEvidence | OperationalEvidence | ProjectEvidence | MemoryEvidence | EventSlice | TaskSnapshot | ProjectScope | LinkedProjects | ResearchEvidence | QueueSnapshot | GoalView | BehaviorView;
+type DiskData = History | RequestIndex | LabEvidence | OperationalEvidence | ReleaseHealth | ProjectEvidence | MemoryEvidence | EventSlice | TaskSnapshot | ProjectScope | LinkedProjects | ResearchEvidence | QueueSnapshot | GoalView | BehaviorView;
 type DiskValue = Source<DiskData> | { state: "same" };
 type ReadDisk = (kind: DiskKind, path: string, now: number, done: (value: DiskValue) => void, scope?: string, rootFile?: string, session?: string) => void;
 interface ReadSlot<T> { at: number; pending: boolean; path?: string; value?: Source<T> }
@@ -155,6 +155,9 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 	const queuePath = resolve(homedir(), ".research-ultra-workstation", "queue-v1.sqlite");
 	const lab: ReadSlot<LabEvidence> = { at: 0, pending: false };
 	const operations: ReadSlot<OperationalEvidence> = { at: 0, pending: false };
+	const incidents: ReadSlot<ReleaseHealth> = { at: 0, pending: false };
+	let serviceHealth: Record<string, unknown> = {};
+	try { serviceHealth = JSON.parse(process.env.OMP_RU_SERVICE_HEALTH ?? "{}") ?? {}; } catch { /* legacy launch */ }
 	const project: ReadSlot<ProjectEvidence> = { at: 0, pending: false };
 	const memory: ReadSlot<MemoryEvidence> = { at: 0, pending: false };
 	const ledger: ReadSlot<EventSlice> = { at: 0, pending: false };
@@ -218,6 +221,8 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 			const now = Date.now();
 			sampledAt = now;
 			observatory.refresh(view, force, now);
+			if (page === "Impact" || page === "Harness" || page === "Health")
+				load(incidents, "release-health", process.env.OMP_RU_HEALTH_LOG, now, force);
 			if (page === "Network" || page === "Impact") return;
 			if (page === "Principles" || page === "Knowledge") { assets.refresh(page, force, now); return; }
 			const root = scope()?.root;
@@ -423,6 +428,19 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 		]), section(tr("Retention, recall and revision"), observedRows([...(store?.events ?? []), ...(branch.value?.events.filter(event => event.kind === "memory") ?? [])], 16))];
 	}
 
+	function releaseHealthSection() {
+		const current = incidents.value?.state === "ready" ? incidents.value.value : undefined;
+		const rows = current?.rows.slice(0, 8).map(row => ({
+			text: `${new Date(row.at * 1_000).toISOString().slice(0, 19)}Z · ${row.release} · ${row.component}: ${row.phase} · ${row.code}\n${row.id}`,
+			tone: row.phase === "detected" ? "warning" as const : undefined,
+		})) ?? [];
+		const zh = language() === "zh-CN";
+		return section(zh ? "发行健康 · 本机" : "Release health · workstation", [
+			...(!current || current.partial ? [current ? (zh ? "只显示可校验的近期记录" : "Partial journal window") : sourceState(incidents.value)] : []),
+			...(rows.length ? rows : current ? [zh ? "没有近期事件" : "No recent incidents"] : []),
+		]);
+	}
+
 	function harnessSections() {
 		const value = lab.value?.state === "ready" ? lab.value.value : undefined;
 		const loop = operations.value?.state === "ready" ? operations.value.value : undefined;
@@ -431,6 +449,7 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 				: !loop ? tr("Reading project task ledger…") : loop.events.length === 0 ? tr("Ready · no qualifying review-gate block recorded yet.")
 					: tr`${loop.retained} retained · ${loop.reused} reused · ${loop.negative} no-gain or rejected${loop.discarded ? tr` · ${loop.discarded} aged out` : ""}`;
 		return [section(tr("Harness² · operational loop"), [localState, ...observedRows(loop?.events ?? [], 8)]),
+			releaseHealthSection(),
 			section(tr("Development Lab · optional"), [
 				value ? tr`${term(value.selection)} · ${value.recent} recent development contrasts${value.capped ? tr(" · capped") : ""}`
 					: lab.value?.state === "unset" ? tr("Optional · no Development Lab selected. Daily research is available.") : tr`Lab ${term(sourceState(lab.value))}`,
@@ -506,6 +525,11 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 			tr`Research Ultra ${release}  ·  agent directory ${tr(isolated ? "matches launcher" : "unverified")}`,
 			tr`Session owner  ${term(owner ? "verified" : "unavailable")}  ·  stats path ${tr(useDb ? "matched" : "unavailable")}`,
 			tr(shortcutConflict ? "Alt+X is already bound. Use /research." : "Alt+X opens this panel. /research also works."),
+			...(["projects", "queue", "knowledge", "network", "assets", "impact"] as const).flatMap(name => {
+				const state = serviceHealth[name];
+				return typeof state === "string" && ["ready", "uninitialized", "unenrolled", "disabled", "unavailable"].includes(state)
+					? [{ text: `${name} · ${term(state)}`, tone: state === "unavailable" ? "warning" as const : undefined }] : [];
+			}),
 		]), section(tr("Effective policy"), [
 			tr`Advisor ${tr(healthSetting("advisor.enabled"))}  ·  auto compaction ${tr(healthSetting("compaction.enabled"))}`,
 			tr`Append-only context ${tr(healthSetting("provider.appendOnlyContext"))}  ·  cache warming ${tr(healthSetting("providers.cacheWarming"))}`,
@@ -514,7 +538,7 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 			tr`Panel samples ${TICK_MS} ms  ·  disk I/O off the TUI thread`,
 			tr`Synchronous sample  ${refreshCost.toFixed(2)} ms latest · ${refreshPeak.toFixed(2)} ms peak dispatch · ${projectionPeak.toFixed(2)} ms peak projection`,
 			tr`Index ${term(sourceState(requests.value))} · ledger ${term(sourceState(ledger.value))} · memory ${term(sourceState(memory.value))} · Lab ${term(sourceState(lab.value))}`,
-		])];
+		]), releaseHealthSection()];
 	}
 
 	function overview(now: number) {
@@ -554,8 +578,9 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 
 	function read(page: Page, selected?: string): Frame {
 		if (page === "Network" || page === "Impact") {
+			const browser = observatory.browser(page);
 			return { note: tr`LOCAL · ${new Date(sampledAt).toLocaleTimeString("en-GB", { hour12: false })}`,
-				sections: [], browser: observatory.browser(page) };
+				sections: [], browser: page === "Impact" ? { ...browser, sections: [...browser.sections, releaseHealthSection()] } : browser };
 		}
 		if (page === "Principles" || page === "Knowledge") return { note: tr`LOCAL · ${new Date(sampledAt).toLocaleTimeString("en-GB", { hour12: false })}`,
 			sections: [], browser: assets.browser(page) };

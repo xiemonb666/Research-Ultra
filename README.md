@@ -40,23 +40,25 @@ Research teams, shared work, and verifiable results in native OMP.
 
 ### 下载、校验和安装
 
-从 Release 的 Assets 下载 `Research-Ultra-0.3.4.zip` 和 `Research-Ultra-0.3.4.zip.sha256`，把它们放在同一目录。 [v0.3.4 下载页](https://github.com/xiemonb666/Research-Ultra/releases/tag/v0.3.4)
+从所选发行的 Assets 下载 ZIP 和对应的 `.sha256` 文件，放在同一目录。下面用 `0.3.4` 演示。 [发行列表](https://github.com/xiemonb666/Research-Ultra/releases)
 
 工程预发行可从 [v0.4.0-rc.9 下载页](https://github.com/xiemonb666/Research-Ultra/releases/tag/v0.4.0-rc.9) 取得。预发行的工程检查与科研效果采用判据见[发行验证](RELEASE-VALIDATION.zh-CN.md#040-rc9-工作流重构)。
 
 ```powershell
-$zip = 'Research-Ultra-0.3.4.zip'
+$releaseId = '0.3.4' # 改为下载的发行 ID
+$bundleDir = "Research-Ultra-$releaseId"
+$zip = "$bundleDir.zip"
 $expected = (Get-Content -LiteralPath "$zip.sha256" -Raw).Trim().Split(' ')[0]
 if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $expected) {
     throw 'Release ZIP checksum mismatch'
 }
-Expand-Archive -LiteralPath $zip -DestinationPath 'Research-Ultra-0.3.4'
-$ru = (Resolve-Path '.\Research-Ultra-0.3.4\research_ultra.py').Path
+Expand-Archive -LiteralPath $zip -DestinationPath $bundleDir
+$ru = (Resolve-Path ".\$bundleDir\research_ultra.py").Path
 python -B $ru install
 python -B $ru doctor
 ```
 
-`doctor` 用本地 OMP 核验角色、Advisor 和安装隔离，模型请求数为零。默认安装根为 `$HOME\.research-ultra`。 [安装与配置](MANUAL.zh-CN.md)
+`doctor` 在本机检查 OMP 角色、Advisor、Skill 资源和本机后端，模型请求数为零。默认安装根为 `$HOME\.research-ultra`。当前版的 `status --paths` 列出经过校验的管理器与 Skill 路径。 [安装与配置](MANUAL.zh-CN.md)
 
 ### 从你的科研项目启动
 
@@ -68,6 +70,8 @@ python -B $ru launch
 ```
 
 按 `Alt+X` 或输入 `/research` 打开控制中心，按 `Esc` 回到草稿。在控制中心按 `v` 切换简体中文和 English。
+
+主 Agent 与子 Agent 可通过原生 `read` 打开 `skill://research-ultra`，再选取对应模块手册。
 
 ## 控制中心
 

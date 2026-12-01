@@ -42,6 +42,8 @@
 
 当前安装根的 CLI 提供 `impact sync`、`impact report`、`impact query`、`impact chain`、`impact export` 和 `impact check`。按需读取和归档保留来源定位。网络的 `inspect`、`export` 和 `reconcile` 可复查操作者授权及提交。浏览页面和导出不请求模型。
 
+`release-health.jsonl` 记录本机发行资源和服务的异常与恢复。控制中心的 Harness² 和科研影响页显示近期事件。`impact health --component skill-resources` 可回查该组件的定位 ID，并可用 `--phase` 或 `--version` 筛选。项目科研贡献链仍以相应项目证据为准。
+
 新建工作实际使用了某条网络消息时，可在 `research_project define` 的任务对象填写 `fromNetwork` 整数消息 ID。只有已打开正文的实际接收者可以引用。`impact attribute` 将 `network:<消息ID>` 与 `ledger:<任务声明序号>` 绑定后得到 E2。验收仍绑定项目账本的确切任务和评审事件。撤权、失效证据和后续版本会在读取链条时重新核对。监控在活动会话内合并后台索引，历史记录可显式运行 `impact sync` 更新。
 
 ### E4 配对对照

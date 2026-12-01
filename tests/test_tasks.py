@@ -358,6 +358,75 @@ class Workflow(unittest.TestCase):
             time.sleep(.04)
         self.fail(f"{project.name}: {state} not observed: {waves}")
 
+    def test_scheduler_survives_queue_lock_with_a_live_child(self):
+        self.record(self.task("training", "barrier", timeout=8))
+        self.call("approve", "training")
+        locked, contended = Event(), Event()
+        release = self.project / "release"
+        artifact = self.project / "training.out"
+        queue_db = self.home / ".research-ultra-workstation" / "queue-v1.sqlite"
+
+        def run_wave():
+            with Store(self.project) as store, Workstation.join(store, ["training"], {"training"}, 0, None, None, atomic) as station:
+                scheduler = Scheduler(store, None, "critical", None, ["training"])
+                scheduler.station = station
+                station.db.execute("PRAGMA busy_timeout=0")
+                begin_attempts = 0
+
+                def trace(statement):
+                    nonlocal begin_attempts
+                    if statement == "BEGIN IMMEDIATE" and locked.is_set():
+                        begin_attempts += 1
+                        if begin_attempts == 2:
+                            contended.set()
+
+                station.db.set_trace_callback(trace)
+                return scheduler.run()
+
+        with (patch.dict(os.environ, HOME=str(self.home), USERPROFILE=str(self.home)),
+              patch("tasks.RUN_TICK", .05), ThreadPoolExecutor(1) as pool):
+            wave = pool.submit(run_wave)
+            try:
+                until = time.monotonic() + 4
+                while not any(t["started"] and t["telemetry"] for w in queue_status()["waves"] for t in w["data"]["tasks"]):
+                    if wave.done():
+                        wave.result()
+                        self.fail("scheduler exited before the child emitted its progress")
+                    self.assertLess(time.monotonic(), until)
+                    time.sleep(.02)
+                with closing(sqlite3.connect(queue_db, isolation_level=None)) as writer:
+                    writer.execute("BEGIN IMMEDIATE")
+                    locked.set()
+                    self.assertTrue(contended.wait(2), "scheduler never retried the contested writer")
+                    release.touch()
+                    until = time.monotonic() + 2
+                    while not artifact.is_file():
+                        self.assertLess(time.monotonic(), until, "owned child stopped while the queue writer was held")
+                        time.sleep(.02)
+            finally:
+                release.touch()
+            self.assertEqual(wave.result(timeout=4)["targets"], {"training": "succeeded"})
+        self.assertEqual(self.call("queue")["waves"][0]["state"], "finished")
+        self.assertEqual(artifact.read_text(encoding="ascii"), "released")
+        events = self.call("audit")["events"]
+        self.assertEqual([e["name"] for e in events if e["task"] == "training" and e["name"] in ("spawned", "succeeded", "interrupted")],
+                         ["spawned", "succeeded"])
+
+    def test_missing_workstation_queue_never_replaces_outstanding_owner(self):
+        self.record(self.task("fresh", "env"))
+        self.call("approve", "fresh")
+        station = self.home / ".research-ultra-workstation"
+        station.mkdir()
+        owner = station / "owner.json"
+        owner.write_bytes(b'{"queue":1}\n')
+        self.assertIn("outstanding owner", self.call("queue", code=2))
+        self.assertIn("outstanding owner", self.call("run", "--queued", "--until", "fresh", code=2))
+        self.assertFalse((station / "queue-v1.sqlite").exists())
+        self.assertEqual(owner.read_bytes(), b'{"queue":1}\n')
+        self.assertEqual(self.rows()["fresh"]["state"], "queued")
+        self.assertFalse((self.project / "fresh.out").exists())
+
+
     def test_workstation_priority_and_rank_control_next_cpu_dispatch(self):
         self.caps["cpu"] = host_capacity()["cpu"]
         projects = {}
