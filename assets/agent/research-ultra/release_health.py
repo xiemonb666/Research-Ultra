@@ -112,7 +112,7 @@ def governance_binding(project):
 
 
 def network_state(path, project, binding, *, prepare):
-    from research_network import Network
+    from research_network import Network, require_registry_seed
 
     if exists(path):
         with Network(path, project, read_only=True) as network:
@@ -123,6 +123,7 @@ def network_state(path, project, binding, *, prepare):
         if not prepare:
             return "unenrolled"
     else:
+        require_registry_seed(path)
         require(binding is None, "the governed project's collaboration authority is missing")
         if not prepare:
             return "uninitialized"

@@ -137,15 +137,24 @@ def require_quiescent_checkout(store, workstation, paths):
                     "checkout has an active project lease or blind dispatch")
 
 
+def require_registry_seed(path):
+    if path.name.casefold() == "collaboration.sqlite":
+        catalog = path.with_name("research-assets.sqlite")
+        require(not os.path.lexists(catalog), "collaboration registry is missing or uninitialized while its research asset catalog exists")
+
+
 class Network:
     def __init__(self, path, project=None, knowledge=None, *, create=False, read_only=False):
         self.path = Path(path)
         require(self.path.is_absolute() and self.path == self.path.resolve() and not self.path.is_junction(), "redirected network database")
-        require(create or self.path.is_file(), "collaboration network is not enrolled")
+        registry_present = self.path.is_file()
+        require(create or registry_present, "collaboration network is not enrolled")
+        if create and not registry_present:
+            require_registry_seed(self.path)
         self.knowledge = Path(knowledge) if knowledge else None
         self.signal_dir = self.path.with_name(self.path.name + ".signals")
-        self.db = sqlite3.connect(self.path.as_uri() + ("?mode=ro" if read_only else "?mode=rwc" if create else "?mode=rw"),
-                                  uri=True, isolation_level=None, timeout=1)
+        mode = "ro" if read_only else "rwc" if create and not registry_present else "rw"
+        self.db = sqlite3.connect(self.path.as_uri() + f"?mode={mode}", uri=True, isolation_level=None, timeout=1)
         self.db.row_factory = sqlite3.Row
         self.changed = set()
         try:
@@ -155,6 +164,7 @@ class Network:
                 self.db.execute("BEGIN IMMEDIATE")
                 try:
                     if self.db.execute("PRAGMA user_version").fetchone()[0] == 0:
+                        require_registry_seed(self.path)
                         for statement in SCHEMA.split(";"):
                             if statement.strip():
                                 self.db.execute(statement)

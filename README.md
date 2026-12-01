@@ -42,7 +42,7 @@ Research teams, shared work, and verifiable results in native OMP.
 
 从所选发行的 Assets 下载 ZIP 和对应的 `.sha256` 文件，放在同一目录。下面用 `0.3.4` 演示。 [发行列表](https://github.com/xiemonb666/Research-Ultra/releases)
 
-工程预发行可从 [v0.4.0-rc.9 下载页](https://github.com/xiemonb666/Research-Ultra/releases/tag/v0.4.0-rc.9) 取得。预发行的工程检查与科研效果采用判据见[发行验证](RELEASE-VALIDATION.zh-CN.md#040-rc9-工作流重构)。
+包含 Skill 资源修复的工程预发行见 [v0.4.0-rc.9-resources.2](https://github.com/xiemonb666/Research-Ultra/releases/tag/v0.4.0-rc.9-resources.2)。研究工作流的验收和采用判据见[发行验证](RELEASE-VALIDATION.zh-CN.md#040-rc9-工作流重构)。
 
 ```powershell
 $releaseId = '0.3.4' # 改为下载的发行 ID

@@ -85,6 +85,36 @@ class ReleaseContract(unittest.TestCase):
             self.assertFalse((root / "collaboration.sqlite").exists())
             self.assertFalse((root / "research-assets.sqlite").exists())
 
+    def test_unenrolled_checkout_cannot_reseed_registry_for_existing_catalog(self):
+        with tempfile.TemporaryDirectory() as td, patch.object(ru, "omp_binary", return_value="native-omp"):
+            base = Path(td).resolve()
+            root, owner, newcomer = base / "profile", base / "project-a", base / "project-b"
+            owner.mkdir()
+            newcomer.mkdir()
+            state = ru.install(root, ru.SOURCE)
+            runtime = root / "versions" / state["active"] / ru.AGENT_PREFIX / ru.RUNNER
+            registry, catalog = root / "collaboration.sqlite", root / "research-assets.sqlite"
+            scopes = {"network"}
+            prepared = ru.service_preflight(root, runtime, state["active"], owner, scopes, prepare=True)
+            self.assertEqual((prepared["network"], prepared["assets"]), ("ready", "ready"))
+            original = catalog.read_bytes()
+            saved_registry = registry.rename(root / "saved-registry.sqlite")
+            diagnostic = ru.service_preflight(root, runtime, state["active"], newcomer, scopes, prepare=False)
+            self.assertEqual((diagnostic["network"], diagnostic["assets"]), ("unavailable", "unavailable"))
+            with patch.object(Path, "cwd", return_value=newcomer):
+                _, env = ru.invocation(root, state, [])
+            self.assertEqual(env["OMP_RU_NETWORK_STATUS"], "unavailable")
+            self.assertNotIn("OMP_RU_NETWORK_DB", env)
+            enroll = subprocess.run([sys.executable, "-B", str(runtime / "research_network.py"), "--db", str(registry),
+                                     "--project", str(newcomer), "enroll", "beta"], capture_output=True, timeout=5)
+            self.assertEqual(enroll.returncode, 2)
+            self.assertIn(b"research asset catalog exists", enroll.stderr)
+            self.assertFalse(registry.exists())
+            self.assertEqual(catalog.read_bytes(), original)
+            saved_registry.rename(registry)
+            restored = ru.service_preflight(root, runtime, state["active"], newcomer, scopes, prepare=True)
+            self.assertEqual((restored["network"], restored["assets"]), ("ready", "ready"))
+
     def test_version_switch_rollback_uninstall_never_import_private_state(self):
         with tempfile.TemporaryDirectory(prefix="Research Ultra 测试 ") as td:
             root = Path(td).resolve() / "private"

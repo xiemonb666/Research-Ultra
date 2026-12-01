@@ -1,5 +1,5 @@
 {
-  "id": "0.4.0-rc.9-resources.1",
+  "id": "0.4.0-rc.9-resources.2",
   "omp": "19.2.0",
   "skill_resources": 1,
   "extras": ["CONTEXT-BUDGET.md", "READINESS.md", "MANUAL.zh-CN.md", "tests/verify_rollover.ts",

@@ -1,5 +1,9 @@
 # Research Ultra releases
 
+## 0.4.0-rc.9-resources.2
+
+- Report a missing collaboration registry as unavailable when the installation still has its research asset catalog. Preserve that catalog during launch and enrollment from any checkout.
+
 ## 0.4.0-rc.9-resources.1
 
 - Install one verified projection of the release guides and local link targets under `skill://research-ultra`. Validate the same resource inventory at package, activation, and startup boundaries.
