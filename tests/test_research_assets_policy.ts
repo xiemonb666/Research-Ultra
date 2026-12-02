@@ -4,6 +4,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renam
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { installAssets } from "../assets/agent/research-ultra/research_assets_runtime";
+import { installResearchInstructions } from "../assets/agent/research-ultra/research_instructions";
 
 const ASSETS = resolve(import.meta.dir, "../assets/agent/research-ultra");
 const OVERLAY = "research-ultra:current-principles:v1";
@@ -11,6 +12,7 @@ const stale = { role: "custom", customType: OVERLAY, content: "stale policy", di
 
 type Message = typeof stale;
 type Hook = (event: { messages: Message[] }, ctx: ExtensionContext) => Promise<{ messages: Message[] } | undefined>;
+type Payload = { input: { role: string; content: { type: string; text: string }[] }[]; instructions?: string };
 
 test("RPG overlay caches verified emptiness and invalidates on scoped commits, time and replacement", async () => {
 	const base = realpathSync(mkdtempSync(join(tmpdir(), "ru-policy-context-")));
@@ -40,17 +42,24 @@ def origin(project):
 	};
 	const nativeReads = () => readFileSync(calls, "utf8").trim().split("\n").length;
 	let handler: Hook | undefined;
+	let prepare: ((event: { payload: Payload }, ctx: ExtensionContext) => Payload | undefined) | undefined;
 	const optional = () => ({ optional() {} });
 	const api = {
-		on(name: string, fn: Hook) { if (name === "context") handler = fn; },
+		on(name: string, fn: Hook | NonNullable<typeof prepare>) {
+			if (name === "context") handler = fn as Hook;
+			if (name === "before_provider_request") prepare = fn as NonNullable<typeof prepare>;
+		},
 		registerTool() {},
 		zod: { object() {}, record: optional, string: optional, unknown() {} },
 	} as unknown as ExtensionAPI;
 	let leaf = "opening";
-	const ctx = { cwd: checkout, sessionManager: {
+	const ctx = { cwd: checkout, model: { provider: "pixel", api: "openai-responses", id: "gpt-6.2-sol" }, sessionManager: {
 		getSessionId: () => "beta-session", getLeafId: () => leaf, getSessionFile: () => undefined,
 	} } as unknown as ExtensionContext;
 	const render = async (messages: Message[] = []) => (await handler!({ messages }, ctx))?.messages ?? messages;
+	const payloadOf = (messages: Message[]): Payload => ({ input: messages.map(message => ({ role: "user",
+		content: [{ type: "input_text", text: message.content }] })) });
+	const send = (payload: Payload) => prepare!({ payload }, ctx) ?? payload;
 	try {
 		process.env.OMP_RU_ASSETS_DB = catalog;
 		process.env.OMP_RU_ASSETS_NETWORK = registry;
@@ -73,9 +82,10 @@ for name in ('alpha', 'beta'):
 with Assets(catalog, registry, base / 'alpha', create=True, operator=True):
     pass
 `);
+		const projectInstruction = installResearchInstructions(api, (_ctx, text) => text);
 		installAssets(api, { root: checkout, driver: join(base, "tasks.py"), python }, () => ({
 			session: "beta-session", root: "beta-session", native: "Main", role: "main", depth: 0,
-		}));
+		}), projectInstruction);
 		expect(await render()).toEqual([]);
 		expect(nativeReads()).toBe(1);
 		setup(`
@@ -97,9 +107,9 @@ with Assets(catalog, registry, base / 'alpha', operator=True) as store:
             'title': item, 'summary': f'Keep {item}', 'body': 'Fixture rule.', **fields})
         store.execute('rpg', 'approve', {'id': item, 'expected': draft['head'], 'version': draft['version'], 'reason': 'Fixture approval.'})
 `);
-		const [scoped] = await render([stale]);
-		expect(scoped?.content).toContain("scoped-rule@2");
-		expect(scoped?.content).not.toContain("timed-rule");
+		const scoped = send(payloadOf(await render([stale])));
+		expect(scoped.instructions).toContain("scoped-rule@2");
+		expect(scoped.instructions).not.toContain("timed-rule");
 		expect(nativeReads()).toBe(2);
 		const changingBranch = render([stale]);
 		leaf = "different-branch";
@@ -107,22 +117,25 @@ with Assets(catalog, registry, base / 'alpha', operator=True) as store:
 
 		now.mockReturnValue(105_000);
 		writeFileSync(clock, "105");
-		const [conflict] = await render();
-		expect(conflict?.content).toContain("blocks new governed decisions");
-		expect(conflict?.content).toContain("timed-rule@2");
+		const conflict = payloadOf(await render());
+		expect(send(conflict).instructions).toContain("blocks new governed decisions");
+		expect(send(conflict).instructions).toContain("timed-rule@2");
 		expect(nativeReads()).toBe(3);
 		setup(`
 with Network(registry, base / 'alpha') as network:
     network.grant('alpha', 'beta', set(), revoke=True)
 `);
-		const [revoked] = await render([stale]);
-		expect(revoked?.content).toContain("timed-rule@2");
-		expect(revoked?.content).not.toContain("scoped-rule");
-		expect(revoked?.content).not.toContain("conflict");
+		expect(send(conflict)).toEqual({ input: [] });
+		const afterRevocation = payloadOf(await render([stale]));
+		const revoked = send(afterRevocation);
+		expect(revoked.instructions).toContain("timed-rule@2");
+		expect(revoked.instructions).not.toContain("scoped-rule");
+		expect(revoked.instructions).not.toContain("conflict");
 		expect(nativeReads()).toBe(4);
 
 		now.mockReturnValue(110_000);
 		writeFileSync(clock, "110");
+		expect(send(afterRevocation)).toEqual({ input: [] });
 		expect(await render([stale])).toEqual([]);
 		expect(nativeReads()).toBe(5);
 		const saved = join(base, "preserved.sqlite");
@@ -131,8 +144,8 @@ with Network(registry, base / 'alpha') as network:
 		expect(await render()).toEqual([]);
 		expect(nativeReads()).toBe(6);
 		rmSync(catalog);
-		const [unavailable] = await render([stale]);
-		expect(unavailable?.content).toContain("could not verify current RPG principles");
+		const unavailable = send(payloadOf(await render([stale])));
+		expect(unavailable.instructions).toContain("could not verify current RPG principles");
 	} finally {
 		if (originalCatalog === undefined) delete process.env.OMP_RU_ASSETS_DB;
 		else process.env.OMP_RU_ASSETS_DB = originalCatalog;

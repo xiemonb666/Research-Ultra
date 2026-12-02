@@ -1,5 +1,5 @@
 {
-  "id": "0.4.0-rc.11.6",
+  "id": "0.4.0-rc.11.9",
   "omp": "19.2.0",
   "skill_resources": 1,
   "extras": ["CONTEXT-BUDGET.md", "READINESS.md", "MANUAL.zh-CN.md", "tests/verify_rollover.ts",
@@ -58,6 +58,7 @@
     "research-ultra/control_center.ts",
     "research-ultra/control_center_assets.ts",
     "research-ultra/research_assets_runtime.ts",
+    "research-ultra/research_instructions.ts",
     "research-ultra/research_assets.py",
     "research-ultra/research_principles.py",
     "research-ultra/research_graph.py",

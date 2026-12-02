@@ -37,6 +37,8 @@ contextPromotion:
 compaction:
   methodOrder: [handoff, soft]
   keepRecentTokens: 48000
+  supersedeReads: false
+  dropUseless: false
 memory:
   backend: mnemopi
 mnemopi:

@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { lstatSync, realpathSync, watch, type FSWatcher } from "node:fs";
 import type { ProjectActor, ProjectDriver } from "./research_project_client";
 import { inProject } from "./research_project_client";
+import type { ProjectInstruction } from "./research_instructions";
 
 export type AssetDomain = "rpg" | "rkg" | "common" | "evidence";
 const OVERLAY = "research-ultra:current-principles:v1";
@@ -129,6 +130,19 @@ function policyClock(catalog: DatabaseObservation, registry: DatabaseObservation
 	return { catalog: `${catalog.mark}:${tip?.seq ?? 0}:${tip?.at ?? 0}`, registry: `${registry.mark}:${Boolean(rebind)}:${value}` };
 }
 
+function policyClockMatches(driver: AssetsDriver, snapshot: PolicyCache) {
+	if (!validTime(snapshot.checkedAt, snapshot.recheckAt)) return false;
+	const catalog = observe(driver.catalog);
+	try {
+		const registry = observe(driver.registry);
+		try {
+			const clock = policyClock(catalog, registry, snapshot.binding, snapshot.identity.session);
+			return clock?.catalog === snapshot.clock.catalog && clock.registry === snapshot.clock.registry &&
+				validTime(snapshot.checkedAt, snapshot.recheckAt);
+		} finally { registry.db.close(); }
+	} finally { catalog.db.close(); }
+}
+
 function renderPolicy(policy: EffectivePrinciples) {
 	if (!policy.principles.length && !policy.conflicts.length && !policy.blocked) return "";
 	const lines = [];
@@ -235,7 +249,8 @@ function installMaintenance(pi: ExtensionAPI, driver: AssetsDriver, actor: (ctx:
 	});
 }
 
-export function installAssets(pi: ExtensionAPI, project: ProjectDriver, actor: (ctx: ExtensionContext) => ProjectActor | undefined) {
+export function installAssets(pi: ExtensionAPI, project: ProjectDriver, actor: (ctx: ExtensionContext) => ProjectActor | undefined,
+	projectInstruction: ProjectInstruction) {
 	const driver = assetsDriver(project);
 	if (!driver) return;
 	let cache: PolicyCache | undefined;
@@ -257,13 +272,8 @@ export function installAssets(pi: ExtensionAPI, project: ProjectDriver, actor: (
 
 	async function currentPolicy(origin: ProjectActor, attached: () => boolean, signal: AbortSignal) {
 		const previous = cache;
-		if (previous && sameActor(previous.identity, origin) && validTime(previous.checkedAt, previous.recheckAt)) {
-			const hit = await observeAssets(driver, (catalog, registry) => {
-				const clock = policyClock(catalog, registry, previous.binding, origin.session);
-				return clock?.catalog === previous.clock.catalog && clock.registry === previous.clock.registry;
-			}).catch(() => false);
-			if (!attached()) return "";
-			if (hit && validTime(previous.checkedAt, previous.recheckAt)) return previous.text;
+		if (previous && sameActor(previous.identity, origin)) {
+			try { if (attached() && policyClockMatches(driver, previous)) return previous; } catch { /* Re-resolve the policy. */ }
 		}
 		cache = undefined;
 		const budget = AbortSignal.any([signal, AbortSignal.timeout(REQUEST_MS)]);
@@ -279,13 +289,12 @@ export function installAssets(pi: ExtensionAPI, project: ProjectDriver, actor: (
 				if (!clock || catalogVersion !== catalog.version() || registryVersion !== registry.version() || !validTime(checked_at, policy.recheck_at)) return;
 				return { identity: origin, binding, clock, checkedAt: checked_at, recheckAt: policy.recheck_at, text: renderPolicy(policy) };
 			});
-			if (!attached()) return "";
+			if (!attached()) return;
 			if (read && validTime(read.checkedAt, read.recheckAt)) {
 				cache = read;
-				return read.text;
+				return read;
 			}
 		}
-		return POLICY_UNAVAILABLE;
 	}
 	const register = (domain: "rpg" | "rkg", name: string, label: string, description: string) => pi.registerTool({
 		name, label, description, approval: "read", loadMode: "essential", strict: false,
@@ -326,14 +335,15 @@ export function installAssets(pi: ExtensionAPI, project: ProjectDriver, actor: (
 		if (!origin) return stripped;
 		const { sessionManager: manager } = ctx;
 		const leaf = manager.getLeafId(), file = manager.getSessionFile(), cwd = ctx.cwd;
-		const attached = () => {
-			if (turn !== generation || manager.getSessionId() !== origin.session || manager.getLeafId() !== leaf || manager.getSessionFile() !== file || ctx.cwd !== cwd) return false;
-			return sameActor(actor(ctx), origin);
-		};
+		const sameScope = () => turn === generation && manager.getSessionId() === origin.session &&
+			manager.getSessionFile() === file && ctx.cwd === cwd && sameActor(actor(ctx), origin);
+		const attached = () => sameScope() && manager.getLeafId() === leaf;
 		if (!await inProject(project, ctx).catch(() => false) || !attached()) return stripped;
-		const text = await currentPolicy(origin, attached, lifetime.signal).catch(() => POLICY_UNAVAILABLE);
+		const snapshot = await currentPolicy(origin, attached, lifetime.signal).catch(() => undefined);
+		const text = snapshot?.text ?? POLICY_UNAVAILABLE;
 		if (!text || !attached()) return stripped;
-		return { messages: [...prior, { role: "custom", customType: OVERLAY, content: text, display: false, timestamp: 0 }] };
+		return { messages: [...prior, projectInstruction(ctx, { role: "custom", customType: OVERLAY, content: text, display: false, timestamp: 0 },
+			() => sameScope() && (!snapshot || policyClockMatches(driver, snapshot)))] };
 	});
 
 	return async (ctx: ExtensionContext, origin: ProjectActor, action: string, data: object, callId: string, signal?: AbortSignal) => {

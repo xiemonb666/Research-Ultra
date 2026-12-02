@@ -1,5 +1,18 @@
 # Research Ultra releases
 
+## 0.4.0-rc.11.9
+
+- Revalidate the recorded authority and expiry of projected guidance at the Responses request hook. Expired and revoked instructions are dropped from delayed requests, and opaque markers stay out of cacheable input.
+
+## 0.4.0-rc.11.8
+
+- Preserve the verified guidance for overlapping Responses preparations through out-of-order sends and retries so internal markers stay out of cacheable input.
+
+## 0.4.0-rc.11.7
+
+- Carry verified goal, behavior, and RPG guidance in Pixel GPT-6.2 Responses instructions so successive requests preserve cacheable history. Match each transient projection exactly before using the trusted text.
+- Keep sent tool results intact during normal turns by disabling native stale-read replacement and result elision. Scheduled context maintenance still bounds long sessions.
+
 ## 0.4.0-rc.11.6
 
 - Update the GitHub and installed README with the current research workflow, download instructions, and large-project verification through rc.11.5.

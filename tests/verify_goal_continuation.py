@@ -41,18 +41,22 @@ COMPLETED = "The amended goal is independently verified."
 DELIVERED = "Both workflow results reached this session."
 MARKER = "research-ultra:goal-continuation:v1"
 HANDOFF = "## Goal\nContinue the reviewed pair against its frozen goal.\n\n## Next Actions\nRecheck the exact scope before using the remaining approved control."
+GOAL_GUIDANCE = "Research Ultra goal workflow for the main Agent:"
+MODE_GUIDANCE = "Research Ultra behavior guidance (current scoped policy and advice)."
 REMAINING = {"seconds": 50, "quota": 0, "gpu_seconds": 0}
 TASKS = ("control-a", "control-b", "control-other")
 LIMITS = {"cpu": 2, "ram_mib": 256}
 SCIENCE_STEP = {"question": QUESTION, "remaining": REMAINING, "mode": "exploration"}
 
 
-def verify(root, native, *, handoff=False, prohibit=False, amend=False):
+def verify(root, native, *, handoff=False, prohibit=False, amend=False, cache_overlay=False):
     follow_up = AMEND if amend else PROHIBITION if prohibit else FOLLOW_UP if handoff else EVIDENCE_QUERY
     checkout = root / "checkout"
     checkout.mkdir()
     ticks = Counter()
     requests = []
+    first_turn_payload = None
+    cache_boundaries = []
     errors = []
     compacting = False
     compact_requests = 0
@@ -84,7 +88,7 @@ def verify(root, native, *, handoff=False, prohibit=False, amend=False):
             pass
 
         def do_POST(self):
-            nonlocal compact_requests, original_job
+            nonlocal compact_requests, original_job, first_turn_payload
             if self.path != "/v1/responses" or self.headers.get("Authorization") != "Bearer " + KEY:
                 self.send_error(403)
                 return
@@ -104,6 +108,26 @@ def verify(root, native, *, handoff=False, prohibit=False, amend=False):
                     assert latest is not None, [(item.get("role"), text(item)[:180]) for item in inputs if "content" in item]
                     step = ticks[latest]
                     ticks[latest] += 1
+                    if latest == START:
+                        instructions = body.get("instructions") or ""
+                        assert instructions.count(GOAL_GUIDANCE) == 1, "goal guidance must be in per-call instructions"
+                        assert instructions.count(MODE_GUIDANCE) == int(cache_overlay), "unexpected behavior guidance"
+                        if cache_overlay:
+                            assert "Mode rapid-validation" in instructions
+                        if step:
+                            assert f"Current goal: {GOAL['id']}@{GOAL['revision']}." in instructions
+                        input_text = "\n".join(text(item) for item in inputs if "content" in item)
+                        assert GOAL_GUIDANCE not in input_text and MODE_GUIDANCE not in input_text, "volatile guidance in cacheable input"
+                        if first_turn_payload is not None:
+                            prior = first_turn_payload["input"]
+                            assert body.get("tools") == first_turn_payload.get("tools"), "tool schema or order changed"
+                            assert body["prompt_cache_key"] == first_turn_payload["prompt_cache_key"], "cache key changed"
+                            assert inputs[:len(prior)] == prior, "request changed earlier input instead of appending"
+                            cache_boundaries.append(len(prior))
+                        last = inputs[-1]
+                        assert (last.get("type") == "function_call_output" if step else
+                                last.get("role") == "user" and START in text(last)), "last cache boundary is not the current turn"
+                        first_turn_payload = body
                     requests.append((latest, step))
                     index = len(requests) + compact_requests
                     if amend and latest != START and 0 < step <= len(actions[latest]):
@@ -347,6 +371,9 @@ def verify(root, native, *, handoff=False, prohibit=False, amend=False):
                 for goal, title in ((GOAL, TITLE), (OTHER, "Unrelated comparison")):
                     install.collab(origin, "goal_create", id=goal["id"], key="create-" + goal["id"], title=title,
                                   criterion=CRITERION, nextAction="Run an approved control")
+                if cache_overlay:
+                    install.command("tasks", "behavior", "override", request={"session": session, "expected": 0,
+                                    "mode": "rapid-validation", "reason": "Hold the behavior overlay active for the prefix comparison."})
                 install.collab(origin, "science_question", id=QUESTION, question="Which control changes the reading?",
                               scope="Independent local calibration fixtures", hypotheses=[
                                   {"id": "shift", "mechanism": "Baseline drift", "conditions": "Matched input", "falsifier": "No shift"},
@@ -411,6 +438,7 @@ def verify(root, native, *, handoff=False, prohibit=False, amend=False):
                     progress_requests = requests_before_release - before_progress
                     assert progress_requests == 0, requests
                     assert not errors, errors
+                    assert len(cache_boundaries) == 2 and cache_boundaries[0] < cache_boundaries[1], cache_boundaries
                     progress = term.visible
                     term.type("\x1b")
                 finally:
@@ -429,6 +457,7 @@ def verify(root, native, *, handoff=False, prohibit=False, amend=False):
             return {"follow_up": follow_up, "attempts": observed, "native_jobs": jobs, "overlapped": result is not None,
                     "provider_requests_before_release": requests_before_release, "handoff_requests": compact_requests,
                     "follow_up_requests": follow_up_requests, "progress_requests": progress_requests,
+                    "behavior_overlay_active": cache_overlay, "stable_cache_boundary_items": cache_boundaries,
                     "continuation": result, "progress": progress}
         finally:
             server.shutdown()
@@ -441,9 +470,10 @@ if __name__ == "__main__":
     parser.add_argument("--handoff", action="store_true", help="insert and verify a real native Handoff before the user's follow-up")
     parser.add_argument("--prohibit", action="store_true", help="verify no dispatch after a user prohibits B in a progress request")
     parser.add_argument("--amend", action="store_true", help="verify a held criterion amendment and independent closure of the new revision")
+    parser.add_argument("--cache-overlay", action="store_true", help="enable a fixed behavior overlay during the prefix check")
     args = parser.parse_args()
     if args.amend and args.prohibit:
         parser.error("--amend and --prohibit select different follow-ups")
     with TemporaryDirectory(prefix="ru-goal-continuation-") as directory:
         print(json.dumps(verify(Path(directory), args.native.resolve(), handoff=args.handoff, prohibit=args.prohibit,
-                                amend=args.amend), ensure_ascii=False))
+                                amend=args.amend, cache_overlay=args.cache_overlay), ensure_ascii=False))

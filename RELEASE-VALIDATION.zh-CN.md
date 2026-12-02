@@ -14,6 +14,14 @@
 
 `0.3.2` 的 ConPTY 首屏计时在 `Alt+X` 后首次显示全屏概览及上下文预算时停止。`0.3.1` 本地回执中误标为 `fullscreen open` 的 143.8 ms 还包括截图、页面切换、英文偏好持久化与返回英文概览。这个数值记录的是这段交互序列。
 
+## 0.4.0-rc.11.9 延迟请求的授权核验
+
+`bun test ./tests/test_behavior_runtime.ts ./tests/test_research_assets_policy.ts` 对照仍获授权的交错请求和撤销、到期后的延迟请求。RPG 用同一分支上的真实 SQLite 授权撤销检验已准备的请求，确认旧指导与内部标记都被移除。
+
+## 0.4.0-rc.11.7 缓存边界
+
+在隔离的 OMP 19.2.0 本机回环运行 `tests/verify_goal_continuation.py`，再加 `--cache-overlay` 固定开启治理指导。核对相邻主 Agent 请求的工具定义、缓存键和既有 `input`，以及缓存边界是否随工具结果推进。`tests/verify_research_assets.py` 核对主 Agent 和子 Agent 的授权 RPG 与行为指导进入 `instructions`。`doctor` 核对每轮替换旧读结果与省略旧工具结果这两个开关均关闭。
+
 ## 0.4.0-rc.11.5 大型项目与封存索引
 
 `rc.11.4` 在 Windows 原生 OMP 19.2.0 的本机回环中显示并导出 513 项共享 Todo，将任务排序位次设为 1025。目标任务在项目概览及所选计划以外，通过 `board {scope:"ids"}` 的第 9 页找到 ID，随后读回原文。10 项 Python 定向测试、12 项 Bun Todo 测试通过，外部模型请求数为 0。

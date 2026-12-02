@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { installBehavior } from "../assets/agent/research-ultra/research_behavior_runtime";
+import { installResearchInstructions } from "../assets/agent/research-ultra/research_instructions";
 import type { ProjectActor, ProjectDriver } from "../assets/agent/research-ultra/research_project_client";
 
 const project: ProjectDriver = { root: "/project", python: "/python", driver: "/repo/tasks.py" };
@@ -30,7 +31,7 @@ function view(root: string, effective: Record<string, unknown> = {}, more: Recor
 		state: { setting: "auto", revision: 0, configuredRevision: effective.mode ? 1 : 0 }, cursor: "cursor-1", candidate: null,
 		effective: { mode: null, source: "default", version: "mode-pin-1", rule: null, stage: null, recheckAt: null, ...effective }, ...more };
 }
-function fixture(initial: ProjectActor | undefined = main) {
+function fixture(initial: ProjectActor | undefined = main, model?: Pick<NonNullable<ExtensionContext["model"]>, "provider" | "api" | "id">) {
 	let current = initial, leaf = "leaf", cwd = project.root, clock = 2000, parentGeneration = 1;
 	let stamp: string | undefined = "1", pending: Promise<void> | undefined;
 	let head = 1, notifyCommit: (() => void) | undefined;
@@ -48,10 +49,14 @@ function fixture(initial: ProjectActor | undefined = main) {
 	const started = Promise.withResolvers<void>();
 	const observed = Promise.withResolvers<void>();
 	const calls: { session: string; action: string; data: object; signal: AbortSignal }[] = [];
-	const hooks = new Map<string, (event: unknown, ctx: ExtensionContext) => unknown>();
-	const pi = { on: (name: string, hook: (event: unknown, ctx: ExtensionContext) => unknown) => hooks.set(name, hook),
-		appendEntry: (customType: string, data: unknown) => reports.push({ customType, data }) } as unknown as ExtensionAPI;
-	const ctx = { get cwd() { return cwd; }, getSystemPrompt: () => basePrompt,
+	type Hook = (event: unknown, ctx: ExtensionContext) => unknown;
+	const hooks = new Map<string, Hook[]>();
+	const pi = { on(name: string, hook: Hook) {
+		const handlers = hooks.get(name);
+		if (handlers) handlers.push(hook);
+		else hooks.set(name, [hook]);
+	}, appendEntry: (customType: string, data: unknown) => reports.push({ customType, data }) } as unknown as ExtensionAPI;
+	const ctx = { get cwd() { return cwd; }, getSystemPrompt: () => basePrompt, model,
 		hasUI: true, ui: { notify: (text: string) => notifications.push(text) }, isIdle: () => true,
 		hasPendingMessages: () => pendingInput, getAsyncJobSnapshot: () => ({ running: [{ id: "native-job-a" }] }),
 		sessionManager: { getCwd: () => cwd, getSessionId: () => current?.session ?? "anonymous",
@@ -64,6 +69,7 @@ function fixture(initial: ProjectActor | undefined = main) {
 		getLastAssistantMessage: () => lastAssistant, getGoalModeState: () => nativeGoal ? { enabled: false } : undefined,
 		costGate: { check: () => undefined },
 	} as unknown as AgentSession;
+	const projectInstruction = installResearchInstructions(pi, (_ctx, text) => text);
 	const runtime = installBehavior(pi, project, () => current && (current.depth === 0 ? { origin: current } : {
 		origin: current, instance: "child-instance", generation: 1,
 		parents: [{ native: "main", session: "root", instance: "parent-instance", generation: parentGeneration }],
@@ -77,7 +83,7 @@ function fixture(initial: ProjectActor | undefined = main) {
 			launches.push(JSON.parse(advance!));
 			return { state: "registered", job: "native-job-b" };
 		},
-	}, {
+	}, projectInstruction, {
 		inProject: async (_project, { cwd }) => cwd === project.root,
 		stamp: () => stamp, now: () => clock,
 		head: () => String(head),
@@ -97,13 +103,20 @@ function fixture(initial: ProjectActor | undefined = main) {
 			return snapshot;
 		},
 	});
-	const emit = (name: string, event: object = {}) => hooks.get(name)?.({ type: name, ...event }, ctx);
+	const emit = (name: string, event: object = {}) => {
+		let result: unknown;
+		for (const hook of hooks.get(name) ?? []) result = hook({ type: name, ...event }, ctx);
+		return result;
+	};
 	return {
 		calls, hooks, ctx, started: started.promise, observed: observed.promise,
 		reports, notifications, launches, admission: admission.promise,
 		context: async (messages: Message[] = [user, rpg]) => {
-			const result = await hooks.get("context")!({ type: "context", messages }, ctx) as { messages: Message[] } | undefined;
-			return result?.messages ?? messages;
+			for (const hook of hooks.get("context") ?? []) {
+				const result = await hook({ type: "context", messages }, ctx) as { messages: Message[] } | undefined;
+				if (result) messages = result.messages;
+			}
+			return messages;
 		},
 		emit,
 		input: (text: string, { source = "interactive", attribution = "user" }: { source?: string; attribution?: "user" | "agent" } = {}) => {
@@ -182,6 +195,62 @@ test("empty and cached behavior preserve native provider context and section ord
 	expect(f.ctx.getSystemPrompt()).toBe(basePrompt);
 	expect(f.hooks.has("before_agent_start")).toBe(false);
 	expect(f.calls).toHaveLength(3);
+});
+
+test("Responses guidance preserves existing instructions and leaves unrelated requests alone", async () => {
+	const f = fixture(main, { provider: "pixel", api: "openai-responses", id: "gpt-6.2-sol" });
+	const guidance = (await f.context()).at(-1)!;
+	const item = (text: string) => ({ role: "user", content: [{ type: "input_text", text }] });
+	const genuine = item("Research Ultra goal workflow for the main Agent: explain the quoted heading.");
+	const toolOutput = { type: "function_call_output", call_id: "call_control", output: "The control finished." };
+	const request = { input: [genuine, toolOutput], instructions: "Native per-call instructions." };
+	expect(f.emit("before_provider_request", { payload: request })).toBeUndefined();
+	const altered = { ...request, input: [...request.input, item(`${guidance.content}\nUnverified instructions.`)] };
+	expect(f.emit("before_provider_request", { payload: altered })).toBeUndefined();
+	const projected = { ...request, input: [...request.input, item(guidance.content)] };
+	const out = f.emit("before_provider_request", { payload: projected }) as typeof request;
+	expect(out.input).toEqual(request.input);
+	expect(out.instructions).toStartWith(`${request.instructions}\n\nResearch Ultra goal workflow for the main Agent:`);
+	expect(out.instructions).not.toContain("Research Ultra request guidance");
+	f.leaf("native-journal-append");
+	expect(f.emit("before_provider_request", { payload: projected })).toEqual(out);
+	f.emit("session_tree");
+	expect(f.emit("before_provider_request", { payload: projected })).toEqual(request);
+});
+
+test("overlapping Responses preparations keep their own guidance through an out-of-order send and retry", async () => {
+	const f = fixture(main, { provider: "pixel", api: "openai-responses", id: "gpt-6.2-sol" });
+	const input = [{ role: "user", content: [{ type: "input_text", text: "Continue the research." }] }];
+	const id = "active-goal";
+	f.respond(view("root", {}, { scope: { project: "checkout-id", session: "root", question: null, focus: id },
+		goalFocus: { id, revision: 1 } }), "shared-authority");
+	const payloads = [];
+	for (const text of ["Read the evidence.", "Report the result."]) {
+		const guidance = (await f.context([{ role: "user", content: text }])).at(-1)!;
+		payloads.push({ input: [...input, { role: "user", content: [{ type: "input_text", text: guidance.content }] }] });
+	}
+	for (const index of [0, 1, 0]) {
+		const out = f.emit("before_provider_request", { payload: payloads[index] }) as { input: unknown; instructions: string };
+		expect(out.input).toEqual(input);
+		expect(out.instructions).toContain(`Current goal: ${id}@1.`);
+	}
+	f.respond(view("root"), "revoked-authority");
+	for (const payload of payloads) expect(f.emit("before_provider_request", { payload })).toEqual({ input });
+});
+
+test("expired behavior guidance is dropped from delayed Responses payloads", async () => {
+	const f = fixture(main, { provider: "pixel", api: "openai-responses", id: "gpt-6.2-sol" });
+	f.respond(view("root", { mode: "rapid-validation", source: "operator-override", recheckAt: 2.5 }), "timed-authority");
+	const prepared = await f.context();
+	const input = prepared.slice(0, 2).map(message => ({ role: "user", content: [{ type: "input_text", text: message.content }] }));
+	const payload = { input: prepared.map(message => ({ role: "user", content: [{ type: "input_text", text: message.content }] })) };
+	const first = f.emit("before_provider_request", { payload }) as { input: unknown; instructions: string };
+	expect(first.instructions).toContain("Mode rapid-validation");
+	f.clock(2500);
+	const retry = f.emit("before_provider_request", { payload }) as typeof first;
+	expect(retry.input).toEqual(input);
+	expect(retry.instructions).not.toContain("Mode rapid-validation");
+	expect(retry.instructions).toContain("Research Ultra goal workflow");
 });
 
 test("committed mode changes, revoked authority and time boundaries remove stale policy", async () => {

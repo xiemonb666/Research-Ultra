@@ -4,6 +4,7 @@ import { Database } from "bun:sqlite";
 import { lstatSync, realpathSync, watch, type FSWatcher } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import type { launchWave } from "./control_center_wave";
+import type { ProjectInstruction } from "./research_instructions";
 import { inProject, projectRequest, type ProjectActor, type ProjectDriver } from "./research_project_client";
 
 const OVERLAY = "research-ultra:behavior:v1";
@@ -345,7 +346,7 @@ function sameIdentity(left: BehaviorIdentity, right: BehaviorIdentity | undefine
 }
 
 export function installBehavior(pi: ExtensionAPI, project: ProjectDriver, identify: (ctx: ExtensionContext) => BehaviorIdentity | undefined,
-	native: NativeContinuation, services: Services = SERVICES) {
+	native: NativeContinuation, projectInstruction: ProjectInstruction, services: Services = SERVICES) {
 	let attachment: Attachment | undefined;
 	let shutDown = false;
 	let queued: Target | undefined;
@@ -651,7 +652,7 @@ export function installBehavior(pi: ExtensionAPI, project: ProjectDriver, identi
 
 	// before_agent_start replacements are opaque per-turn prompts, and revive discards the result.
 	// Context runs for the user prompt, continuations and agent-authored wakes with the native prompt intact.
-	// Both guidance frames are per-call provider context; neither records a grant or a transcript entry.
+	// Guide only this provider call. The journal and continuation grants remain independent.
 	pi.on("context", async ({ messages }, ctx) => {
 		const transient = (message: (typeof messages)[number]) => message.role === "custom" &&
 			(message.customType === OVERLAY || message.customType === GOAL_WORKFLOW);
@@ -675,16 +676,23 @@ export function installBehavior(pi: ExtensionAPI, project: ProjectDriver, identi
 			const isMain = t.attachment.identity.origin.role === "main";
 			if (sameBranch(t) && (isMain || verifiedContext?.message)) {
 				const outgoing = [...prior];
+				const authority = verifiedContext;
+				const currentAuthority = authority && (() => {
+					const now = services.now();
+					return sameBranch(t) && now >= authority.at && now < authority.until && services.stamp(project) === authority.stamp;
+				});
 				if (isMain) {
 					const focus = verifiedContext?.goalFocus;
 					const { work, input } = t.attachment;
-					const followUp = work && input && work === input.prior && !work.paused && !input.closed &&
+					const followUpCurrent = () => work && input && t.attachment.work === work && work === input.prior && !work.paused && !input.closed &&
 						focus?.id === work.goal.id && focus.version === work.goal.revision && userEntry(t, input);
-					outgoing.push({ role: "custom", customType: GOAL_WORKFLOW, attribution: "agent", display: false, timestamp: 0,
-						content: GOAL_GUIDANCE + (focus ? ` Current goal: ${focus.id}@${focus.version}.` : "") +
-							(followUp ? ` ${FOLLOW_UP_GUIDANCE}` : "") });
+					const followUp = Boolean(followUpCurrent());
+					const guidance = GOAL_GUIDANCE + (focus ? ` Current goal: ${focus.id}@${focus.version}.` : "") +
+						(followUp ? ` ${FOLLOW_UP_GUIDANCE}` : "");
+					outgoing.push(projectInstruction(ctx, { role: "custom", customType: GOAL_WORKFLOW, attribution: "agent", display: false,
+						timestamp: 0, content: guidance }, focus ? () => Boolean(currentAuthority?.() && (!followUp || followUpCurrent())) : undefined));
 				}
-				if (verifiedContext?.message) outgoing.push({ ...verifiedContext.message });
+				if (verifiedContext?.message) outgoing.push(projectInstruction(ctx, { ...verifiedContext.message }, currentAuthority));
 				return { messages: outgoing };
 			}
 		}

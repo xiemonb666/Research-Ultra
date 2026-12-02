@@ -24,6 +24,7 @@ export default function (pi: ExtensionAPI) {
 			for (const [id, expected] of Object.entries({
 				"composer.predictions": false, "compaction.methodOrder": ["handoff", "soft"],
 				"compaction.keepRecentTokens": 48000, "provider.appendOnlyContext": "on", "providers.cacheWarming": "off",
+				"compaction.supersedeReads": false, "compaction.dropUseless": false,
 				"mnemopi.scoping": "per-project", "mnemopi.autoRecall": false, "mnemopi.autoRetain": false,
 				"mnemopi.llmMode": "none", "task.isolation.apply": false, "task.isolation.merge": "patch",
 				"task.maxRecursionDepth": 3, "task.autoParallel": "off",

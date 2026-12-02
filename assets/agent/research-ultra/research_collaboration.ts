@@ -15,6 +15,7 @@ import { installNetwork } from "./research_network_runtime";
 import { readTodoBoard, registerSharedTodo } from "./shared_todo_native";
 import { installAssets } from "./research_assets_runtime";
 import { installBehavior, type BehaviorIdentity } from "./research_behavior_runtime";
+import { installResearchInstructions } from "./research_instructions";
 
 const TEAM_ROLES: Record<string, true> = { "research-collaborator": true, "research-challenger": true };
 const BEHAVIOR_ROLES = new Set([...Object.keys(TEAM_ROLES), "research-mechanism", "research-experiment", "research-methods"]);
@@ -223,7 +224,12 @@ export default function projectTools(pi: ExtensionAPI) {
 	if (!project) return;
 	const { root, knowledge } = project;
 	installNetwork(pi, project, actor);
-	const govern = installAssets(pi, project, actor);
+	const projectInstruction = installResearchInstructions(pi, (ctx, text) => {
+		const owner = AgentRegistry.global().get(ctx.agent.id)?.session;
+		if (!owner || !isLocalAgentSession(owner) || owner.sessionManager !== ctx.sessionManager) return;
+		return owner.obfuscator?.obfuscate(text) ?? text;
+	});
+	const govern = installAssets(pi, project, actor, projectInstruction);
 	const goalRuntime = installBehavior(pi, project, behaviorIdentity, {
 		owner: ctx => {
 			const ref = AgentRegistry.global().get(ctx.agent.id);
@@ -231,7 +237,7 @@ export default function projectTools(pi: ExtensionAPI) {
 				? ref.session : undefined;
 		},
 		launch: launchWave,
-	});
+	}, projectInstruction);
 	const projectionEnabled = process.env.OMP_RU_CONTEXT_OFFLOAD === "1";
 	const waiting = new Set<string>();
 	const reply = (body: unknown, failed = false) => ({ content: [{ type: "text" as const, text: JSON.stringify(body) }], isError: failed });

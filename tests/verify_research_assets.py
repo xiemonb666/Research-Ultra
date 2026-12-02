@@ -97,11 +97,11 @@ class Route:
         assert all(PRIVATE_ROW not in block and "Unreleased excerpt 88FB" not in block for block in blocks), lane
         behavior = [block for block in blocks if BEHAVIOR in block]
         assert sum(block.count(BEHAVIOR) for block in behavior) == int(bool(governed)), (lane, "behavior overlay count")
-        assert BEHAVIOR not in blocks[0], (lane, "native system catalog replaced")
+        assert (BEHAVIOR in blocks[0]) == bool(governed), (lane, "behavior guidance placement")
         match = re.search(r"Mode ([\w-]+) \(([\w -]+), policy ([a-f0-9]{16})\)\.", behavior[0]) if behavior else None
         assert not behavior or match, (lane, behavior)
         mode, source, version = match.groups() if match else (None, None, None)
-        behavior_bytes = len(behavior[0].encode("utf-8")) if behavior else 0
+        behavior_bytes = len(behavior[0][behavior[0].index(BEHAVIOR):].encode("utf-8")) if behavior else 0
         rule = re.search(r"Applicable RPG mode rule ([\w-]+)@(\d+) \(\w+\)", behavior[0]) if behavior else None
         if lane in self.children and lane not in self.first_requests:
             self.first_requests[lane] = {"model": body["model"], "mode": mode, "source": source,
@@ -119,7 +119,8 @@ class Route:
             return
         assert sum(counts) == 1, (lane, "missing or repeated policy overlay", counts, len(body.get("tools", [])),
                                   body.get("reasoning", {}).get("effort"))
-        overlay_block = next(block[block.index(OVERLAY):] for block in blocks if OVERLAY in block)
+        assert OVERLAY in blocks[0], (lane, "RPG guidance placement")
+        overlay_block = blocks[0][blocks[0].index(OVERLAY):]
         header, *lines = overlay_block.splitlines()
         header_match = re.fullmatch(re.escape(OVERLAY) + r"([a-f0-9]{16})\. Use current versions when past notes differ\.", header)
         assert header_match, header
