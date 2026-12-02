@@ -13,11 +13,11 @@ import time
 from unicodedata import normalize
 from uuid import uuid4
 
-from network_task_binding import prepare_binding, registered_binding
-from research_continuation import Continuations, resume
+from network_task_binding import binding_target, prepare_binding, registered_binding, require_resource_envelope
+from research_continuation import SESSION_OPERATIONS, Continuations, SessionLaunches, resume
 from research_project import Project, validate_origin
-from task_protocol import (COLLAB_PATH, STATE_DIR, Store, TaskError, bindings, bounded_int, checkout_digest,
-                           fingerprint, gate_reason, ident, json_text, keys, require)
+from task_protocol import (COLLAB_KIND, COLLAB_PATH, STATE_DIR, Store, TaskError, bindings, bounded_int,
+                           checkout_digest, fingerprint, gate_reason, ident, json_text, keys, require, resources)
 
 INTERACTIVE_SCOPES = frozenset(("discover", "message", "delegation", "team", "knowledge", "impact"))
 SCOPES = INTERACTIVE_SCOPES | {"knowledge_contribute", "knowledge_review", "governance"}
@@ -28,6 +28,7 @@ RESPONSES = frozenset(("accept", "refuse", "defer", "need_evidence", "partial", 
 LIMIT = 64
 MAX_REVISION = 2**31 - 1
 MAX_SEQ = 2**53 - 1
+GOAL_TRAILER = "\n\n[Research Ultra frozen goal]\n"
 _proofs = ContextVar("collaboration_proofs", default=None)
 SCHEMA = """
 CREATE TABLE projects(id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, enrolled REAL NOT NULL);
@@ -77,6 +78,37 @@ REBIND_SCHEMA = (
         WHEN EXISTS(SELECT 1 FROM checkout_rebinds WHERE old_path=new.path OR (path=new.path AND done=0))
         BEGIN SELECT RAISE(ABORT,'checkout path is retired or reserved for rebind'); END""",
 )
+COMPAT_MARKER = "network_explicit_access_decision"
+GOAL_TABLE = """CREATE TABLE IF NOT EXISTS message_goals(
+    message INTEGER PRIMARY KEY REFERENCES messages(id), goal TEXT NOT NULL)"""
+
+
+def frozen_goal(raw):
+    try:
+        goal = load(raw)
+        require(type(goal) is dict and goal.keys() == {"id", "revision", "title", "criterion"}, "incomplete frozen goal")
+        ident(goal["id"])
+        bounded_int(goal["revision"], 1, MAX_REVISION, "goal revision")
+        label(goal["title"], 120, "goal title")
+        label(goal["criterion"], 1200, "goal criterion")
+        return goal
+    except (ValueError, TypeError):
+        return None
+
+
+def goal_receipt_guard(subject):
+    return f"""EXISTS(SELECT 1 FROM message_goals g JOIN messages m ON m.id=g.message WHERE g.message={subject}
+        AND CASE WHEN json_valid(g.goal) THEN (
+            json_type(g.goal,'$.id') IS NOT 'text' OR json_type(g.goal,'$.revision') IS NOT 'integer'
+            OR json_type(g.goal,'$.title') IS NOT 'text' OR json_type(g.goal,'$.criterion') IS NOT 'text'
+            OR json_extract(g.goal,'$.id') GLOB '*[^a-zA-Z0-9_-]*' OR length(json_extract(g.goal,'$.id')) NOT BETWEEN 1 AND 72
+            OR json_extract(g.goal,'$.revision') NOT BETWEEN 1 AND {MAX_REVISION}
+            OR length(trim(json_extract(g.goal,'$.title'))) NOT BETWEEN 1 AND 120
+            OR length(trim(json_extract(g.goal,'$.criterion'))) NOT BETWEEN 1 AND 1200
+            OR (SELECT count(*) FROM json_each(g.goal))<>4
+            OR substr(m.body,-length(char(10)||char(10)||'[Research Ultra frozen goal]'||char(10)||g.goal))
+                <>char(10)||char(10)||'[Research Ultra frozen goal]'||char(10)||g.goal
+        ) ELSE 1 END)"""
 
 
 def path_key(path):
@@ -144,7 +176,7 @@ def require_registry_seed(path):
 
 
 class Network:
-    def __init__(self, path, project=None, knowledge=None, *, create=False, read_only=False):
+    def __init__(self, path, project=None, knowledge=None, *, create=False, read_only=False, prepare=False):
         self.path = Path(path)
         require(self.path.is_absolute() and self.path == self.path.resolve() and not self.path.is_junction(), "redirected network database")
         registry_present = self.path.is_file()
@@ -181,6 +213,9 @@ class Network:
                 EXISTS(SELECT 1 FROM sqlite_schema WHERE name='grant_epochs' AND type='table'),
                 EXISTS(SELECT 1 FROM sqlite_schema WHERE name='local_projects' AND type='table'),
                 EXISTS(SELECT 1 FROM sqlite_schema WHERE name='access_requests' AND type='table')""").fetchone()
+            if not read_only and (create or prepare) and not self.compat_ready():
+                self.prepare_compatibility()
+            self.message_goals = self.has_table("message_goals")
         except BaseException:
             self.db.close()
             raise
@@ -210,6 +245,51 @@ class Network:
                 except (OSError, TaskError):
                     pass  # The committed recipient cursor remains available after notification loss.
             self.changed.clear()
+
+    def has_table(self, name):
+        return self.db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (name,)).fetchone() is not None
+
+    def compat_ready(self):
+        return self.db.execute("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name=?", (COMPAT_MARKER,)).fetchone() is not None
+
+    def implicit_approvals(self, project=None):
+        if not self.access_requests:
+            return []
+        return [dict(row) | {"scopes": load(row["scopes"])} for row in self.db.execute("""SELECT r.id AS request,
+            e.seq AS decision, e.at, s.project AS source, t.project AS target, r.scopes,
+            (SELECT g.seq FROM events g WHERE g.kind='grant_changed' AND g.subject=r.id AND g.seq<e.seq ORDER BY g.seq DESC LIMIT 1) AS grant_epoch
+            FROM access_requests r JOIN events e ON e.seq=r.decision JOIN actors s ON s.id=r.sender JOIN actors t ON t.id=r.recipient
+            WHERE e.kind='access_decided' AND json_extract(e.data,'$.answer')='timeout' AND json_extract(e.data,'$.state')='approved'
+            AND (? IS NULL OR s.project=? OR t.project=?) ORDER BY e.seq DESC""", (project, project, project))]
+
+    def prepare_compatibility(self):
+        with self.transaction(write=True, verify_binding=False):
+            self.access_requests = self.has_table("access_requests")
+            self.grant_epochs = self.has_table("grant_epochs")
+            if self.compat_ready():
+                return
+            self.db.execute(GOAL_TABLE)
+            for row in list(self.db.execute("SELECT m.id,m.body,g.goal FROM message_goals g JOIN messages m ON m.id=g.message")):
+                goal = frozen_goal(row["goal"])
+                trailer = GOAL_TRAILER + json_text(goal) if goal is not None else None
+                if trailer and row["body"].endswith(trailer) and row["goal"] == json_text(goal):
+                    continue
+                if trailer and GOAL_TRAILER not in row["body"]:
+                    self.db.execute("UPDATE messages SET body=? WHERE id=?", (row["body"] + trailer, row["id"]))
+                    self.db.execute("UPDATE message_goals SET goal=? WHERE message=?", (json_text(goal), row["id"]))
+                # An older reader may have opened or acknowledged the body without seeing the criterion.
+                self.db.execute("DELETE FROM accesses WHERE subject=?", (row["id"],))
+                self.db.execute("UPDATE deliveries SET ack=NULL WHERE event=?", (row["id"],))
+                self.changed.update(item[0] for item in self.db.execute("SELECT actor FROM deliveries WHERE event=?", (row["id"],)))
+            self.db.execute(f"""CREATE TRIGGER network_complete_goal_read BEFORE INSERT ON accesses
+                WHEN {goal_receipt_guard('new.subject')} BEGIN SELECT RAISE(ABORT,'frozen Goal handoff is incomplete'); END""")
+            self.db.execute(f"""CREATE TRIGGER network_complete_goal_ack BEFORE UPDATE OF ack ON deliveries
+                WHEN new.ack IS NOT NULL AND {goal_receipt_guard('new.event')}
+                BEGIN SELECT RAISE(ABORT,'frozen Goal handoff is incomplete'); END""")
+            # rc.9 stages grant and outbox writes before its decision. Roll back the whole old transaction on timeout.
+            self.db.execute(f"""CREATE TRIGGER {COMPAT_MARKER} BEFORE INSERT ON events
+                WHEN new.kind='access_decided' AND json_extract(new.data,'$.answer')='timeout'
+                BEGIN SELECT RAISE(ROLLBACK,'explicit authorization approval required'); END""")
 
     def signal(self, actor, *, create=False):
         require(self.signal_dir.resolve() == self.signal_dir and not self.signal_dir.is_junction(), "redirected network signals")
@@ -386,17 +466,24 @@ class Network:
     def grant_row(self, a, b):
         return self.db.execute("SELECT scopes,since FROM grants WHERE a=? AND b=?", (a, b)).fetchone()
 
+    def scope_epochs(self, a, b, row):
+        if row is None:
+            return {}
+        saved = self.db.execute("SELECT epochs FROM grant_epochs WHERE a=? AND b=? AND rev=?",
+                                (a, b, row["since"])).fetchone() if self.grant_epochs else None
+        scopes = load(row["scopes"])
+        epochs = load(saved[0]) if saved else {}
+        return {scope: epochs.get(scope, row["since"]) for scope in scopes}
+
     def write_grant(self, a, b, scopes, row, *, revoke=False, actor=None, request=None):
         prior = set(load(row["scopes"])) if row else set()
         if prior == scopes and not revoke:
             return
+        active = self.scope_epochs(a, b, row)
         if not self.grant_epochs:
             self.db.execute("""CREATE TABLE IF NOT EXISTS grant_epochs(
                 a TEXT NOT NULL,b TEXT NOT NULL,rev INTEGER NOT NULL,epochs TEXT NOT NULL,
                 PRIMARY KEY(a,b),FOREIGN KEY(a,b) REFERENCES grants(a,b)) WITHOUT ROWID""")
-        before = self.db.execute("SELECT epochs FROM grant_epochs WHERE a=? AND b=? AND rev=?",
-                                 (a, b, row["since"])).fetchone() if row else None
-        active = load(before[0]) if before else dict.fromkeys(prior, row["since"] if row else None)
         scopes = sorted(scopes)
         event = self.event("grant_changed", actor, request, {"projects": [a, b], "scopes": scopes})
         self.db.execute("INSERT INTO grants VALUES(?,?,?,?) ON CONFLICT(a,b) DO UPDATE SET scopes=excluded.scopes,since=excluded.since",
@@ -415,12 +502,7 @@ class Network:
             return False
         if origin is None:
             return True
-        stamp = row[1]
-        if self.grant_epochs:
-            epoch = self.db.execute("SELECT epochs FROM grant_epochs WHERE a=? AND b=? AND rev=?", (*parties, stamp)).fetchone()
-            if epoch:
-                stamp = load(epoch[0]).get(scope, stamp)
-        return stamp <= origin
+        return self.scope_epochs(*parties, row)[scope] <= origin
 
     def contact_allowed(self, a, b, origin=None):
         return all(self.allowed(a, b, scope, origin) for scope in CONTACT_SCOPES)
@@ -579,6 +661,69 @@ class Network:
         except TaskError:
             return False
 
+    def _goal_share(self, origin, ref):
+        from research_goals import read_goal
+
+        keys(ref, "id revision", "local goal reference")
+        require(origin is not None, "goal sharing requires a registered project actor")
+        name = ident(ref.get("id"))
+        revision = bounded_int(ref.get("revision"), 1, MAX_REVISION, "goal revision")
+        with Store(self.project, read_only=True) as store:
+            goal = read_goal(store, origin, {"id": name, "revision": revision, "share": True})
+        require(goal.get("id") == name and goal.get("revision") == revision and
+                isinstance(goal.get("title"), str) and isinstance(goal.get("criterion"), str), "goal share unavailable")
+        return {"id": name, "revision": revision, "title": goal["title"], "criterion": goal["criterion"]}
+
+    def session_project(self, query):
+        canonical = normalize("NFKC", query.strip()).casefold()
+        exact_id = self.db.execute("SELECT * FROM projects WHERE id=?", (canonical,)).fetchone()
+        if exact_id is not None:
+            return exact_id, None
+        exact, abbreviated = [], []
+        for row in self.db.execute("SELECT * FROM projects"):
+            labels = {normalize("NFKC", value).casefold() for value in (self.project_name(row["id"]), Path(row["path"]).name)}
+            if canonical in labels:
+                exact.append(row)
+            elif any(term.endswith(f"-{canonical}") or term.endswith(f"_{canonical}") for term in labels):
+                abbreviated.append(row)
+        if len(exact) == 1:
+            return exact[0], None
+        if len(exact or abbreviated) > 1:
+            return None, "ambiguous_project"
+        return None, "exact_project_required" if abbreviated else "project_unavailable"
+
+    def launch_delegation(self, actor, data, origin, *, legacy=False):
+        keys(data, "task revision question context deliverable acceptance evidence resources", "session Todo delegation")
+        task = ident(data.get("task"))
+        revision = bounded_int(data.get("revision"), 1, MAX_REVISION, "delegated Todo revision")
+        request = {field: label(data.get(field), size, field) for field, size in
+                   (("question", 600), ("context", 2400), ("deliverable", 1000), ("acceptance", 1000))}
+        evidence = data.get("evidence", [])
+        require(isinstance(evidence, list) and len(evidence) <= 8, "choose up to eight published evidence versions")
+        request["evidence"] = evidence
+        limits = None if legacy else resources(data.get("resources"), "delegated resource envelope")
+        if limits is not None:
+            require("agent" in limits, "delegated resource envelope must reserve an Agent")
+        with Store(self.project, read_only=True) as store:
+            store.db.execute("BEGIN")
+            project = Project(store)
+            require(project.ready, "join the source Todo before delegating a subtree")
+            member, _ = project.participant(origin, join=False)
+            rows, scopes = store.tasks(), project.todo_scopes()
+            require(task in rows and project.revision(task) == revision, "source Todo revision changed")
+            nodes = [task, *project.todo_descendants(task, rows)]
+            require(len(nodes) <= LIMIT and all(project.todo_access(member, node, rows, scopes, manage=True) and
+                    not project.protected_thread(node, rows) for node in nodes), "source Todo subtree is outside the authorized scope")
+            parents = {row["spec"]["parent"] for row in rows.values()}
+            leaves = [{"task": node, "revision": project.revision(node)} for node in nodes
+                      if node not in parents and rows[node]["state"] != "group" and
+                      (rows[node]["spec"]["kind"] == COLLAB_KIND or rows[node]["spec"]["argv"] is not None)]
+            require(leaves, "choose a source Todo subtree with executable leaves")
+        subtree = {"project": actor["project"], "task": task, "revision": revision, "leaves": sorted(leaves, key=lambda row: row["task"])}
+        if limits is not None:
+            subtree["resources"] = limits
+        return {"input": data, "request": request, "subtree": subtree}
+
     def prior_intent(self, actor, kind, data):
         key = label(data.get("key"), 120, "idempotency key")
         digest = fingerprint(data)
@@ -596,7 +741,11 @@ class Network:
         return row
 
     def access_receipt(self, row):
-        return {"request": row["id"], "state": row["state"], "scopes": load(row["scopes"]), "decision": row["decision"]}
+        state = row["state"]
+        if state == "approved" and self.db.execute("SELECT 1 FROM events WHERE seq=? AND json_extract(data,'$.answer')='timeout'",
+                                                     (row["decision"],)).fetchone():
+            state = "review_required"
+        return {"request": row["id"], "state": state, "scopes": load(row["scopes"]), "decision": row["decision"]}
 
     def contact_outbox(self, request):
         if self.db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='contact_outbox'").fetchone():
@@ -714,7 +863,7 @@ class Network:
         row = self.access_row(data.get("request"))
         require(actor["id"] in (row["sender"], row["recipient"]), "cross-project authorization request unavailable")
         receipt = self.access_receipt(row)
-        if actor["id"] == row["sender"] and row["state"] == "approved" and (queued := self.contact_outbox(row["id"])):
+        if actor["id"] == row["sender"] and receipt["state"] == "approved" and (queued := self.contact_outbox(row["id"])):
             peer = self.actor(row["recipient"])
             if self.contact_allowed(actor["project"], peer["project"], row["decision"]):
                 receipt.update(message=queued["message"], recipients=[row["recipient"]])
@@ -727,9 +876,10 @@ class Network:
             actor = self.actor(name)
             require(actor["role"] == "main" and actor["native"] == origin["native"], "target terminal session unavailable")
             if action == "pending":
-                keys(data, "", "terminal authorization inbox")
-                row = self.db.execute("""SELECT * FROM access_requests WHERE recipient=? AND state='pending'
-                    ORDER BY id LIMIT 1""", (name,)).fetchone() if self.access_requests else None
+                keys(data, "after", "terminal authorization inbox")
+                after = bounded_int(data.get("after", 0), 0, MAX_SEQ, "authorization cursor")
+                row = self.db.execute("""SELECT * FROM access_requests WHERE recipient=? AND state='pending' AND id>?
+                    ORDER BY id LIMIT 1""", (name, after)).fetchone() if self.access_requests else None
                 if row is None:
                     return {"pending": None}
                 sender = self.actor(row["sender"])
@@ -740,7 +890,7 @@ class Network:
             require(answer in ("yes", "no", "timeout"), "choose yes or no")
             row = self.access_row(data.get("request"))
             require(row["recipient"] == name, "cross-project authorization request unavailable")
-            if row["state"] != "pending":
+            if row["state"] != "pending" or answer == "timeout":
                 return self.access_receipt(row)
             a, b = sorted((actor["project"], self.actor(row["sender"])["project"]))
             grant = self.grant_row(a, b)
@@ -809,6 +959,17 @@ class Network:
                 "recipient_projects": sorted(self.project_name(target) for target in targets),
                 "topic": row["topic"], "reply_to": row["reply_to"], "team": row["team"],
                 "request": row["request"], "evidence": pins if live else [], "state": "available" if live else "evidence_unavailable"}
+        if live and self.message_goals:
+            shared = self.db.execute("SELECT goal FROM message_goals WHERE message=?", (row["id"],)).fetchone()
+            if shared is not None:
+                goal = frozen_goal(shared["goal"])
+                trailer = GOAL_TRAILER + json_text(goal) if goal is not None else None
+                if not trailer or shared["goal"] != json_text(goal) or not row["body"].endswith(trailer):
+                    item["state"] = "goal_unavailable"
+                    return item
+                if body:
+                    item.update(body=row["body"][:-len(trailer)], goal=goal)
+                return item
         if body and live:
             item["body"] = row["body"]
         return item
@@ -826,8 +987,8 @@ class Network:
         seal = fingerprint([peer["id"], item["id"], item["sender"], item["evidence"], read["event"], read["at"], read["received_at"]])
         return {"message": item["id"], "read": read["event"], "digest": seal}
 
-    def send(self, actor, data):
-        keys(data, "key to text topic replyTo evidence team request", "message")
+    def send(self, actor, data, *, origin=None):
+        keys(data, "key to text topic replyTo evidence team request goal", "message")
         key, digest, previous = self.prior_intent(actor["id"], "message", data)
         if previous is not None:
             return {"message": self.message(actor, previous, body=False)["id"], "duplicate": True}
@@ -854,15 +1015,18 @@ class Network:
         topic = data.get("topic", "coordination")
         require(topic in TOPICS, "unknown scientific message topic")
         text = label(data.get("text"), 6000, "message body")
+        goal = self._goal_share(origin, data["goal"]) if "goal" in data else None
         event = self.write_message(actor["id"], names, text, topic=topic, reply=reply,
-                                   team=team["id"] if team else None, request=request, pins=pins)
+                                   team=team["id"] if team else None, request=request, pins=pins, goal=goal)
         self.note_intent(actor["id"], "message", key, digest, event)
         return {"message": event, "recipients": names, "duplicate": False}
 
-    def write_message(self, sender, names, text, *, topic="coordination", reply=None, team=None, request=None, pins=()):
+    def write_message(self, sender, names, text, *, topic="coordination", reply=None, team=None, request=None, pins=(), goal=None):
         event = self.event("message", sender, data={"topic": topic}, targets=names)
         self.db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,1)", (event, sender, json_text(names), topic,
-                        text, reply, team, request, json_text(pins)))
+                        text + GOAL_TRAILER + json_text(goal) if goal is not None else text, reply, team, request, json_text(pins)))
+        if goal is not None:
+            self.db.execute("INSERT INTO message_goals VALUES(?,?)", (event, json_text(goal)))
         return event
 
     def request_row(self, actor, code):
@@ -872,9 +1036,10 @@ class Network:
         require(self.allowed(sender["project"], recipient["project"], "delegation", row["id"]), "research delegation unavailable")
         return row
 
-    def request(self, actor, data):
-        keys(data, "key to question context deliverable acceptance scope evidence deps team localTask", "delegation")
-        key, digest, previous = self.prior_intent(actor["id"], "request", data)
+    def request(self, actor, data, *, origin=None, subtree=None):
+        keys(data, "key to question context deliverable acceptance scope evidence deps team localTask goal", "delegation")
+        kind = "session_subtree" if subtree is not None else "request"
+        key, digest, previous = self.prior_intent(actor["id"], kind, {**data, "subtree": subtree} if subtree is not None else data)
         if previous is not None:
             return {"request": self.request_row(actor, previous)["id"], "duplicate": True}
         to = data.get("to")
@@ -901,11 +1066,15 @@ class Network:
             document["localTask"] = ident(data["localTask"])
         scope = label(data.get("scope", "research"), 80, "delegation scope")
         pins = self.pins(data.get("evidence", []), actor["project"], {peer["project"]})
+        if "goal" in data:
+            document["goal"] = self._goal_share(origin, data["goal"])
+        if subtree is not None:
+            document["subtree"] = subtree
         event = self.event("request", actor["id"], targets=(to,))
         self.db.execute("""INSERT INTO requests(id,sender,recipient,reviewer,revision,state,scope,document,pins,deps,team)
                            VALUES(?,?,?,?,1,'offered',?,?,?,?,?)""", (event, actor["id"], to, actor["id"], scope, json_text(document),
                             json_text(pins), json_text(list(resolved.values())), team["id"] if team else None))
-        self.note_intent(actor["id"], "request", key, digest, event)
+        self.note_intent(actor["id"], kind, key, digest, event)
         return {"request": event, "revision": 1, "state": "offered", "duplicate": False}
 
     def active(self, row):
@@ -913,7 +1082,11 @@ class Network:
         return self.allowed(sender["project"], recipient["project"], "delegation", row["id"]) and self.live_pins(
             load(row["pins"]), row["sender"], [row["recipient"]])
 
-    def witness(self, row, *, acceptance, pending_delivery=False, with_result=False):
+    @staticmethod
+    def binding_limits(row):
+        return load(row["document"]).get("subtree", {}).get("resources")
+
+    def witness(self, row, *, acceptance, pending_delivery=False, with_result=False, with_review_history=False):
         delivery = load(row["delivery"])
         if not row["task"] or not self.active(row) or (not pending_delivery and (row["state"] != "delivered" or not delivery)):
             return None
@@ -949,6 +1122,10 @@ class Network:
                     return None
                 proof = {"completion": sealed, "review": mark.get("revision") if acceptance else None,
                          "task": task, "revision": row["task_revision"], "finisher": result.get("actor")}
+                if with_review_history:
+                    proof["had_acceptance"] = bool(mark and mark.get("completion") == sealed or store.db.execute(
+                        """SELECT 1 FROM events WHERE task=? AND name='gate_revoked' AND json_extract(data,'$.kind')='acceptance'
+                            AND json_extract(data,'$.completion')=? LIMIT 1""", (task, sealed)).fetchone())
                 if with_result:
                     output = local.assignment(task)["result"]
                     if fingerprint(output) != result.get("deliverable_sha256"):
@@ -972,7 +1149,7 @@ class Network:
             proofs.append([edge, proof])
         return proofs, None
 
-    def transition(self, actor, action, data):
+    def transition(self, actor, action, data, *, local=None, origin=None):
         keys(data, {"respond": "request revision response reason to", "bind": "request revision task taskRevision",
                     "deliver": "request revision", "reopen": "request revision reason evidence"}[action], action)
         row = self.request_row(actor, data.get("request"))
@@ -1019,6 +1196,10 @@ class Network:
                 require((row["task"], row["task_revision"]) == (task, version), "delegate already bound to another task revision")
                 return {"request": row["id"], "task": task, "task_revision": version, "state": row["state"], "duplicate": True}
             require(row["state"] in ("accepted", "partial"), "accept before binding local work")
+            rows = local.store.tasks()
+            binding_target(local, origin, task, version, rows, self.binding_limits(row))
+            require(rows[task]["state"] == "queued" and local.assignment(task)["owner"] is None,
+                    "bind a queued, unclaimed research task")
             require(registered_binding(self.project, task, version) == str(row["id"]), "local task fence changed")
             self.db.execute("UPDATE requests SET task=?,task_revision=?,state='in_progress' WHERE id=?", (task, version, row["id"]))
             self.event("request_bound", actor["id"], row["id"], {"task": task, "revision": version}, (row["sender"],))
@@ -1034,21 +1215,27 @@ class Network:
         self.event("request_delivered", actor["id"], row["id"], data=proof, targets=(row["sender"],))
         return {"request": row["id"], "revision": expected, "state": "delivered", "completion": proof, "duplicate": False}
 
-    def request_view(self, row, *, with_result=False):
+    def request_view(self, row, *, with_result=False, with_review_history=False):
         if not self.active(row):
             return {"id": row["id"], "revision": row["revision"], "state": "evidence_unavailable"}
         target = self.project_name(self.actor(row["recipient"])["project"])
         binding = None
         if row["task"]:
             binding = {"project": target, "task": row["task"], "revision": row["task_revision"]}
-        valid = self.witness(row, acceptance=False, with_result=with_result) if row["state"] == "delivered" else None
+        valid = self.witness(row, acceptance=False, with_result=with_result,
+                             with_review_history=with_review_history) if row["state"] == "delivered" else None
         review = self.witness(row, acceptance=True) if valid else None
+        acceptance = None
+        if with_review_history and valid:
+            historical = valid.pop("had_acceptance")
+            acceptance = "accepted" if review else "no_longer_current" if historical else "pending"
         _proofs, blocked = self.prerequisites(row)
         return {"id": row["id"], "revision": row["revision"], "sender": row["sender"], "recipient": row["recipient"],
                 "source_project": self.project_name(self.actor(row["sender"])["project"]), "target_project": target,
                 "state": "invalidated" if row["state"] == "delivered" and not valid else row["state"], "scope": row["scope"],
                 **load(row["document"]), "binding": binding, "dependencies": load(row["deps"]), "blocked": blocked,
-                "team": row["team"], "evidence": load(row["pins"]), "delivery": valid, "review": review}
+                "team": row["team"], "evidence": load(row["pins"]), "delivery": valid, "review": review,
+                **({"work_acceptance": acceptance} if with_review_history else {})}
 
     def visible_event(self, actor, event):
         kind = event["kind"]
@@ -1063,6 +1250,11 @@ class Network:
                 self.opportunity(actor, event)
             elif kind == "access_decided":
                 self.access_status(actor, {"request": event["subject"]})
+            elif kind == "session_launch_ready":
+                SessionLaunches(self).status(actor, {"receipt": event["subject"]})
+            elif kind == "session_launch_opened":
+                launches = SessionLaunches(self)
+                return launches.may_open(launches.row(event["subject"]), actor)
             else:
                 return False
         except TaskError:
@@ -1098,7 +1290,7 @@ class Network:
             kind = "message" if "message" in data else "request"
             item = (self.message(actor, data[kind], body=True) if kind == "message"
                     else self.request_view(self.request_row(actor, data[kind]), with_result=True))
-            if item["state"] != "evidence_unavailable" and not self.db.execute(
+            if item["state"] not in ("evidence_unavailable", "goal_unavailable") and not self.db.execute(
                     "SELECT 1 FROM accesses WHERE actor=? AND subject=?", (actor["id"], item["id"])).fetchone():
                 event = self.event(f"{kind}_read", actor["id"], item["id"])
                 self.db.execute("INSERT INTO accesses VALUES(?,?,?)", (actor["id"], item["id"], event))
@@ -1130,6 +1322,8 @@ class Network:
             row = self.db.execute("SELECT e.* FROM deliveries d JOIN events e ON e.seq=d.event WHERE d.actor=? AND d.event=?",
                                   (actor["id"], event)).fetchone()
             require(row is not None and self.visible_event(actor, row), "network notice unavailable")
+            if row["kind"] == "message":
+                require(self.message(actor, event, body=False)["state"] != "goal_unavailable", "frozen Goal handoff is incomplete")
             if self.db.execute("UPDATE deliveries SET ack=? WHERE actor=? AND event=? AND ack IS NULL", (time.time(), actor["id"], event)).rowcount:
                 changed.append(event)
                 self.event("ack", actor["id"], event)
@@ -1164,8 +1358,32 @@ class Network:
             except TaskError:
                 pass
         return result | {"messages": messages, "requests": requests, "teams": teams, "opportunities": opportunities,
+                         "session_launches": SessionLaunches(self).panel(actor=actor["id"], project=actor["project"] if actor["role"] == "main" else None),
                          "continuation": Continuations(self).panel(actor["id"]),
                          "coverage": {"audience": "addressed", "limit_per_view": LIMIT, "storage": "committed"}}
+
+    def work_delegations(self, actor, data):
+        keys(data, "task", "work delegations")
+        task = ident(data.get("task"))
+        edges = []
+        args = (actor["id"], task, actor["id"], actor["project"], task, task, LIMIT)
+        for row in self.db.execute("""SELECT * FROM requests r WHERE (r.recipient=? AND r.task=?) OR
+                (r.sender=? AND json_extract(r.document,'$.subtree.project')=? AND
+                 (json_extract(r.document,'$.subtree.task')=? OR EXISTS(
+                    SELECT 1 FROM json_each(r.document,'$.subtree.leaves') WHERE json_extract(value,'$.task')=?)))
+                ORDER BY r.id DESC LIMIT ?""", args):
+            try:
+                view = self.request_view(self.request_row(actor, row["id"]), with_review_history=True)
+            except TaskError:
+                continue
+            source = load(row["document"]).get("subtree") if row["sender"] == actor["id"] else None
+            if source is not None:
+                exact = source if source["task"] == task else next(leaf for leaf in source["leaves"] if leaf["task"] == task)
+                side, revision = "source", exact["revision"]
+            else:
+                side, revision = "target", row["task_revision"]
+            edges.append({"side": side, "revision": revision, "request": view, "acceptance": view.pop("work_acceptance", None)})
+        return {"project": actor["project"], "task": task, "edges": edges}
 
     def continuation_native(self, origin, action, data):
         with self.transaction(write=action not in ("status", "candidate")):
@@ -1184,6 +1402,8 @@ class Network:
         if action == "touch":
             return self.touch(name, fields, data)
         actor = self.actor(name)
+        if action in SESSION_OPERATIONS:
+            return SessionLaunches(self).launch(actor, action, data, origin)
         if action == "bind":
             # Lock order is project then network at use. Install the local fail-closed
             # fence outside every network write transaction, then recheck before binding.
@@ -1195,23 +1415,36 @@ class Network:
                         "request scope or revision changed")
                 if row["task"] is None:
                     require(row["state"] in ("accepted", "partial"), "accept before binding local work")
-                    pending = row["id"]
+                    pending = (row["id"], self.binding_limits(row))
                 else:
                     pending = None
             if pending is not None:
-                prepare_binding(self.project, origin, pending, data.get("task"), data.get("taskRevision"))
+                request, limits = pending
+                prepare_binding(self.project, origin, request, data.get("task"), data.get("taskRevision"), limits)
+                with Store(self.project) as store:
+                    # Keep Todo authority stable across the network commit without changing the local ledger here.
+                    store.db.execute("BEGIN IMMEDIATE")
+                    with self.transaction(write=True):
+                        return self.transition(actor, action, data, local=Project(store), origin=origin)
+            with self.transaction():
+                return self.transition(actor, action, data)
         writes = {"profile": self.profile, "subscribe": self.subscribe, "send": self.send, "ack": self.ack,
                   "request": self.request, "team": self.team, "access_request": self.access_request, "contact": self.contact}
-        reads = {"discover": self.discover, "inbox": self.inbox, "wait": self.wait, "access_status": self.access_status}
-        transitions = ("respond", "bind", "deliver", "reopen")
+        reads = {"discover": self.discover, "inbox": self.inbox, "wait": self.wait, "access_status": self.access_status,
+                 "work_delegations": self.work_delegations}
+        transitions = ("respond", "deliver", "reopen")
         exact_read = action == "inbox" and isinstance(data, dict) and ("message" in data or "request" in data)
         with self.transaction(write=action in writes or action in transitions or exact_read):
-            if action in writes:
+            if action in ("send", "request"):
+                result = writes[action](actor, data, origin=origin)
+            elif action in writes:
                 result = writes[action](actor, data)
             elif action in transitions:
                 result = self.transition(actor, action, data)
             elif action in reads:
                 result = reads[action](actor, data)
+            elif action == "session_status":
+                result = SessionLaunches(self).status(actor, data)
             elif action == "match":
                 result = self.discover(actor, data, matching=True)
             elif action == "panel":
@@ -1253,10 +1486,19 @@ def task_gate(db_path, knowledge_path, local_project, task, revision, request_id
                     row["task"] == task and row["task_revision"] == revision and row["state"] in ("in_progress", "delivered") and
                     network.active(row), "current collaboration binding is unavailable")
             proofs, reason = network.prerequisites(row)
-            stamp = fingerprint([row["id"], row["revision"], proofs, load(row["pins"])]) if reason is None else None
+            limits = network.binding_limits(row)
+            parts = [row["id"], row["revision"], proofs, load(row["pins"])]
+            if limits is not None and reason is None:
+                with Store(local_project, read_only=True) as store:
+                    try:
+                        require_resource_envelope(store.tasks(), task, limits)
+                    except TaskError as error:
+                        reason = str(error)
+                parts.append(limits)
+            stamp = fingerprint(parts) if reason is None else None
             cache[key] = (stamp, reason)
             return cache[key]
-    except (OSError, ValueError, sqlite3.Error, RecursionError):
+    except (OSError, ValueError, KeyError, sqlite3.Error, RecursionError):
         cache[key] = (None, "current collaboration binding is unavailable")
         return cache[key]
     finally:
@@ -1315,9 +1557,14 @@ def main(argv=None):
         grant.add_argument("right", type=ident)
         if action == "grant":
             grant.add_argument("--scopes", required=True)
+    for action in ("session-grant", "session-revoke"):
+        grant = commands.add_parser(action)
+        grant.add_argument("source", type=ident)
+        grant.add_argument("--scope", choices=tuple(SESSION_OPERATIONS.values()), required=True)
     for action in ("prepare-local", "eligible", "inspect", "export", "reconcile", "actor", "access-ui",
-                   "continuation-native", "continuation-worker"):
+                   "continuation-native", "continuation-worker", "session-native", "session-ui"):
         commands.add_parser(action)
+    commands.add_parser("session-recover", help="verify an unconfirmed launch from its enrolled target checkout").add_argument("receipt", type=int)
     detached = commands.add_parser("resume", help="approve one bounded reply for an exact saved receiver")
     detached.add_argument("--session", required=True)
     detached.add_argument("--request", type=int, required=True)
@@ -1329,8 +1576,8 @@ def main(argv=None):
             result = {"eligible": eligible(args.db, args.project)}
         elif args.command == "prepare-local":
             require(args.project is not None, "choose the checkout to prepare")
-            if not eligible(args.db, args.project):
-                with Network(args.db, args.project, create=True) as network:
+            with Network(args.db, args.project, create=not eligible(args.db, args.project), prepare=True) as network:
+                if network.project_id is None:
                     network.enroll()
             result = {"ready": True}
         elif args.command == "reconcile":
@@ -1338,26 +1585,33 @@ def main(argv=None):
         else:
             with Network(args.db, args.project, args.knowledge, create=args.command == "enroll",
                          read_only=args.command in ("inspect", "export")) as network:
-                if args.command in ("actor", "access-ui", "continuation-native", "continuation-worker", "resume"):
+                if args.command in ("actor", "access-ui", "continuation-native", "continuation-worker", "session-native", "session-ui", "resume", "session-recover"):
                     os.environ["OMP_RU_NETWORK_DB"] = str(args.db)
                     if args.knowledge:
                         os.environ["OMP_RU_KNOWLEDGE_DB"] = str(args.knowledge)
                     else:
                         os.environ.pop("OMP_RU_KNOWLEDGE_DB", None)
-                if args.command in ("actor", "access-ui", "continuation-native", "continuation-worker"):
+                if args.command in ("actor", "access-ui", "continuation-native", "continuation-worker", "session-native", "session-ui"):
                     raw = sys.stdin.buffer.read(65537)
                     require(len(raw) <= 65536, "network request exceeds 64 KiB")
                     request = json.loads(raw)
                     if args.command == "continuation-worker":
                         keys(request, "action data", "worker receiver command")
                         result = network.continuation_worker(request["action"], request.get("data", {}))
+                    elif args.command == "session-ui":
+                        keys(request, "origin action data", "native session UI command")
+                        require(request.get("action") == "open", "unknown session UI operation")
+                        result = SessionLaunches(network).open_window(request["origin"], request.get("data", {}))
                     else:
                         keys(request, "origin action data", "network command")
                         dispatch = {"actor": network.run, "access-ui": network.access_ui,
-                                    "continuation-native": network.continuation_native}[args.command]
+                                    "continuation-native": network.continuation_native,
+                                    "session-native": SessionLaunches(network).native}[args.command]
                         result = dispatch(request["origin"], request["action"], request.get("data", {}))
                 elif args.command == "resume":
                     result = resume(network, args.session, args.request, args.max_cost, args.max_time)
+                elif args.command == "session-recover":
+                    result = SessionLaunches(network).recover(args.receipt)
                 elif args.command == "enroll":
                     result = network.enroll(args.project_id)
                 elif args.command == "rebind":
@@ -1365,11 +1619,16 @@ def main(argv=None):
                 elif args.command in ("grant", "revoke"):
                     result = network.grant(args.left, args.right, set(args.scopes.split(",")) if args.command == "grant" else set(),
                                            revoke=args.command == "revoke")
+                elif args.command in ("session-grant", "session-revoke"):
+                    result = SessionLaunches(network).operator_grant(args.source, args.scope, revoke=args.command == "session-revoke")
                 else:
                     network.enrolled()
                     project = network.project_id
                     name = network.project_name(project)
                     result = {"schema": 1, "project": name, "project_id": project, "grants": []}
+                    launch = SessionLaunches(network)
+                    result.update(implicit_approvals=network.implicit_approvals(project), session_grants=launch.grants(project),
+                                  session_launches=launch.panel(project=project))
                     for row in network.db.execute("SELECT * FROM grants WHERE a=? OR b=? ORDER BY a,b", (project, project)):
                         a, b = sorted((network.project_name(row["a"]), network.project_name(row["b"])))
                         result["grants"].append(dict(row) | {"a": a, "b": b, "scopes": load(row["scopes"])})
@@ -1379,7 +1638,7 @@ def main(argv=None):
                         result["coverage"] = {"limit_per_actor": LIMIT, "audience": "addressed", "metadata_only": True}
                         views = [network.panel(row) for row in network.db.execute("SELECT * FROM actors WHERE project=? ORDER BY seen DESC LIMIT ?", (project, LIMIT))]
                         for key in ("messages", "requests", "teams"):
-                            result[key] = list({row["id"]: {k: v for k, v in row.items() if k not in ("body", "context")}
+                            result[key] = list({row["id"]: {k: v for k, v in row.items() if k not in ("body", "context", "goal")}
                                                 for view in views for row in view[key]}.values())
         print(json_text(result))
         return 0

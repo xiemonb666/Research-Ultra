@@ -1,5 +1,5 @@
 {
-  "id": "0.4.0-rc.9-resources.2",
+  "id": "0.4.0-rc.11.3",
   "omp": "19.2.0",
   "skill_resources": 1,
   "extras": ["CONTEXT-BUDGET.md", "READINESS.md", "MANUAL.zh-CN.md", "tests/verify_rollover.ts",
@@ -14,6 +14,7 @@
              "tests/test_control_center_journal.ts", "tests/test_control_center_research.ts", "tests/test_control_center_todo.ts",
              "tests/verify_unified_todo.py", "tests/test_control_center_organization.ts", "tests/test_research_mail.py",
              "tests/verify_native_todo_gate.py", "tests/verify_research_coordination.py",
+             "tests/verify_goal_continuation.py",
              "COLLABORATION-IMPACT.zh-CN.md", "tests/test_research_network.py", "tests/test_research_impact.py", "tests/verify_cross_session.py",
              "tests/verify_network_depth.py", "assets/docs/control-center-network.png",
              "GPU-TELEMETRY.zh-CN.md", "tests/test_gpu_telemetry.py",
@@ -99,6 +100,7 @@
     "research-ultra/shared_todo_dock.ts",
     "research-ultra/shared_todo_plan.ts",
     "research-ultra/shared_todo_native.ts",
+    "research-ultra/ru_todo.yml",
     "research-ultra/research_project_client.ts",
     "research-ultra/control_center_words_todo.ts",
     "research-ultra/gpu_telemetry.py",

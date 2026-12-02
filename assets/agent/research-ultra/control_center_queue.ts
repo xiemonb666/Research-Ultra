@@ -1,12 +1,15 @@
 import type { Source } from "./control_center_data";
 import { gpuAge, gpuSection, type GpuRead } from "./control_center_gpu";
-import { eventText, language, term } from "./control_center_i18n";
+import { language, term } from "./control_center_i18n";
 import type { PanelBrowser, PanelItem } from "./control_center_panels";
-import { progressRows, telemetrySampleStale, type TaskRow, type TaskSnapshot } from "./control_center_tasks";
+import { progressRows, stageLabel, taskDevice, taskReason, taskStage, taskStages, telemetrySampleStale,
+	type TaskRow, type TaskSnapshot, type TaskStage } from "./control_center_tasks";
 import type { Section } from "./control_center_view";
 
-type ComputeTask = Pick<TaskRow, "id" | "title" | "kind" | "state" | "reason" | "started" | "stopped" | "demand" | "allocation" | "telemetry" | "telemetry_source" | "usage"> & {
-	gpu_request?: { count: number; vram_mib: number; devices: string[] } | null;
+type ComputeTask = Pick<TaskRow, "id" | "title" | "kind" | "state" | "reason" | "started" | "stopped" | "demand" | "allocation" |
+	"telemetry" | "telemetry_source" | "usage" | "digest" | "admission" | "priority" | "gpu_request"> & {
+	ready?: number | null;
+	exit_code?: number | null;
 };
 export interface QueueWave {
 	id: string;
@@ -19,66 +22,216 @@ export interface QueueWave {
 	at: number;
 	created: number;
 	data: { targets: string[]; tasks: ComputeTask[]; task_count?: number; outcome?: string; allocations: NonNullable<TaskRow["allocation"]>[];
-		next_task?: string | null; offer?: { task: string }[] | null };
+		next_task?: string | null; offer?: { task: string }[] | null; last_observed?: number; task_priorities?: Record<string, number> };
 }
 export interface QueueSnapshot { schema: 1; waves: QueueWave[] }
 export type QueueMove = "top" | "up" | "down" | "bottom";
+export type QueueChange = QueueMove | "withdraw" | number;
+export interface QueueFocus { wave: string; task?: string }
+export interface QueueTaskTarget { task: string; digest: string; priority: number }
 
 /** Overlay only observations of the exact started process from the currently scoped project. */
 export function withLiveTelemetry(snapshot: TaskSnapshot | undefined, waves: QueueSnapshot | undefined,
 	project: string | undefined, nowMs: number): TaskSnapshot | undefined {
 	if (!snapshot || !waves || !project) return snapshot;
-	const observed = new Map<string, { at: number; task: ComputeTask }>();
+	const active = new Map(snapshot.tasks.filter(row => row.state === "running" && row.started != null).map(row => [row.id, row]));
+	if (!active.size) return snapshot;
+	const observed = new Map<string, { wave: QueueWave; task: ComputeTask }>();
 	for (const wave of waves.waves) {
-		if (wave.project !== project || wave.state !== "running" || wave.at > nowMs / 1000 + 2) continue;
+		if (wave.project !== project || (wave.state !== "running" && wave.state !== "fenced") || wave.at > nowMs / 1000 + 2) continue;
 		for (const task of wave.data.tasks) {
-			if (task.state !== "running" || task.started == null) continue;
-			const identity = `${task.id}\0${task.started}`;
-			if ((observed.get(identity)?.at ?? -Infinity) < wave.at) observed.set(identity, { at: wave.at, task });
+			const row = active.get(task.id);
+			const ticket = row?.allocation?.workstation_job;
+			if (!row || task.state !== "running" || row.started !== task.started || ticket && ticket !== wave.id ||
+				row.digest && task.digest && row.digest !== task.digest) continue;
+			if ((observed.get(task.id)?.wave.at ?? -Infinity) < wave.at) observed.set(task.id, { wave, task });
 		}
 	}
 	let tasks: TaskRow[] | undefined;
 	for (const [index, row] of snapshot.tasks.entries()) {
-		if (row.state !== "running" || row.started == null) continue;
-		const reading = observed.get(`${row.id}\0${row.started}`);
-		if (!reading || (row.telemetry?.last_event ?? -Infinity) > (reading.task.telemetry?.last_event ?? -Infinity)) continue;
+		const reading = observed.get(row.id);
+		if (!reading) continue;
+		const reconcile = queueStage(reading.wave, reading.task, nowMs) === "reconcile";
+		const newer = (row.telemetry?.last_event ?? -Infinity) > (reading.task.telemetry?.last_event ?? -Infinity);
+		if (newer && !reconcile) continue;
 		const source = row.telemetry_source ?? reading.task.telemetry_source;
+		const message = reconcile ? queueCause(reading.wave, reading.task, "reconcile") : undefined;
 		(tasks ??= snapshot.tasks.slice())[index] = { ...row, telemetry_source: source,
-			telemetry: source === "none" ? null : reading.task.telemetry, usage: reading.task.usage ?? row.usage,
-			telemetry_sampled_at: reading.at };
+			telemetry: source === "none" ? null : newer ? row.telemetry : reading.task.telemetry,
+			usage: newer ? row.usage : reading.task.usage ?? row.usage, telemetry_sampled_at: reading.wave.at,
+			admission: message ? { phase: "reconcile", reason: { code: "reconcile", message } } : row.admission };
 	}
 	return tasks ? { ...snapshot, tasks } : snapshot;
 }
 
 const clean = (value: string) => value.replace(/[\p{Cc}\p{Cf}\p{Cs}]/gu, "");
 const elapsed = (seconds: number) => seconds < 60 ? `${Math.max(0, Math.floor(seconds))}s` : seconds < 3600 ? `${Math.floor(seconds / 60)}m ${Math.floor(seconds % 60)}s` : `${(seconds / 3600).toFixed(1)}h`;
+const say = (en: string, cn: string) => language() === "zh-CN" ? cn : en;
+const liveWave = (wave: QueueWave) => wave.state === "running" || wave.state === "waiting";
+const staleWave = (wave: QueueWave, now: number) => wave.state === "fenced" || liveWave(wave) && telemetrySampleStale(wave.at, now);
+const clock = (wave: QueueWave, now: number) => liveWave(wave) && !staleWave(wave, now) ? now / 1000 : wave.at;
+const waveState = ({ state, data }: QueueWave) => term(state === "finished" && data.outcome && data.outcome !== "quiescent" ? data.outcome : state);
+const amount = (resources: Record<string, number>) => Object.entries(resources).map(([resource, count]) => `${clean(resource)} ${count}`).join(" · ");
+const stamp = (at: number) => new Date(at * 1000).toISOString();
 
-export function queueBrowser(source: Source<QueueSnapshot> | undefined, now: number, host: Section, reading: GpuRead | undefined): PanelBrowser {
-	const zh = language() === "zh-CN";
-	const say = (en: string, cn: string) => zh ? cn : en;
-	const waves = source?.state === "ready" ? source.value.waves : [];
-	const live = waves.filter(w => w.state === "running" || w.state === "waiting");
-	const reservations = live.flatMap(w => w.data.allocations);
-	let cpu = 0, ram = 0;
-	const gpu = new Set<string>();
-	for (const allocation of reservations) {
-		cpu += allocation.resources.cpu ?? 0;
-		ram += allocation.resources.ram_mib ?? 0;
-		for (const uuid of Object.keys(allocation.gpus)) gpu.add(uuid);
+function queueStage(wave: QueueWave, task: ComputeTask, now: number): TaskStage {
+	const phase = taskStage(task);
+	if (phase === "terminal") return phase;
+	if (staleWave(wave, now)) return "reconcile";
+	return liveWave(wave) ? phase : "terminal";
+}
+
+export function queueTaskTarget(source: Source<QueueSnapshot> | undefined, focus: QueueFocus, now: number): QueueTaskTarget | undefined {
+	if (source?.state !== "ready" || focus.task === undefined) return;
+	const wave = source.value.waves.find(item => item.id === focus.wave);
+	if (!wave || !liveWave(wave) || staleWave(wave, now) || wave.data.task_priorities === undefined) return;
+	const task = wave.data.tasks.find(item => item.id === focus.task);
+	if (!task || task.state !== "queued" || task.started != null || task.allocation || !task.digest || task.priority === undefined) return;
+	const phase = queueStage(wave, task, now);
+	if (phase === "ready" || phase === "blocked") return { task: task.id, digest: task.digest, priority: task.priority };
+}
+
+export function admissionGpuSample(admission?: TaskRow["admission"]): string | undefined {
+	const sample = admission?.observation?.gpu_sample;
+	return sample ? `${say("Admission GPU sample", "准入 GPU 采样")} #${clean(sample)}` : undefined;
+}
+
+function queueCause(wave: QueueWave, task: ComputeTask, phase: TaskStage) {
+	if (phase === "reconcile" && taskStage(task) !== "reconcile") return wave.state === "fenced"
+		? say("Worker ownership unconfirmed", "监督进程归属待核对") : say("stale sample · worker liveness unverified", "采样过期 · 监督进程状态待核对");
+	return taskReason(task) ?? (phase === "dispatching" ? say("Resources reserved; waiting for process start", "资源已预约，等待进程启动") : undefined);
+}
+
+function queueTaskLabel(wave: QueueWave, task: ComputeTask, phase: TaskStage) {
+	return phase === "terminal" && task.state === "queued" ? waveState(wave) : stageLabel(phase, task.state);
+}
+
+function batchBrowser(wave: QueueWave | undefined, focus: QueueFocus, now: number, rank?: number): PanelBrowser {
+	const browser = { stacked: true, hint: say("Tasks in this batch", "本批次任务"),
+		empty: say("No task rows have been published for this batch.", "此批次尚无已发布的任务行。") };
+	if (!wave) return { ...browser, rows: [], empty: "", sections: [{ title: `${say("Queue ID", "队列编号")} ${clean(focus.wave)}`,
+		rows: [{ text: say("Batch no longer in the current queue snapshot · b / Esc back", "本次队列快照未包含该批次 · b / Esc 返回"), tone: "warning" }] }] };
+	const stale = staleWave(wave, now);
+	const scope: Section = { title: `${say("Queue ID", "队列编号")} ${wave.id} · ${say("priority", "优先级")} ${wave.priority} · ${waveState(wave)}`,
+		rows: [
+			{ text: `${clean(wave.project)} · ${wave.owner ? `${say("session", "会话")} ${clean(wave.owner)}` : say("local CLI", "本机 CLI")}${wave.native_job ? ` · OMP /jobs ${clean(wave.native_job)}` : ""}` },
+			...(stale ? [{ text: say("Last sampled state · worker liveness unverified", "上次采样 · 监督进程状态待核对"), tone: "warning" as const }] : []),
+		] };
+	if (focus.task !== undefined) {
+		const task = wave.data.tasks.find(record => record.id === focus.task);
+		scope.rows.push({ text: say("b / Esc Back to batch", "b / Esc 返回批次"), tone: "dim" });
+		const title = `${say("Task", "任务")} ${clean(focus.task)}`;
+		if (!task) return { ...browser, sections: [scope, { title, rows: [{ text: say("Task is outside the current batch projection.", "本次批次快照未包含该任务。"), tone: "warning" }] }], rows: [], empty: "" };
+		const age = task.started == null ? undefined : elapsed((task.stopped ?? clock(wave, now)) - task.started);
+		const request = task.gpu_request;
+		const resources = [amount(task.demand)];
+		if (request) {
+			resources.push(`GPU ×${request.count} · ${request.vram_mib} MiB/GPU${request.slots ? ` · ${request.slots} ${say("slot(s) per GPU", "每卡计算槽")}` : ""}`);
+			if (request.strict) resources.push(say("strict idle admission", "严格空闲准入"));
+			else if (request.shared) resources.push(say("shared", "共享"));
+			if (request.devices.length) resources.push(request.devices.map(clean).join(", "));
+		}
+		const allocation = task.allocation;
+		const phase = queueStage(wave, task, now);
+		const cause = queueCause(wave, task, phase);
+		const decision = task.admission;
+		const sample = admissionGpuSample(decision);
+		const observed = progressRows(task, now, phase !== "running", "work", true);
+		const metrics = progressRows(task, now, phase !== "running", "metrics");
+		const sections: Section[] = [scope, { title: `${title} · ${queueTaskLabel(wave, task, phase)}${age === undefined ? "" : ` · ${say("elapsed", "耗时")} ${age}`}`,
+			rows: [
+				{ text: `${clean(task.title)} · ${term(task.kind)} · ${taskDevice(task)}${task.exit_code == null ? "" : ` · ${say("process exit", "退出码")} ${task.exit_code}`}` },
+				...(cause ? [{ text: `${say("Reason", "原因")} · ${cause}`, tone: "warning" as const }] : []),
+				...(decision?.reason?.pools?.length ? [{ text: `${say("Involved pools", "涉及资源池")} · ${decision.reason.pools.map(clean).join(", ")}` }] : []),
+				...(decision?.reason?.task ? [{ text: `${say("Related task", "相关任务")} · ${clean(decision.reason.task)}${decision.reason.require ? ` [${term(clean(decision.reason.require))}]` : ""}${decision.reason.wave ? ` · ${say("Queue ID", "队列编号")} ${clean(decision.reason.wave)}` : ""}` }] : []),
+				...(sample ? [{ text: sample }] : []),
+				...(phase === "reconcile" ? [{ text: `${say("Last observation", "最后观测")} ${stamp(wave.data.last_observed ?? wave.at)}`, tone: "dim" as const }] : []),
+				...(allocation?.workstation_job && task.started != null ? [{ text: `${say("Attempt", "尝试")} ${clean(allocation.workstation_job)}:${clean(task.id)}`, tone: "dim" as const }] : []),
+				...observed,
+				...(task.ready == null ? [] : [{ text: `${say("Ready wait", "就绪后等待")} ${elapsed((task.started ?? clock(wave, now)) - task.ready)}`, tone: "dim" as const }]),
+				...(task.stopped == null ? [] : [{ text: `${say("Attempt stopped", "本次进程结束于")} ${stamp(task.stopped)}`, tone: "dim" as const }]),
+				{ text: `${say("Requested", "资源请求")} · ${resources.filter(Boolean).join(" · ") || "—"}` },
+				...(allocation ? [{ text: `${say("Recorded allocation", "已记录资源预约")} · ${amount(allocation.resources) || "—"}` },
+					...Object.entries(allocation.gpus).map(([uuid, gpu]) => ({ text: `${clean(uuid)} · ${gpu.vram_mib} MiB · ${gpu.slots} ${say("slot(s)", "计算槽")}` }))] : []),
+			],
+		}];
+		if (metrics.length) sections.push({ title: say("Metrics · latest and window range", "指标 · 最新值和窗口范围"), rows: metrics });
+		return { ...browser, rows: [], sections, empty: "" };
 	}
+	const count = wave.data.task_count ?? wave.data.tasks.length;
+	scope.rows.push(
+		{ text: `${say("Submitted", "提交于")} ${stamp(wave.created)} · ${say("elapsed", "耗时")} ${elapsed(clock(wave, now) - wave.created)}${rank ? ` · ${say("Pending rank", "待派发排名")} #${rank}` : ""}` },
+		{ text: say("↑↓ Select task · Enter exact task · b / Esc back", "↑↓ 选择任务 · Enter 查看单任务 · b / Esc 返回"), tone: "dim" },
+	);
+	if (count > wave.data.tasks.length) scope.rows.push({ text: say(`${wave.data.tasks.length}/${count} task rows kept in queue · open project Work for the full list`,
+		`队列保留 ${wave.data.tasks.length}/${count} 项任务 · 完整清单见所属项目作业页`), tone: "dim" });
+	return { ...browser, sections: [scope], rows: wave.data.tasks.map(task => {
+		const phase = queueStage(wave, task, now);
+		return { id: `queue:${wave.id}:${task.id}`, queue: { wave: wave.id, task: task.id }, task: task.id,
+			label: `${clean(task.id)} · ${queueTaskLabel(wave, task, phase)}${task.title === task.id ? "" : ` · ${clean(task.title)}`}`,
+			subtitle: (phase === "running" || phase === "terminal" ? progressRows(task, now, stale, "compact", phase === "running")[0]?.text : undefined)
+				?? queueCause(wave, task, phase),
+			wrapLabel: true };
+	}) };
+}
+
+export function queueBrowser(source: Source<QueueSnapshot> | undefined, now: number, host: Section, reading: GpuRead | undefined,
+	focus?: QueueFocus): PanelBrowser {
+	const waves = source?.state === "ready" ? source.value.waves : [];
 	const ranks = new Map<string, { position: number; nextTask: string | null | undefined }>();
-	for (const { id, state, data } of live) {
+	for (const { id, state, data } of waves) {
+		if (state !== "waiting" && state !== "running") continue;
 		const nextTask = data.next_task === undefined
 			? data.offer?.[0]?.task ?? data.tasks.find(task => task.state === "queued")?.id
 			: data.next_task;
-		if (state === "waiting" || nextTask) ranks.set(id, { position: ranks.size + 1, nextTask });
+		if (state === "waiting" || nextTask != null) ranks.set(id, { position: ranks.size + 1, nextTask });
 	}
-	const running = live.filter(w => w.state === "running").length;
-	const fenced = waves.filter(w => w.state === "fenced").length;
+	if (focus) return batchBrowser(waves.find(wave => wave.id === focus.wave), focus, now, ranks.get(focus.wave)?.position);
+	const grouped: Record<TaskStage, PanelItem[]> = { running: [], dispatching: [], ready: [], blocked: [], reconcile: [], terminal: [] };
+	let cpu = 0, ram = 0;
+	const gpu = new Set<string>();
+	for (const wave of waves) {
+		if (liveWave(wave)) for (const allocation of wave.data.allocations) {
+			cpu += allocation.resources.cpu ?? 0;
+			ram += allocation.resources.ram_mib ?? 0;
+			for (const uuid of Object.keys(allocation.gpus)) gpu.add(uuid);
+		}
+		const stale = staleWave(wave, now);
+		const rank = ranks.get(wave.id);
+		const pending = rank && !stale ? { rank: rank.position, priority: wave.priority, canWithdraw: wave.state === "waiting" } : undefined;
+		const project = clean(wave.label), session = wave.owner ? clean(wave.owner) : say("local CLI", "本机 CLI");
+		for (const task of wave.data.tasks) {
+			const phase = queueStage(wave, task, now);
+			const nextRank = rank?.nextTask === task.id ? rank?.position : undefined;
+			const cause = queueCause(wave, task, phase);
+			const progress = phase === "running" || phase === "terminal" ? progressRows(task, now, stale, "compact", phase === "running")[0]?.text : undefined;
+			const timing = phase === "running" && task.started != null ? elapsed(clock(wave, now) - task.started)
+				: phase === "ready" && task.ready != null ? `${say("ready wait", "就绪后等待")} ${elapsed(clock(wave, now) - task.ready)}` : undefined;
+			const state = queueTaskLabel(wave, task, phase), device = taskDevice(task);
+			grouped[phase].push({ id: `queue:${wave.id}:${task.id}`, task: task.id, queue: { wave: wave.id, task: task.id, ...(nextRank && pending ? { pending } : {}) },
+				label: `[${state}] ${clean(task.title)} · ${device}${nextRank ? ` · #${nextRank}` : ""} · ${project}`,
+				subtitle: [(phase === "running" || phase === "terminal") ? progress : cause, timing,
+					(phase === "running" || phase === "terminal") ? cause : undefined,
+					nextRank ? `${say("batch priority", "批次优先级")} ${wave.priority}` : undefined,
+					task.priority ? `${say("task priority", "任务优先级")} ${task.priority}` : undefined, session].filter(Boolean).join(" · "),
+				search: [wave.project, session, wave.native_job, wave.id, device, ...Object.keys(task.allocation?.gpus ?? {}),
+					...(task.gpu_request?.devices ?? []), ...(task.admission?.reason?.pools ?? [])].join(" "),
+				tone: phase === "running" ? "success" : phase === "blocked" || phase === "reconcile" ? "warning" : undefined, wrapLabel: true });
+		}
+		if (!wave.data.tasks.length || rank?.nextTask && !wave.data.tasks.some(task => task.id === rank.nextTask)) {
+			// A legacy/live batch may be between snapshots or have truncated task rows.
+			const phase = stale ? "reconcile" : liveWave(wave) ? "blocked" : "terminal";
+			const target = rank?.nextTask ?? (wave.data.targets.join(", ") || say("Batch", "批次"));
+			grouped[phase].push({ id: `queue:${wave.id}`, queue: { wave: wave.id, pending },
+				label: `[${phase === "terminal" ? waveState(wave) : stageLabel(phase)}] ${clean(target)}${rank ? ` · #${rank.position}` : ""} · ${project}`,
+				subtitle: [phase === "reconcile" ? say("Worker liveness unverified", "监督进程状态待核对") : liveWave(wave) ? say("Awaiting task snapshot", "等待任务快照") : undefined, session].filter(Boolean).join(" · "),
+				search: [wave.project, session, wave.native_job, wave.id].join(" "), wrapLabel: true });
+		}
+	}
 	const headline: Section = { title: say("Workstation queue", "本机调度队列"), rows: [] };
 	if (source && source.state !== "unavailable") {
 		headline.rows.push(
-			{ text: say(`Managed waves · ${running} running · ${ranks.size} ranked for dispatch · ${fenced} need reconciliation`, `托管批次 · ${running} 运行 · ${ranks.size} 待派发 · ${fenced} 待核对`), tone: fenced ? "warning" : "accent" },
+			{ text: taskStages.map(stage => `${grouped[stage].length} ${stageLabel(stage)}`).join(" · "), tone: grouped.reconcile.length ? "warning" : "accent" },
 			{ text: say(`Managed reservations: ${cpu} CPU · ${ram} MiB RAM · ${gpu.size} GPU`, `托管预约 ${cpu} CPU · ${ram} MiB RAM · ${gpu.size} GPU`) },
 		);
 	}
@@ -108,54 +261,10 @@ export function queueBrowser(source: Source<QueueSnapshot> | undefined, now: num
 	headline.rows.push(
 		{ text: say(`Local NVIDIA GPU compute processes ${compute}${desktopCount ? ` · desktop contexts ${desktopCount}` : ""} · g Hardware`,
 			`本机 NVIDIA GPU 计算进程 ${compute}${desktopCount ? ` · 桌面上下文 ${desktopCount}` : ""} · g 硬件`) },
-		{ text: say("Pending rank: [ up · ] down · { top · } bottom · Enter details", "待派发排名 [ 上移 · ] 下移 · { 置顶 · } 移底 · Enter 详情"), tone: "dim" },
+		{ text: say("Enter task · d batch · / filter · [ ] move batch · { } first / last · p task priority · x withdraw task", "Enter 任务 · d 批次 · / 筛选 · [ ] 批次移位 · { } 置顶/移底 · p 任务优先级 · x 撤回任务"), tone: "dim" },
 	);
-	const rows: PanelItem[] = [];
-	for (const wave of [...live.filter(w => w.state === "running"), ...waves.filter(w => w.state !== "running")]) {
-		const { id, label, state, priority, data } = wave;
-		const stale = state === "fenced" || (state === "waiting" || state === "running") && telemetrySampleStale(wave.at, now);
-		const task = data.tasks.find(task => task.state === "running") ??
-			(state === "finished" || state === "fenced" ? data.tasks.find(task => task.started != null && task.state !== "succeeded") : undefined) ??
-			data.tasks.find(task => data.targets.includes(task.id)) ?? data.tasks[0];
-		const name = task?.title || data.targets.join(", ") || say("Approved task wave", "已审批作业批次");
-		const rank = ranks.get(id);
-		const position = rank?.position;
-		const disposition = state === "finished" && data.outcome && data.outcome !== "quiescent" ? data.outcome : state;
-		const taskState = task?.started != null && task.state !== state ? ` [${term(task.state)}]` : "";
-		const identity = `${position === undefined || state === "running" ? term(disposition) : `#${position}`} · ${clean(label)} / ${clean(name)}${taskState}`;
-		const nextRank = state === "running" && rank?.nextTask
-			? `#${rank.position} · ${say("Next", "待派发")} ${clean(rank.nextTask)}` : undefined;
-		const reason = state === "waiting" && task?.reason ? ` · ${eventText(clean(task.reason))}` : "";
-		const progress = task ? progressRows(task, now, stale, "compact")[0]?.text : undefined;
-		const claims = task ? Object.entries(task.demand).map(([resource, count]) => `${clean(resource)} ${count}`) : [];
-		if (task?.gpu_request) claims.push(`GPU ×${task.gpu_request.count} · ${task.gpu_request.vram_mib} MiB/GPU`);
-		const detail: Section[] = [{ title: identity, rows: [
-			{ text: `${say("Queue ID", "队列编号")} ${id} · ${say("priority", "优先级")} ${priority} · ${term(disposition)}` },
-			...(nextRank ? [{ text: nextRank }] : []),
-			{ text: `${clean(wave.project)} · ${wave.owner ? `${say("session", "会话")} ${clean(wave.owner)}` : say("local CLI", "本机 CLI")}` },
-			...(wave.native_job ? [{ text: `OMP /jobs ${clean(wave.native_job)}` }] : []),
-			{ text: `${say("Time since submission", "提交后耗时")} ${elapsed(((stale || position === undefined && state !== "running") ? wave.at : now / 1000) - wave.created)}` },
-			...(stale ? [{ text: say("Last sampled state · worker liveness unverified", "上次采样 · 监督进程状态待核对"), tone: "warning" as const }] : []),
-			...(claims.length ? [{ text: `${say("Requested", "资源请求")} ${claims.join(" · ")}` }] : []),
-			...(reason ? [{ text: reason.slice(3), tone: "warning" as const }] : []),
-		] }];
-		for (const record of data.tasks.slice(0, 8)) {
-			const allocation = record.allocation;
-			const timing = record.started === null ? "" : ` · ${elapsed((record.stopped ?? (stale ? wave.at : now / 1000)) - record.started)}`;
-			detail.push({ title: `${clean(record.id)} · ${term(record.state)}${timing}`, rows: [
-				...(record.reason && record !== task ? [{ text: eventText(clean(record.reason)) }] : []),
-				...Object.entries(allocation?.gpus ?? {}).map(([uuid, amount]) => ({ text: `${uuid} · ${amount.vram_mib} MiB ${say("reserved", "已预约")}` })),
-				...progressRows(record, now, stale),
-			] });
-		}
-		if ((data.task_count ?? 0) > 8) detail.push({ title: say("More tasks", "更多任务"), rows: [{ text: say("Open the project Work page for the full task list.", "完整任务清单见所属项目作业页。") }] });
-		rows.push({ id: `queue:${id}`, label: identity, queueRank: position,
-			subtitle: `${progress ? `${progress} · ` : ""}${nextRank ? `${nextRank} · ` : ""}${say("priority", "优先级")} ${priority} · ${id}${stale && !progress ? ` · ${say("stale", "采样过期")}` : reason}`,
-			detail, search: [label, wave.owner, wave.native_job, ...data.targets, ...data.tasks.map(t => t.id)].join(" "),
-			tone: stale || state === "fenced" ? "warning" : state === "running" ? "success" : undefined, wrapLabel: true });
-	}
-	const hardware = [host, gpuSection(reading, now)];
-	return { sections: [headline, ...(!rows.length ? hardware : [])], rows: rows.map(row => ({ ...row, detail: [...row.detail!, ...hardware] })),
-		stacked: true, hint: say("Managed jobs · all local sessions", "托管作业 · 本机所有会话"),
+	const rows = taskStages.flatMap(stage => grouped[stage]);
+	return { sections: rows.length ? [headline] : [headline, host, gpuSection(reading, now)], rows,
+		stacked: true, hint: say("Managed tasks · all local sessions", "托管任务 · 本机所有会话"),
 		empty: source?.state === "unavailable" ? say("Workstation queue unreadable", "本机队列暂不可读") : !source ? say("Reading workstation queue…", "读取本机队列…") : say("No managed jobs yet. Use /research run <task>.", "暂无托管作业，可用 /research run <任务ID> 入队。") };
 }

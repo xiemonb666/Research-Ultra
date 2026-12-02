@@ -6,6 +6,7 @@ from fractions import Fraction
 from pathlib import Path
 import shutil
 import sys
+import subprocess
 from tempfile import TemporaryDirectory
 from time import perf_counter_ns, process_time_ns
 
@@ -104,6 +105,227 @@ def workload(mode):
                                               "cpu_ms": cpu_ms}), encoding="ascii")
 
 
+def reviewed_chain(donor, receiver, *, task_cli, participant, asset, receive=None):
+    """Exercise one reviewed integer result through the public project and asset operations."""
+    source_task, target_task, next_task = "source-squares", "apply-squares", "recheck-squares"
+    rule_id, item, local = "check-cross-terms", "reviewed-squares", "released-squares"
+    budget = {"seconds": 1, "quota": 0, "gpu_seconds": 0}
+    scope = {"topics": ["sum-of-squares"], "facts": ["nonnegative-integers", "two-nonzero-terms"]}
+
+    def events(project):
+        return task_cli(project, "audit", "--last", "100")["events"]
+
+    def find_event(project, name, kind):
+        [event] = [row for row in events(project) if row["task"] == name and row["name"] == kind]
+        return event["seq"]
+
+    def declaration(project, name, refs=(), *, question=None):
+        if question is None:
+            question = name
+            participant(project, "science_question", {"id": question, "question": "Do cross terms change the sum of squares?",
+                "scope": "Fixed nonnegative integers", "knowledgeScope": scope, "hypotheses": [
+                    {"id": "separate", "mechanism": "Independent squares", "conditions": "Keep the summands separate", "falsifier": "Cross terms appear"},
+                    {"id": "pooled", "mechanism": "Square the aggregate", "conditions": "Discard summand identities", "falsifier": "Totals differ"}]})
+        return participant(project, "science_experiment", {"id": name, "question": question, "task": name, "mode": "investigation",
+            "mechanism": "Squaring a sum can add cross terms", "math": "Expand the square and compare exact integer totals",
+            "intervention": "Compare separate squares with the pooled shortcut", "stop": "One exact check per frozen vector",
+            "controls": {"positive": "(1,2) detects a cross term", "negative": "(0,2) has no cross term"},
+            "outcomes": ["agree", "differ"], "predictions": {"separate": ["differ"], "pooled": ["agree"]},
+            "upper": budget, "evidence": list(refs)})
+
+    def complete(project, protocol, values, method, refs=()):
+        name = protocol["experiment"]
+        claim = participant(project, "claim", {"task": name, "expected": 1})
+        observed = {"values": list(values), "method": method, "total": sum(n * n for n in values),
+                    "pooled": sum(values) ** 2}
+        participant(project, "finish", {"task": name, "fence": claim["fence"], "result": json.dumps(observed, sort_keys=True)})
+        saved = participant(project, "deliverable", {"task": name})
+        assert saved["independently_accepted"] is False
+        actual = json.loads(saved["result"])
+        # The reviewer uses repeated addition and hand-calculated control totals.
+        pooled = sum(values)
+        assert actual == {"values": list(values), "method": method,
+                          "total": sum(sum(n for _ in range(n)) for n in values), "pooled": sum(pooled for _ in range(pooled))}, actual
+        assert actual["total"] != actual["pooled"]
+        assert (sum(n * n for n in (1, 2)), sum((1, 2)) ** 2) == (5, 9)
+        assert (sum(n * n for n in (0, 2)), sum((0, 2)) ** 2) == (4, 4)
+        note = f"Repeated addition gives {actual['total']}; the pooled result is {actual['pooled']}. Controls give 5/9 and 4/4."
+        review = {"protocol": protocol["protocol"], "outcome": "differ", "note": note, "evidence": list(refs),
+                  "checks": {axis: {"passed": True, "observation": note, "witness": "deliverable"} for axis in
+                             ("code", "math", "mechanism", "fairness", "statistics", "conclusion")}}
+        proof = project / f"{name}-review.json"
+        proof.write_text(json.dumps(review), encoding="ascii")
+        task_cli(project, "attest", name, "acceptance", proof.name)
+        assert participant(project, "deliverable", {"task": name})["independently_accepted"] is True
+        return {"task": name, "revision": 1, "completion_event": find_event(project, name, "research_task_finish"),
+                "review_event": find_event(project, name, "gate_attested"), "protocol": protocol["protocol"], "value": actual["total"]}
+
+    if receive is None:
+        def receive(_phase, calls):
+            return [participant(receiver, operation, {k: v for k, v in data.items() if k != "reserve"})
+                    for _, operation, data in calls]
+
+    participant(donor, "join", {})
+    joined = participant(receiver, "join", {})
+    bank = task_cli(donor, "knowledge-enroll", donor.name, "--initialize")
+    assert task_cli(receiver, "knowledge-enroll", receiver.name)["collection"] == bank["collection"]
+    initial = asset(donor, "rpg", "propose", {"id": rule_id, "expected": 0, "scope": "project", "level": "HARD",
+        "title": "Expose integer cross terms", "summary": "Use matched integer controls", "body": "Retain each input and compare exact outputs."})
+
+    def approve(row):
+        return asset(donor, "rpg", "approve", {"id": rule_id, "expected": row["head"], "version": row["version"],
+                     "reason": "Operator checked both controls against exact integer arithmetic."})
+
+    old = approve(initial)
+    proposal = asset(donor, "rpg", "revise", {"id": rule_id, "expected": old["head"],
+                     "changes": {"summary": "Check both matched and unmatched integer controls"}})
+    active = approve(proposal)
+    assert (old["version"], active["version"]) == (2, 4)
+    participant(donor, "define", {"tasks": [{"id": source_task, "work": "Compare separate and pooled squares on [1,2,4]."}]})
+    frozen = declaration(donor, source_task)
+    assert [rule_id, 4] in frozen["rpg"]["versions"] and [rule_id, 2] not in frozen["rpg"]["versions"], frozen
+    source = complete(donor, frozen, (1, 2, 4), "separate-squares")
+    assert source["value"] == 21
+
+    maintenance = asset(donor, "common", "maintenance_catch_up", {}, agent=True)
+    assert maintenance["cursor"] >= source["review_event"]
+    pending = asset(donor, "common", "maintenance", {}, agent=True)["items"]
+    [draft_event] = [row for row in pending if row["event"] == source["completion_event"]]
+    draft = asset(donor, "rkg", "get", {"id": draft_event["draft"], "version": 1}, agent=True)
+    assert (draft["visibility"], draft["status"], draft["validation"]) == ("private", "draft", "unverified"), draft
+    assert source["protocol"] in draft["body"] and f"#{source['completion_event']}" in draft["body"]
+    assert "unavailable" in asset(receiver, "rkg", "get", {"id": draft["id"], "version": 1}, expected=2)
+    review_source = {"kind": "review", "id": source_task, "version": 1, "gate": "acceptance", "review": source["review_event"]}
+    proof = asset(donor, "rkg", "evidence:append", {"expected": 0, "source": review_source}, key="retain-source-review", agent=True)
+    witness = asset(donor, "rkg", "evidence:open", {"id": proof["id"], "version": proof["version"]}, agent=True)
+    assert witness["verification"]["review"] == "accepted"
+    assert all(witness["source"][field] == value for field, value in review_source.items())
+    revised = asset(donor, "rkg", "revise", {"id": draft["id"], "expected": 1, "body": "With [1,2,4], totals were 21 and 49.",
+                    "applicability": "Nonnegative integer vectors. A single nonzero term gives equality.",
+                    "evidence": [[proof["id"], proof["version"]]], "reason": "Bind the independently witnessed review."},
+                    key="revise-accepted-integer-record", agent=True)
+    rkg = {"id": revised["id"], "version": revised["version"]}
+    release_data = {"id": item, "expected": 0, "kind": "finding", "task": source_task, "rkg": rkg,
+                    "title": "Separate squares and cross terms", "statement": "Compute each square before summing.",
+                    "conditions": "Nonnegative integers with at least two nonzero terms",
+                    "falsifier": "Equal totals with two positive terms. Boundary control (0,2) gives 4 in both arms.", "audience": [receiver.name],
+                    "application": {"topics": scope["topics"], "requires": scope["facts"]}}
+    assert "current independently approved revision" in task_cli(donor, "knowledge-publish", request=release_data, expected=2)
+    checked = asset(donor, "rkg", "review", {"id": rkg["id"], "expected": rkg["version"], "decision": "approve",
+                    "reason": "Independent recomputation agrees with both totals and scope."})
+    [graph_review] = checked["reviews"]
+    assert (checked["version"], checked["validation"], graph_review["version"]) == (2, "verified", 2), checked
+    released = task_cli(donor, "knowledge-publish", request=release_data)
+    exact = {"id": released["id"], "version": released["version"]}
+    assert released["audience"] == sorted([donor.name, receiver.name])
+    # The recipient question declares its actual applicability conditions before making any binding.
+    participant(receiver, "science_question", {"id": "transfer-scope", "question": "Is the prior integer contrast applicable?",
+        "scope": "Fresh nonnegative vector [2,3,5]", "knowledgeScope": scope, "hypotheses": [
+            {"id": "separate", "mechanism": "Compute independent squares", "conditions": "Sum the squares", "falsifier": "Cross terms remain"},
+            {"id": "pooled", "mechanism": "Square a pooled total", "conditions": "All terms are retained", "falsifier": "Different exact totals"}]})
+    view = {"question": "transfer-scope", "mode": "investigation", "remaining": budget}
+    report, search, opened = receive("open", [("research_lookup", "discovery", view),
+        ("research_lookup", "knowledge_search", {"query": "separate squares"}),
+        ("research_lookup", "knowledge_open", {**exact, "reserve": 9000})])
+    assert (report["status"], report["knowledge_status"]) == ("no_visible_experiments", "catalog"), report
+    [match] = report["knowledge_matches"]
+    [hit] = search["matches"]
+    for card in (match, hit, opened):
+        assert (card["id"], card["version"], card["digest"], card["project"], card["collection"], card["provenance"]) == (
+            item, exact["version"], released["digest"], donor.name, bank["collection"], "reviewed_rkg"), card
+    assert match["unconfirmed"] == match["excluded_by"] == []
+    assert opened["conditions"] == release_data["conditions"] and opened["falsifier"] == release_data["falsifier"]
+    assert rkg["id"] not in json.dumps(opened) and "rkg" not in opened and "source" not in opened
+    assert set(opened["application"]["requires"]) <= set(report["knowledgeScope"]["facts"])
+    assert opened["statement"] == "Compute each square before summing."
+    target = {"id": target_task, "work": f"Apply {item}@{opened['version']} to [2,3,5]. {opened['statement']}", "evidence": [[local, 1]]}
+
+    linked, defined = receive("act", [("research_project", "knowledge_link", {**exact, "local": local, "expected": 0}),
+                                       ("research_project", "define", {"tasks": [target]})])
+    assert linked["source"] == [item, 1, released["digest"]] and defined["registered"] == [target_task], (linked, defined)
+    receiver_events = events(receiver)
+    [link_event] = [row for row in receiver_events if row["name"] == "knowledge_linked" and row["data"]["evidence"] == local]
+    registered, first = [row for row in receiver_events if row["seq"] > link_event["seq"] and row["task"] == target_task]
+    assert registered["name"] == "registered", registered
+    assert (first["name"], first["task"], first["data"]["actor"], first["data"]["evidence"]) == (
+        "research_task_defined", target_task, joined["actor"], [[local, 1]]), first
+    target_protocol = declaration(receiver, target_task, [[local, 1]], question=view["question"])
+    downstream = complete(receiver, target_protocol, (2, 3, 5), "separate-squares", [[local, 1]])
+    assert downstream["value"] == 38
+    participant(receiver, "define", {"tasks": [{"id": next_task, "work": "Recheck using the accepted source-dependent result.",
+                "deps": [{"task": target_task, "require": "acceptance"}]}]})
+    assert participant(receiver, "deliverable", {"task": target_task})["independently_accepted"] is True
+    task_cli(donor, "revoke", source_task, "acceptance")
+    assert asset(donor, "rkg", "get", rkg)["validation"] == "unavailable"
+    assert "source is no longer valid" in participant(receiver, "knowledge_open", exact, expected=2)
+    after_withdrawal = participant(receiver, "discovery", view)
+    assert after_withdrawal["knowledge_matches"] == []
+    [withdrawn] = after_withdrawal["experiments"]
+    assert withdrawn["result"]["state"] == "invalid_evidence" and "source is no longer valid" in withdrawn["ledger_blocker"]
+    before_refusal = events(receiver)
+    rejected = participant(receiver, "claim", {"task": next_task, "expected": 1}, expected=2)
+    assert "source is no longer valid" in rejected, rejected
+    rejected = task_cli(receiver, "attest", target_task, "acceptance", f"{target_task}-review.json", expected=2)
+    assert "execution evidence changed" in rejected, rejected
+    assert events(receiver) == before_refusal
+    withdrawal = task_cli(donor, "knowledge-withdraw", item, "1", "Withdraw the source scope after the review was revoked")
+    assert withdrawal == {"id": item, "version": 2, "withdrawn": True}, withdrawal
+    return {"rule": [rule_id, active["version"]], "frozen_authority": frozen["rpg"], "source": source,
+            "private_draft": [draft["id"], 1], "reviewed_rkg": rkg, "review_evidence": [proof["id"], proof["version"]],
+            "collection": bank["collection"], "release": released, "pin": linked, "recipient_actor": joined["actor"],
+            "task_registration_event": registered["seq"],
+            "link_event": link_event["seq"], "first_recipient_action": first["seq"], "downstream": downstream,
+            "source_revocation": find_event(donor, source_task, "gate_revoked"), "withdrawal": withdrawal, "downstream_gate_blocked": True}
+
+
+def verify_reviewed_chain(directory):
+    runtime = ROOT / "assets/agent/research-ultra"
+    donor, receiver = directory / "integer-donor", directory / "integer-receiver"
+    registry, catalog, bank = (directory / name for name in ("collaboration.sqlite", "research-assets.sqlite", "knowledge.sqlite"))
+    env = {**os.environ, "OMP_RU_NETWORK_DB": str(registry), "OMP_RU_ASSETS_NETWORK": str(registry),
+           "OMP_RU_ASSETS_DB": str(catalog), "OMP_RU_KNOWLEDGE_DB": str(bank), "PYTHONIOENCODING": "utf-8"}
+    origins = {}
+
+    def invoke(project, service, args, payload=None, expected=0):
+        done = subprocess.run([sys.executable, "-B", str(runtime / f"{service}.py"), *args], cwd=project, env=env,
+                              input=json.dumps(payload) if payload is not None else "", capture_output=True, encoding="utf-8", timeout=8)
+        assert done.returncode == expected, (args, done.stdout, done.stderr)
+        return done.stderr if expected else json.loads(done.stdout)
+
+    def task_cli(project, *args, request=None, expected=0):
+        if request is not None:
+            path = project / "task-command.json"
+            path.write_text(json.dumps(request), encoding="ascii")
+            args = (*args, str(path))
+        return invoke(project, "tasks", args, expected=expected)
+
+    def participant(project, operation, data, expected=0):
+        return invoke(project, "tasks", ("collaborate",), {"origin": origins[project], "action": operation, "data": data}, expected)
+
+    def asset(project, domain, operation, data=None, *, agent=False, key=None, expected=0):
+        args = ("--db", str(catalog), "--network", str(registry), "--project", str(project))
+        if agent:
+            request = {"origin": origins[project], "domain": domain, "operation": operation, "data": data or {}}
+            if key is not None:
+                request["key"] = key
+            return invoke(project, "research_assets", (*args, "native"), request, expected)
+        if domain == "prepare":
+            return invoke(project, "research_assets", (*args, domain))
+        path = project / "asset-command.json"
+        path.write_text(json.dumps(data or {}), encoding="ascii")
+        return invoke(project, "research_assets", (*args, domain, operation, str(path)), expected=expected)
+
+    for project in (donor, receiver):
+        project.mkdir()
+        origins[project] = {"session": project.name, "root": project.name, "native": "Main", "role": "main", "depth": 0}
+        network_args = ("--db", str(registry), "--project", str(project))
+        invoke(project, "research_network", (*network_args, "enroll", project.name))
+        invoke(project, "research_network", (*network_args, "actor"),
+               {"origin": origins[project], "action": "touch", "data": {}})
+    asset(donor, "prepare", None)
+    return {**reviewed_chain(donor, receiver, task_cli=task_cli, participant=participant, asset=asset), "provider_requests": 0}
+
+
 def verify(directory):
     sys.path.insert(0, str(ROOT / "assets/agent/research-ultra"))
     import research_knowledge
@@ -132,7 +354,7 @@ def verify(directory):
             store.submit({"schema": 1, "limits": limits, "tasks": [{"id": "registered"}]})
             with store.tx():
                 Project(store, setup=True)
-            research_knowledge.Knowledge(store).enroll(name)
+            research_knowledge.Knowledge(store).enroll(name, initialize=folder == donor)
     source = donor / "regraded.json"
     source.write_text(json_text(expected), encoding="ascii")
     with Store(donor) as store:
@@ -234,4 +456,7 @@ if __name__ == "__main__":
         workload(sys.argv[2])
     else:
         with TemporaryDirectory(prefix="ru-skb-science-") as temp:
-            verify(Path(temp).resolve())
+            runner = verify_reviewed_chain if sys.argv[1:] == ["--reviewed-chain"] else verify
+            report = runner(Path(temp).resolve())
+            if report is not None:
+                print(json.dumps(report, indent=2))

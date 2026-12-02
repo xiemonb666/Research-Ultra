@@ -6,7 +6,7 @@
 
 在接收方 OMP 会话输入 `/network-access` 查看会话 ID。在另一项目的会话输入 `/network-access <会话ID> discover,message` 发起请求。省略权限时申请 `discover,message`。也可用 `research_network access_request {session,scopes,key}` 发起。
 
-接收会话会弹出发起项目、会话和待授予的权限。按 `Y` 或 Enter 同意，按 `N` 或 Esc 拒绝。弹窗显示后 30 秒没有选择就自动同意。关闭接收会话会停止倒计时，恢复同一会话时待处理请求会再次弹出。用 `/network-access status <请求ID>` 查看结果。
+接收会话会弹出发起项目、会话和待授予的权限。按 `Y` 或 Enter 明确同意，按 `N` 或 Esc 拒绝。无人操作的请求保持待审。用 `/network-access status <请求ID>` 查看结果。用 `network inspect` 核对历史静默同意记录及当前授权。
 
 批准会为两个项目增加弹窗中列出的权限。`discover` 用于发现对方会话，`message` 用于通信，`delegation` 用于委托，`team` 用于组队，`knowledge` 用于引用已发布且符合受众条件的知识，`impact` 用于查看对方的科研影响。`network enroll <project-id>` 可为项目命名，`network inspect` 可查看权限，操作者可用 `network revoke <项目A> <项目B>` 撤回。单工作站同一 OS 用户是信任边界。原件、会话 Prompt、模型密钥和评估材料保留在各自的权威来源。
 
@@ -18,6 +18,12 @@
 
 直接向 Agent 说「找 LVCN 的 Agent 帮我复核这个对照」。模型用 `research_network contact {project,text,key}` 按登记名或项目目录名定位最近活跃的主会话。简称必须唯一。按项目名联系需要 `discover` 与 `message` 两项权限。目标会话只对缺少的权限弹出确认。两项权限齐备后，系统向同一会话投递问题并返回接收方标识，Agent 可以等待回复。目标项目需要至少有一个已启动并可联系的主会话。
 
+操作者可在目标项目中运行 `network session-grant <来源项目ID> --scope session_start`，允许来源 Agent 从登记目录新建原生会话。恢复权由 `--scope session_resume` 单独授予。`network session-revoke` 撤销相同方向及范围的授权。
+
+Agent 用 `start_session {project,key,delegation?}` 新建目标会话，或用 `resume_session {project,session,branch,key}` 准备恢复确切分支。委托附带来源任务修订、可执行叶节点和 `resources` 上限。资源字段采用任务计划中的单位，并声明 `agent` 配额。用 `session_status {receipt}` 回查原回执。在 Network 页选中就绪记录按 `z`，打开经过会话、分支、项目目录和租约检查的目标。
+
+自动核对未完成时，目标项目的操作者可运行 `network session-recover <回执ID>` 核对原 journal 并结算旧回执。接收项目按本地任务的精确版本登记委托、交付和独立验收。获权的来源计划会显示同一委托的当前结果。
+
 `profile` 公布经过筛选的研究标签、问题和协助能力，`match` 按双方权限和具体问题返回可能的同伴。用户登记的项目通过 `discover` 查看授权的会话与角色。直接投递指定 Agent，复用同一意图键可以安全重试。`inbox` 打开精确 ID，`replyTo` 保留显式回复链，`ack` 独立记录处理确认。团队成员的正文与证据权限仍逐一检查。
 
 主 Agent、`research-collaborator` 和 `research-challenger` 可从各自的 OMP 会话使用 `research_network`。子 Agent 的直接收件人身份独立于其父会话，须在获权范围内用精确地址投递。密封评估使用独立工具范围。
@@ -26,11 +32,15 @@
 
 委托方提交问题、必要上下文、交付物与验收条件。接收方可以接受、拒绝、延期、要求补证、部分协助或转交。接收项目在自己的 Todo 定义任务，绑定确切版本后在本地认领和交付。跨项目依赖引用较早登记的委托及其当前独立验收。本地任务绑定冻结版本，提交前核对证据与依赖当前性。
 
+加入来源项目后，`research_network send` 可附 `goal:{id,revision}` 分享目标，`request` 用同一字段发起目标委托。接收者打开确切的消息或委托 ID 后，可以看到来源、目标标题、判据和冻结版本。发起新投递须使用目标的当前版本。委托沿接收方的接受、绑定、交付和独立验收流程推进。
+
 在线会话在下一研究边界读取提示，已进入 `wait` 的会话等待定向提交事件。关闭的会话重新打开同一会话 ID 时从持久收件和待处理委托恢复。文件通知只控制何时重新查 SQLite。收件原文、确认、等待返回、后续操作与独立验收分别可查。普通通知使用现有会话活动，不调度后台模型。
 
 接收方可在项目主终端使用 `/network-wake on`，使之后到达的定向委托在安全边界唤醒准确的本地会话。`status` 查看接收状态和最近的续办记录，`off` 暂停，`resume <委托ID>` 处理一条指定委托。普通信件保持持久投递。跨终端观察到的状态不证明会话仍在线。
 
 干净退出并留有确切会话来源后，从接收项目执行 `research_ultra.py network resume --session <会话ID> --request <委托ID> --max-cost <美元> --max-time <秒>`。每次命令授权一个有界、独立的原生接收器处理已发布的委托。回复沿原线程提交，原 journal 保持由原会话持有。线上和离线共用委托、任务及检查点的续办记录。
+
+接收器仍有 runtime 记录时，恢复要求原生租约已释放，并且 journal 末尾有指向已保存分支叶的 `session_exit`。仅有退出准备记录时，恢复不会预留或启动工作进程。
 
 ## 贡献记录
 

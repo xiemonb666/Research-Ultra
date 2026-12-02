@@ -83,8 +83,7 @@ test("focus includes deep scoped work and exact dependency links without merging
 	expect(panel.rows.find(row => row.id.startsWith("dependency:study:previous-control"))).toMatchObject({ parent: "task:study", task: "previous-control" });
 	expect(plan.historyCount).toBe(2);
 	expect(panel.rows.find(row => row.id === "task:study")?.label).toContain(title);
-	expect(plan.done).toBe(3);
-	expect(plan.total).toBe(8);
+	expect(plan).toMatchObject({ done: 1, delivered: 1, blocked: 1, cancelled: 1, total: 8 });
 	expect(parseBranchPlan({ root: "project", placements: [{ task: "trace" }, { task: "trace" }] })).toBeUndefined();
 });
 
@@ -144,6 +143,10 @@ test("review revocation and stale upstream evidence refresh the whole branch", (
 	const rows = planBrowser(plan, "delivered", [], [], name => name).rows;
 	expect(rows.find(row => row.id === "task:delivered")?.label).toStartWith("!");
 	expect(rows.find(row => row.id === "task:approved")?.label).toStartWith("◫");
+	const compact = planHud(plan, 120, 14, false, false, {
+		measure: Bun.stringWidth, truncate: (value, width) => value.slice(0, width), wrap: value => [value],
+	}, name => name);
+	expect(compact[0]?.text).toContain("0/8 verified · 1 awaiting review");
 });
 
 test("legacy claims, gate blockers and review marks remain distinct", () => {
@@ -215,7 +218,7 @@ test("auto display and append resolve the same owned plan even when the ledger d
 	for (const text of ["default-item", "foreign-claim", "background-job", "Branch-only checklist"]) expect(hud).not.toContain(text);
 	const rows = planBrowser(display, undefined, [], [], name => name).rows;
 	expect(rows.find(row => row.id === "background")?.parent).toBe("history");
-	expect(rows.find(row => row.id === "legacy-checklist")?.label).toBe("Legacy local checklist (this branch only)");
+	expect(rows.find(row => row.id === "legacy-checklist")?.label).toBe("Private checklist (this branch only)");
 });
 
 test("switching plan roots retains exact explicit bindings without enrolling the old branch", () => {
@@ -229,6 +232,72 @@ test("switching plan roots retains exact explicit bindings without enrolling the
 	const again = unifiedPlan([], view, "session", withTodoRoot(other, "plan-a"));
 	expect(again.stages.map(row => row.id)).toEqual(["task:plan-a", "linked:Verification"]);
 	expect(parseBranchPlan(other)?.placements).toEqual([{ task: "reference", phase: "Verification", plan: "plan-a" }]);
+});
+
+test("a delegated scope is visible to its exact main session separately from its executor", () => {
+	const snapshot = publication([
+		task("plan", 1, { group: true, creator_root: "session-a" }),
+		task("delegated", 2, { group: true, parent: "plan", scope_assignee: studyAgent }),
+		task("inner", 3, { group: true, parent: "delegated" }),
+		task("leaf", 4, { parent: "inner", state: "claimed", owner: traceAgent }),
+		task("outside", 5, { parent: "plan" }),
+	]);
+	snapshot.collaboration = { members: [
+		{ id: traceAgent, native: "main", role: "main", parent: null, depth: 0, root: "session-a", session: "session-a" },
+		{ id: studyAgent, native: "main", role: "main", parent: null, depth: 0, root: "session-b", session: "session-b" },
+	], assignments: [], evidence: [], checkpoints: [] };
+	const view = todoView(snapshot)!;
+	expect(selectTodoRoot(view, "session-a", EMPTY_PLAN)).toBe("plan");
+	expect(selectTodoRoot(view, "session-b", EMPTY_PLAN)).toBe("delegated");
+	expect(view.nodes.get("leaf")).toMatchObject({ scopeRoot: "delegated", scopeOwner: { id: studyAgent }, owner: { id: traceAgent } });
+	expect(view.nodes.get("outside")?.scopeOwner).toBeUndefined();
+	const plan = unifiedPlan([], view, "session-b", EMPTY_PLAN);
+	const rows = planBrowser(plan, "leaf", [], [], name => name).rows;
+	expect(rows.find(row => row.id === "task:leaf")?.detail?.[0]?.rows.some(row => row.text.includes(`Scope owner: main [${studyAgent}]`))).toBe(true);
+	expect(plan).toMatchObject({ root: "delegated", done: 0, total: 1 });
+});
+
+test("Mine and This session retain matching leaves with their ancestors in persistent sibling order", () => {
+	const child = "c".repeat(24);
+	const snapshot = publication([
+		task("whole", 1, { group: true, creator: traceAgent }),
+		task("foreign", 2, { parent: "whole", scope_assignee: studyAgent, group: true }),
+		task("old", 3, { parent: "foreign", owner: child, state: "claimed" }),
+		task("next", 4, { parent: "foreign", position: 1 }),
+		task("only-mine", 5, { parent: "whole", creator: traceAgent }),
+	]);
+	snapshot.collaboration = { members: [
+		{ id: traceAgent, native: "Main", role: "main", parent: null, depth: 0, root: "a", session: "a" },
+		{ id: studyAgent, native: "Main", role: "main", parent: null, depth: 0, root: "b", session: "b" },
+		{ id: child, native: "Child", role: "research-challenger", parent: traceAgent, depth: 1, root: "a", session: "child" },
+	], assignments: [], evidence: [], checkpoints: [] };
+	const tasks = (focus: "mine" | "session" | "whole", session = "a", actor = traceAgent) => {
+		const branch = parseBranchPlan(JSON.parse(JSON.stringify({ root: "whole", focus, placements: [] })))!;
+		const plan = unifiedPlan([], todoView(snapshot), session, branch, actor);
+		const rows = planBrowser(plan, undefined, [], [], name => name).rows;
+		return rows.flatMap(row => row.task ? [row.task] : []);
+	};
+	expect(tasks("whole")).toEqual(["whole", "foreign", "next", "old", "only-mine"]);
+	expect(tasks("mine")).toEqual(["whole", "only-mine"]);
+	expect(tasks("session")).toEqual(["whole", "foreign", "old", "only-mine"]);
+	expect(tasks("mine", "b", studyAgent)).toEqual(["foreign", "next", "old"]);
+	const source = todoView(publication([task("z", 1, { definition_seq: 10 }), task("a", 1, { definition_seq: 11 })]));
+	expect(source?.order).toEqual(["z", "a"]);
+});
+
+test("one exact next action favors ready work, then review, then a concrete blocker", () => {
+	const ready = task("ready", 3, { parent: "plan", revision: 2, todo: { criterion: "Repeat the control", evidence: [["control", 7]], role: studyAgent } });
+	const projection = (entry: typeof ready) => unifiedPlan([], todoView(publication([
+		task("plan", 1, { group: true }),
+		task("running", 2, { parent: "plan", state: "claimed", owner: traceAgent, revision: 1,
+			todo: { criterion: null, evidence: [], role: traceAgent } }), entry,
+	])), "session", { root: "plan", placements: [] }).nextAction;
+	const action = { task: "ready", revision: 2, criterion: "Repeat the control", evidence: [["control", 7]], blocker: null,
+		source: { tool: "research_lookup", operation: "board", data: { task: "ready", revision: 2 } } };
+	expect(projection(ready)).toEqual({ ...action, action: "claim", role: studyAgent });
+	expect(projection({ ...ready, state: "succeeded", review: "awaiting_review" })).toEqual({ ...action, action: "review", role: "independent reviewer" });
+	expect(projection({ ...ready, state: "invalid_evidence", blocked: "evidence retired", todo: { ...ready.todo!, evidence: null } }))
+		.toEqual({ ...action, action: "unblock", role: studyAgent, blocker: "evidence retired", evidence: null });
 });
 
 test("a shared ID and local checklist item with the same selector require an explicit source", () => {

@@ -61,6 +61,28 @@ class NetworkContracts(unittest.TestCase):
                           context="The reference is exact integer arithmetic.", deliverable="One counterexample",
                           acceptance="Independent rational recalculation", deps=list(deps))["request"]
 
+    def shareable_goal(self):
+        created = self.command("alpha", "tasks.py", ("goal", "create"), {
+            "id": "quality", "key": "new-goal", "title": "Validation accuracy", "target": "0.900",
+            "protocol": {"metric": "accuracy", "cohort": "a" * 64, "artifact": "private-validation.json"},
+            "nextAction": "Private validation plan",
+        })
+        ref = {"id": created["id"], "revision": created["revision"]}
+        shared = self.local("alpha", "goal", **ref, share=True)
+        self.assertEqual(set(shared), {"id", "revision", "title", "criterion"})
+        self.assertEqual((shared["id"], shared["revision"], shared["title"]), ("quality", 1, "Validation accuracy"))
+        self.assertIsInstance(shared["criterion"], str)
+        self.assertTrue(shared["criterion"])
+        self.assertNotIn("private", json.dumps(shared).lower())
+        return ref, shared
+
+    def revise_shared_goal(self, goal):
+        result = self.command("alpha", "tasks.py", ("goal", "patch"), {
+            "id": goal["id"], "expected": goal["revision"], "key": "revise-goal",
+            "changes": {"title": "Revised validation accuracy"},
+        })
+        return result["revision"]
+
     def wake(self, name, runtime, action, *, status=0, **data):
         return self.network(name, "continuation-native", raw={"origin": self.origins[name], "action": action,
                             "data": {"runtime": runtime, **data}}, status=status)
@@ -196,6 +218,52 @@ class NetworkContracts(unittest.TestCase):
             self.assertEqual(service.finish_worker(withdrawn, answer="Cannot be released.")["status"], "unconfirmed")
             self.assertEqual(network.db.execute("SELECT COUNT(*) FROM messages").fetchone()[0], 1)
 
+    def test_exit_preparation_and_released_lease_do_not_dispatch_without_native_exit_record(self):
+        with patch.object(sys, "path", [str(CORE), *sys.path]):
+            import research_continuation as continuation
+            from research_network import Network
+            from task_protocol import TaskError
+        profile = self.root / "profile"
+        journal = profile / "sessions" / "beta.jsonl"
+        journal.parent.mkdir(parents=True)
+        prefix = [{"type": "session", "version": 3, "id": "beta", "cwd": str(self.projects["beta"])},
+                  {"type": "message", "id": "branch"}]
+        runtime = uuid4().hex
+        source = {"leaf": "branch", "journal": str(journal), "model": "pixel/fixture", "effort": "max"}
+        self.wake("beta", runtime, "attach", source=source)
+        self.wake("beta", runtime, "prepare_exit", source=source)
+        request = self.delegate("alpha", "beta", "exit-prepared-only")
+        with (Network(self.bank, self.projects["beta"], self.knowledge) as network,
+              patch.object(continuation, "launch_environment", return_value=(["fixture-omp"], {}, profile)),
+              patch.object(continuation, "lease_report", return_value={"held": [], "unknown": []}) as lease,
+              patch.object(continuation, "bounded_worker") as dispatch):
+            service = continuation.Continuations(network)
+            before = dict(service.policy(self.peers["beta"]))
+            self.assertTrue(before["runtime"] and json.loads(before["source"])["exitPrepared"])
+            ordinary = "\n".join(json.dumps(row) for row in prefix) + "\n"
+            for tail in ({}, {"type": "custom", "customType": "session_exit", "id": "exit", "parentId": "other"},
+                         {"type": "custom", "customType": "session_exit", "parentId": "branch"}):
+                with self.subTest(tail=tail):
+                    journal.write_text(ordinary + (json.dumps(tail) + "\n" if tail else ""), encoding="utf-8")
+                    with self.assertRaisesRegex(TaskError, "exact native session_exit record is required"):
+                        continuation.resume(network, "beta", request, "1", 10)
+            self.assertEqual(lease.call_count, 3)
+
+            def release_after_replacing_journal(*_):
+                if lease.call_count == 5:
+                    journal.write_text(ordinary, encoding="utf-8")
+                return {"held": [], "unknown": []}
+
+            marker = {"type": "custom", "customType": "session_exit", "id": "exit", "parentId": "branch"}
+            journal.write_text(ordinary + json.dumps(marker) + "\n", encoding="utf-8")
+            lease.side_effect = release_after_replacing_journal
+            with self.assertRaisesRegex(TaskError, "exact native session_exit record is required"):
+                continuation.resume(network, "beta", request, "1", 10)
+            self.assertEqual(lease.call_count, 5)
+            dispatch.assert_not_called()
+            self.assertEqual(dict(service.policy(self.peers["beta"])), before)
+            self.assertEqual(network.db.execute("SELECT COUNT(*) FROM receiver_runs").fetchone()[0], 0)
+
     @unittest.skipUnless(os.name == "nt" and os.environ.get("OMP_RU_VERIFY_CONTINUATION") == "1", "opt-in native loopback fixture")
     def test_native_receiver_wakes_once_and_detached_transport_is_bounded(self):
         from threading import Event
@@ -262,8 +330,19 @@ class NetworkContracts(unittest.TestCase):
                 self.assertFalse(any("The second coalesced comparison" in raw for raw in sent))
                 self.assertTrue(recorded_answer(install, session, "Fixture acknowledged."))
                 slash(receiver, "/exit")
+                receiver.reader.join(timeout=8)
+                self.assertFalse(receiver.reader.is_alive(), "the native receiver did not exit")
+                [saved] = db_rows(bank, "SELECT runtime,source FROM receiver_policy WHERE actor=?", (target,))
+                saved_source = json.loads(saved["source"])
+                self.assertTrue(saved["runtime"] is None or saved_source.get("exitPrepared") is True, saved_source)
+                self.assertEqual(Path(saved_source["journal"]), root_journal(install, session))
+                self.assertTrue(saved_source["leaf"])
             journal = root_journal(install, session)
             original = sha256(journal.read_bytes()).hexdigest()
+            journal_entries = [json.loads(line) for line in journal.read_bytes().splitlines()]
+            tip = journal_entries[-1]
+            if tip.get("activeLeafId", tip.get("id")) != saved_source["leaf"]:
+                self.assertEqual((tip["type"], tip["customType"], tip["parentId"]), ("custom", "session_exit", saved_source["leaf"]))
 
             def resume_native(request, cost="1"):
                 return install.command("network", "resume", "--session", session, "--request", str(request), "--max-cost", cost,
@@ -314,8 +393,8 @@ class NetworkContracts(unittest.TestCase):
         policy = assets("alpha", "rpg", "effective")["pins"]
         self.assertEqual(policy, [[draft["id"], 2]])
         self.assertEqual(assets("beta", "rpg", "effective")["pins"], [])
-        for project in ("alpha", "beta"):
-            self.command(project, "tasks.py", ("knowledge-enroll", project))
+        self.command("alpha", "tasks.py", ("knowledge-enroll", "alpha", "--initialize"))
+        self.command("beta", "tasks.py", ("knowledge-enroll", "beta"))
         data = b"The paired observation is 193 mm.\n"
         (original / "source.txt").write_bytes(data)
         digest = sha256(data).hexdigest()
@@ -424,13 +503,169 @@ class NetworkContracts(unittest.TestCase):
         discover = self.actor("unrelated", "access_request", session="alpha", scopes=["discover"], key="discover")["request"]
         message = self.actor("unrelated", "access_request", session="alpha", scopes=["message"], key="message")["request"]
         self.assertEqual(decide("alpha", discover, "yes")["state"], "approved")
-        self.assertEqual(decide("alpha", message, "timeout")["state"], "approved")
+        self.assertEqual(decide("alpha", message, "timeout")["state"], "pending")
+        self.assertEqual(self.network("unrelated", "inspect")["grants"][0]["scopes"], ["discover"])
+        self.assertEqual(self.actor("unrelated", "access_status", request=message)["state"], "pending")
+        self.assertEqual(decide("alpha", message, "yes")["state"], "approved")
         [grant] = self.network("unrelated", "inspect")["grants"]
         self.assertEqual(grant["scopes"], ["discover", "message"])
         stale = self.actor("unrelated", "access_request", session="alpha", scopes=["impact"], key="revoked")["request"]
         self.network("alpha", "revoke", "alpha", "unrelated")
-        self.assertEqual(decide("alpha", stale, "timeout")["state"], "stale")
+        self.assertEqual(decide("alpha", stale, "timeout")["state"], "pending")
+        self.assertEqual(decide("alpha", stale, "yes")["state"], "stale")
         self.assertIn("message scope", self.actor("unrelated", "send", status=2, to=self.peers["alpha"], key="still-blocked", text="Blocked"))
+
+    def test_historical_implicit_grants_are_audited_without_rewriting_authorization(self):
+        self.network("alpha", "grant", "alpha", "unrelated", "--scopes", "discover")
+        request = self.actor("unrelated", "access_request", session="alpha", scopes=["message"], key="legacy-timeout")["request"]
+        with closing(sqlite3.connect(self.bank)) as db, db:
+            for trigger in ("network_explicit_access_decision", "network_complete_goal_read", "network_complete_goal_ack"):
+                db.execute(f"DROP TRIGGER {trigger}")
+            (original,) = db.execute("SELECT since FROM grants WHERE a='alpha' AND b='unrelated'").fetchone()
+            implicit = db.execute("INSERT INTO events(at,kind,actor,subject,data) VALUES(1,'grant_changed',?,?,?)",
+                                  (self.peers["alpha"], request, '{"projects":["alpha","unrelated"],"scopes":["discover","message"]}')).lastrowid
+            db.execute("UPDATE grants SET scopes='[\"discover\",\"message\"]',since=? WHERE a='alpha' AND b='unrelated'", (implicit,))
+            db.execute("UPDATE grant_epochs SET rev=?,epochs=? WHERE a='alpha' AND b='unrelated'",
+                       (implicit, json.dumps({"discover": original, "message": implicit})))
+            decision = db.execute("INSERT INTO events(at,kind,actor,subject,data) VALUES(1,'access_decided',?,?,?)",
+                                  (self.peers["alpha"], request, '{"answer":"timeout","state":"approved"}')).lastrowid
+            db.execute("UPDATE access_requests SET state='approved',decision=? WHERE id=?", (decision, request))
+        self.network("unrelated", "inspect")
+        self.actor("unrelated", "discover")
+        with closing(sqlite3.connect(self.bank)) as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM sqlite_schema WHERE name='network_explicit_access_decision'").fetchone())
+        self.network("alpha", "prepare-local")
+        report = self.network("unrelated", "inspect")
+        [audit] = report["implicit_approvals"]
+        self.assertEqual((audit["request"], audit["decision"], audit["scopes"], audit["grant_epoch"]), (request, decision, ["message"], implicit))
+        self.assertEqual(report["grants"][0]["scopes"], ["discover", "message"])
+        self.assertEqual(self.actor("unrelated", "access_status", request=request)["state"], "review_required")
+        sent = self.actor("unrelated", "send", to=self.peers["alpha"], key="prior-grant", text="Previously granted scope")
+        self.assertIsInstance(sent["message"], int)
+        self.assertEqual(self.actor("unrelated", "discover")["projects"], ["alpha", "unrelated"])
+
+    def test_pending_session_launch_is_exact_directional_and_forbids_prompts(self):
+        pending = self.actor("alpha", "start_session", project="beta", key="native-start")
+        self.assertEqual((pending["state"], pending["scope"], pending["project"]), ("pending", "session_start", "beta"))
+        self.assertEqual(self.actor("alpha", "session_status", receipt=pending["receipt"]), pending)
+        self.assertEqual(self.actor("beta", "session_status", receipt=pending["receipt"]), pending)
+        self.assertIn("unavailable", self.actor("unrelated", "session_status", status=2, receipt=pending["receipt"]))
+        self.assertIn("another operation", self.actor("alpha", "start_session", status=2, project="unrelated", key="native-start"))
+        self.assertIn("unknown field", self.actor("alpha", "start_session", status=2, project="beta", key="argv", argv=["--prompt"]))
+        self.assertIn("unknown field", self.actor("alpha", "start_session", status=2, project="beta", key="prompt", prompt="Do work."))
+        self.assertIn("exact native", self.actor("alpha", "resume_session", status=2, project="beta", session="../beta", branch=None, key="branch"))
+        self.network("alpha", "session-grant", "beta", "--scope", "session_start")
+        self.assertEqual(self.actor("alpha", "start_session", project="beta", key="native-start"), pending)
+        self.network("beta", "session-grant", "alpha", "--scope", "session_resume")
+        self.assertEqual(self.actor("alpha", "start_session", project="beta", key="native-start"), pending)
+        self.network("beta", "session-grant", "alpha", "--scope", "session_start")
+        self.assertIn("verified installed", self.actor("alpha", "start_session", status=2, project="beta", key="native-start"))
+        self.network("beta", "session-revoke", "alpha", "--scope", "session_start")
+        self.assertEqual(self.actor("alpha", "start_session", project="beta", key="native-start"), pending)
+        for ident in ("first-standby", "second-standby"):
+            self.projects[ident] = self.root / ident
+            self.projects[ident].mkdir()
+            self.network(ident, "enroll", ident)
+        self.assertEqual(self.actor("alpha", "start_session", project="standby", key="ambiguous")["state"], "ambiguous_project")
+
+    def test_native_subtree_freezes_real_leaf_revisions_and_limits(self):
+        self.local("alpha", "define", tasks=[
+            {"id": "source-root", "work": "Delegate the chosen branch.", "group": True},
+            {"id": "empty-group", "work": "A phase with no executable work.", "group": True, "parent": "source-root"},
+            {"id": "nested-group", "work": "A phase with bounded work.", "group": True, "parent": "source-root"},
+            {"id": "source-leaf", "work": "Calculate the stratified control.", "parent": "nested-group"},
+        ])
+        self.local("alpha", "revise", task="source-leaf", expected=1, reason="Fix the matched cells.",
+                   changes={"work": "Calculate the control from the exact four cells."})
+        spec = {"task": "source-root", "revision": 1, "question": "Is the control reproducible?",
+                "context": "Use the exact released cells.", "deliverable": "A rational difference",
+                "acceptance": "Independent recomputation", "resources": {"agent": 1, "cpu": 2}}
+        attempt = {"project": "beta", "key": "freeze-actual-leaves"}
+        self.assertIn("executable leaves", self.actor("alpha", "start_session", status=2, **attempt, delegation=spec | {"task": "empty-group"}))
+        self.assertIn("resource envelope", self.actor("alpha", "start_session", status=2, **attempt,
+                      delegation=spec | {"resources": {"agent": 1, "cpu": 2**31}}))
+        self.assertIn("resource envelope", self.actor("alpha", "start_session", status=2, **attempt,
+                      delegation=spec | {"resources": {"cpu": 2}}))
+        pending = self.actor("alpha", "start_session", **attempt, delegation=spec)
+        self.assertEqual(pending["state"], "pending")
+        self.assertEqual(self.actor("alpha", "start_session", **attempt, delegation=spec), pending)
+        self.assertIn("another operation", self.actor("alpha", "start_session", status=2, **attempt,
+                      delegation=spec | {"resources": {"agent": 2, "cpu": 2}}))
+        with closing(sqlite3.connect(self.bank)) as db:
+            [(envelope,)] = db.execute("SELECT delegation FROM session_launches")
+        self.assertEqual(json.loads(envelope)["subtree"], {"project": "alpha", "task": "source-root", "revision": 1,
+                         "leaves": [{"task": "source-leaf", "revision": 2}], "resources": spec["resources"]})
+
+    def test_incoming_bind_cannot_write_outside_receiving_todo_scope(self):
+        self.projects["beta-secondary"] = self.projects["beta"]
+        self.origins["beta-secondary"] = self.origins["beta"] | {"root": "beta-secondary", "session": "beta-secondary", "native": "Second"}
+        self.peers["beta-secondary"] = self.actor("beta-secondary", "touch")["actor"]
+        secondary = self.local("beta-secondary", "join")["actor"]
+        self.local("beta", "define", tasks=[
+            {"id": "local-plan", "work": "Receiving project plan.", "group": True},
+            {"id": "theirs", "work": "Secondary receives this branch.", "parent": "local-plan", "group": True},
+            {"id": "owned", "work": "Recompute the accepted control.", "parent": "theirs"},
+            {"id": "sibling", "work": "Check a separate control.", "parent": "local-plan"},
+        ])
+        self.local("beta", "assign", task="theirs", expected=1, fence=0, to=secondary)
+        request = self.delegate("alpha", "beta-secondary", "scoped-target")
+        self.actor("beta-secondary", "respond", request=request, revision=1, response="accept")
+        bind = {"request": request, "revision": 1, "taskRevision": 1}
+        self.assertIn("outside your Todo scope", self.actor("beta-secondary", "bind", status=2, task="sibling", **bind))
+        self.assertIn("executable local research Todo leaf", self.actor("beta-secondary", "bind", status=2, task="theirs", **bind))
+        with closing(sqlite3.connect(self.projects["beta"] / ".ru-tasks/state.sqlite")) as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM sqlite_schema WHERE name='ru_network_tasks'").fetchone())
+            self.assertIsNone(db.execute("SELECT 1 FROM events WHERE name='research_network_bound'").fetchone())
+        unchanged = self.actor("beta-secondary", "inbox", request=request)["request"]
+        self.assertEqual(unchanged["state"], "accepted")
+        self.assertIsNone(unchanged["binding"])
+        self.assertEqual(self.actor("beta-secondary", "bind", task="owned", **bind)["state"], "in_progress")
+        self.assertTrue(self.actor("beta-secondary", "bind", task="owned", **bind)["duplicate"])
+
+    def test_unconfirmed_native_launch_does_not_repeat_popen(self):
+        with patch.object(sys, "path", [str(CORE), *sys.path]):
+            import research_continuation
+            from research_network import Network, SessionLaunches, fingerprint
+
+        self.network("beta", "session-grant", "alpha", "--scope", "session_start")
+        action = {"project": "beta", "key": "one-ambiguous-spawn"}
+        with Network(self.bank, self.projects["alpha"]) as network, patch.object(
+                research_continuation, "launch_environment", return_value=(["verified-omp"], {}, self.root)), patch.object(
+                research_continuation, "bounded_worker", side_effect=subprocess.TimeoutExpired("verified-omp", 1)) as launch:
+            receipt = network.run(self.origins["alpha"], "start_session", action)
+            self.assertEqual(receipt["state"], "unconfirmed")
+            self.assertEqual(network.run(self.origins["alpha"], "start_session", action), receipt)
+            self.assertEqual(network.run(self.origins["alpha"], "session_status", {"receipt": receipt["receipt"]}), receipt)
+            blocked = network.run(self.origins["alpha"], "start_session", action | {"key": "different-key"})
+            self.assertEqual((blocked["state"], blocked["blocking_receipt"]), ("unconfirmed", receipt["receipt"]))
+            launch.assert_called_once()
+            command, checkout, env, _seconds = launch.call_args.args
+            self.assertEqual(checkout, self.projects["beta"])
+            self.assertIn("--mode=rpc", command)
+            self.assertNotIn("--no-session", command)
+            self.assertEqual(env["OMP_RU_PROJECT_ROOT"], str(checkout))
+            self.assertNotIn("one-ambiguous-spawn", command)
+            session = "original-native-beta"
+            bucket = self.root / "sessions" / f"ru-{fingerprint('beta')[:32]}"
+            bucket.mkdir(parents=True)
+            journal = bucket / f"2026-01-01_{session}.jsonl"
+            journal.write_text(json.dumps({"type": "session", "version": 3, "id": session, "cwd": str(checkout)}) + "\n", encoding="utf-8")
+            with network.transaction(write=True):
+                network.db.execute("UPDATE session_launches SET native=?,journal=?,context=? WHERE id=?",
+                                   (session, str(journal), json.dumps({"native": "Main", "model": "test/model", "effort": "low"}), receipt["receipt"]))
+            with self.assertRaisesRegex(ValueError, "target checkout"):
+                SessionLaunches(network).recover(receipt["receipt"])
+            with Network(self.bank, checkout) as receiver, patch.object(research_continuation, "lease_report") as lease:
+                recovery = SessionLaunches(receiver)
+                lease.return_value = {"held": [session], "unknown": []}
+                with self.assertRaisesRegex(ValueError, "held or its ownership"):
+                    recovery.recover(receipt["receipt"])
+                lease.return_value = {"held": [], "unknown": []}
+                ready = recovery.recover(receipt["receipt"])
+                self.assertEqual((ready["state"], ready["session"], ready["branch"]), ("ready", session, None))
+                self.assertEqual(recovery.recover(receipt["receipt"]), ready)
+            self.assertEqual(network.run(self.origins["alpha"], "start_session", action), ready)
+            launch.assert_called_once()
 
     def test_project_contact_holds_question_until_recipient_approval(self):
         target = "lvcn"
@@ -501,6 +736,62 @@ class NetworkContracts(unittest.TestCase):
         self.network("alpha", "grant", "alpha", "beta", "--scopes", SCOPE)
         self.assertIn("unavailable", self.actor("beta", "inbox", status=2, message=message["message"]))
 
+    def test_exact_goal_mail_is_scoped_and_frozen(self):
+        goal, shared = self.shareable_goal()
+        self.projects["alpha-peer"] = self.projects["alpha"]
+        self.origins["alpha-peer"] = self.origins["alpha"] | {"root": "alpha-peer", "session": "alpha-peer", "native": "Peer"}
+        self.peers["alpha-peer"] = self.actor("alpha-peer", "touch")["actor"]
+        payload = {"to": [self.peers["beta"], self.peers["alpha-peer"]], "key": "share-goal",
+                   "text": "Please review this criterion.", "goal": goal}
+        self.assertIn("message scope", self.actor("alpha", "send", status=2, **(payload | {"to": self.peers["unrelated"]})))
+        self.assertIn("local goal reference", self.actor("alpha", "send", status=2, **(payload | {"goal": goal | {"title": "Forged"}})))
+        self.assertIn("join the project first", self.actor("alpha-peer", "send", status=2, **(payload | {"to": self.peers["beta"]})))
+        message = self.actor("alpha", "send", **payload)["message"]
+        self.assertIn("unavailable", self.actor("unrelated", "inbox", status=2, message=message))
+        self.assertNotIn("goal", self.actor("beta", "inbox", notice=message)["notice"]["data"])
+
+        revision = self.revise_shared_goal(goal)
+        self.assertEqual(revision, 2)
+        self.assertEqual(self.actor("alpha", "send", **payload), {"message": message, "duplicate": True})
+        self.assertIn("current goal revision", self.actor("alpha", "send", status=2, **(payload | {"key": "stale-goal"})))
+        self.assertIn("another operation", self.actor("alpha", "send", status=2, **(payload | {"goal": goal | {"revision": revision}})))
+        self.origins["beta"]["native"] = "Resumed"
+        self.assertEqual(self.actor("beta", "touch")["actor"], self.peers["beta"])
+        for recipient in ("beta", "alpha-peer"):
+            item = self.actor(recipient, "inbox", message=message)["message"]
+            self.assertEqual((item["goal"], item["sender"], item["sender_project"]), (shared, self.peers["alpha"], "alpha"))
+        self.network("alpha", "grant", "alpha", "beta", "--scopes", "discover,delegation")
+        self.assertIn("unavailable", self.actor("beta", "inbox", status=2, message=message))
+
+    def test_historical_goal_handoff_requires_a_new_complete_read(self):
+        goal, shared = self.shareable_goal()
+        text = "Open the original handoff."
+        first, second = (self.actor("alpha", "send", to=self.peers["beta"], key=key, text=text, goal=goal)["message"]
+                         for key in ("legacy-valid", "legacy-incomplete"))
+        for mail in (first, second):
+            self.actor("beta", "inbox", message=mail)
+        self.actor("beta", "ack", messages=[first, second])
+        with closing(sqlite3.connect(self.bank)) as db, db:
+            old_reads = dict(db.execute("SELECT subject,event FROM accesses WHERE subject IN (?,?)", (first, second)))
+            for trigger in ("network_explicit_access_decision", "network_complete_goal_read", "network_complete_goal_ack"):
+                db.execute(f"DROP TRIGGER {trigger}")
+            db.execute("UPDATE messages SET body=? WHERE id IN (?,?)", (text, first, second))
+            db.execute("UPDATE message_goals SET goal=? WHERE message=?", (json.dumps(goal), second))
+        self.network("beta", "prepare-local")
+        with closing(sqlite3.connect(self.bank)) as db:
+            self.assertEqual(db.execute("SELECT * FROM accesses WHERE subject IN (?,?)", (first, second)).fetchall(), [])
+            self.assertEqual(db.execute("SELECT ack FROM deliveries WHERE event IN (?,?) ORDER BY event", (first, second)).fetchall(),
+                             [(None,), (None,)])
+        reopened = self.actor("beta", "inbox", message=first)["message"]
+        self.assertEqual((reopened["body"], reopened["goal"]), (text, shared))
+        incomplete = self.actor("beta", "inbox", message=second)["message"]
+        self.assertEqual(incomplete["state"], "goal_unavailable")
+        self.assertNotIn("body", incomplete)
+        self.assertIn("incomplete", self.actor("beta", "ack", status=2, messages=[second]))
+        with closing(sqlite3.connect(self.bank)) as db:
+            [(event,)] = db.execute("SELECT event FROM accesses WHERE subject IN (?,?)", (first, second))
+            self.assertGreater(event, max(old_reads.values()))
+
     def test_released_opportunities_and_joint_thread_are_scoped(self):
         self.actor("alpha", "subscribe", tags=["discrete"], projects=["beta"])
         self.actor("unrelated", "subscribe", tags=["discrete"])
@@ -521,7 +812,24 @@ class NetworkContracts(unittest.TestCase):
         self.assertIn("unavailable", self.actor("alpha", "inbox", status=2, notice=notice))
 
     def test_cross_project_claim_and_independent_review_revocation(self):
-        first = self.delegate("alpha", "beta", "original")
+        goal, shared = self.shareable_goal()
+        payload = {"to": self.peers["beta"], "key": "original", "goal": goal,
+                   "question": "Check the frozen goal criterion", "context": "The reference uses exact integer arithmetic.",
+                   "deliverable": "One counterexample", "acceptance": "Independent rational recalculation"}
+        self.network("alpha", "grant", "alpha", "beta", "--scopes", "discover,message")
+        self.assertIn("delegation scope", self.actor("alpha", "request", status=2, **payload))
+        self.network("alpha", "grant", "alpha", "beta", "--scopes", SCOPE)
+        self.assertIn("local goal reference", self.actor("alpha", "request", status=2,
+                      **(payload | {"goal": goal | {"criterion": "Forged"}})))
+        first = self.actor("alpha", "request", **payload)["request"]
+        self.assertFalse(self.local("beta", "todo_board")["tasks"])
+        self.assertIn("unavailable", self.actor("unrelated", "inbox", status=2, request=first))
+        self.assertEqual(self.revise_shared_goal(goal), 2)
+        self.assertEqual(self.actor("alpha", "request", **payload), {"request": first, "duplicate": True})
+        self.assertIn("current goal revision", self.actor("alpha", "request", status=2, **(payload | {"key": "stale-goal"})))
+        offered = self.actor("beta", "inbox", request=first)["request"]
+        self.assertEqual((offered["goal"], offered["sender"], offered["source_project"]), (shared, self.peers["alpha"], "alpha"))
+        self.assertIsNone(offered["binding"])
         second = self.delegate("beta", "alpha", "follow-up", ({"request": first, "require": "acceptance"},))
         for name, request, task in (("beta", first, "premise"), ("alpha", second, "follow-up")):
             self.actor(name, "respond", request=request, revision=1, response="accept")
@@ -533,21 +841,31 @@ class NetworkContracts(unittest.TestCase):
         fence = self.local("beta", "claim", task="premise", expected=1)["fence"]
         self.local("beta", "finish", task="premise", fence=fence, result="The exact rational calculation is 193.")
         self.actor("beta", "deliver", request=first, revision=1)
+        delivered = self.actor("alpha", "inbox", request=first)["request"]
+        self.assertEqual(delivered["goal"], shared)
+        self.assertEqual(delivered["binding"], {"project": "beta", "task": "premise", "revision": 1})
+        self.assertIsNone(delivered["review"])
         self.assertIn("prerequisite", self.local("alpha", "claim", status=2, task="follow-up", expected=1))
         (self.projects["beta"] / "independent.txt").write_text("Independent control calculated 193.\n", encoding="utf-8")
         self.command("beta", "tasks.py", ("attest", "premise", "acceptance", "independent.txt"))
         ready = self.actor("alpha", "wait", kind="request_ready", request=second)
         self.assertEqual(ready["requests"], [second])
+        reviewed = self.actor("beta", "inbox", request=first)["request"]
+        self.assertEqual(reviewed["goal"], shared)
+        self.assertIsNotNone(reviewed["review"])
         fence = self.local("alpha", "claim", task="follow-up", expected=1)["fence"]
         self.command("beta", "tasks.py", ("revoke", "premise", "acceptance"))
         self.assertIn("prerequisite", self.local("alpha", "finish", status=2, task="follow-up", fence=fence, result="obsolete"))
         changes = self.actor("alpha", "wait", kind="request_blocked", request=second, after=ready["event"])
         self.assertEqual(changes["requests"], [second])
         self.assertEqual(self.actor("alpha", "inbox", request=second)["request"]["blocked"], "waiting for a current collaboration prerequisite")
+        self.actor("alpha", "reopen", request=first, revision=1, reason="Check an independent control")
+        reopened = self.actor("beta", "inbox", request=first)["request"]
+        self.assertEqual((reopened["revision"], reopened["goal"]), (2, shared))
 
     def test_pinned_release_retraction_redacts_body(self):
-        for name in ("alpha", "beta"):
-            self.command(name, "tasks.py", ("knowledge-enroll", name))
+        self.command("alpha", "tasks.py", ("knowledge-enroll", "alpha", "--initialize"))
+        self.command("beta", "tasks.py", ("knowledge-enroll", "beta"))
         raw = b"The equal-weight comparison has a distinct estimand.\n"
         (self.projects["alpha"] / "source.txt").write_bytes(raw)
         observed = self.projects["alpha"] / "observation.json"
@@ -561,10 +879,13 @@ class NetworkContracts(unittest.TestCase):
                                         "falsifier": "Hold the estimand fixed while changing strata weights.", "audience": ["beta"],
                                         "evidence": [["control", 1]]}), encoding="utf-8")
         self.command("alpha", "tasks.py", ("knowledge-publish", published))
-        mail = self.actor("alpha", "send", to=self.peers["beta"], key="weighted", text="Apply this only to matched inputs.", evidence=[["released", 1]])["message"]
+        goal, shared = self.shareable_goal()
+        mail = self.actor("alpha", "send", to=self.peers["beta"], key="weighted", text="Apply this only to matched inputs.",
+                          evidence=[["released", 1]], goal=goal)["message"]
         before = self.actor("beta", "inbox", message=mail)["message"]
         self.assertEqual(before["evidence"][0]["version"], 1)
         self.assertIn("body", before)
+        self.assertEqual(before["goal"], shared)
         self.command("alpha", "research_network.py", ("--db", self.bank, "--project", self.projects["alpha"], "reconcile"))
         self.assertEqual(self.actor("beta", "inbox", message=mail)["message"], before)
         self.assertEqual(self.actor("beta", "wait", kind="message_evidence_unavailable")["status"], "waiting")
@@ -572,6 +893,7 @@ class NetworkContracts(unittest.TestCase):
         after = self.actor("beta", "inbox", message=mail)["message"]
         self.assertEqual(after["state"], "evidence_unavailable")
         self.assertNotIn("body", after)
+        self.assertNotIn("goal", after)
         self.assertEqual(self.actor("beta", "wait", kind="message_evidence_unavailable")["messages"], [mail])
 
 

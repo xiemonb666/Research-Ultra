@@ -19,6 +19,7 @@ from research_project import Project
 from scientific_discovery import Discovery
 from task_protocol import Store, TaskError
 from tasks import Scheduler
+from verify_knowledge_science import verify_reviewed_chain
 
 
 def origin(tag):
@@ -183,6 +184,8 @@ class AssetContract(TestCase):
             event = next(row for row in pending if row["event"] == seq)
             draft = self.call("rkg", "get", {"id": event["draft"]}, agent=True)
             self.assertEqual((draft["kind"], draft["status"], draft["visibility"]), ("experiment_result", "draft", "private"))
+            self.assertEqual((event["draft_version"], event["draft_visibility"], event["draft_status"]),
+                             (draft["version"], "private", "draft"))
             self.assertIn("recorded failed", draft["summary"])
             self.call("common", "maintenance_catch_up", agent=True)
             self.assertEqual(len(self.call("rkg", "search", {"kind": "experiment_result"})["records"]), 1)
@@ -200,6 +203,8 @@ class AssetContract(TestCase):
             record = self.call("rkg", "get", {"id": success["draft"]}, agent=True)
             self.assertIn(proof_protocol["protocol"], record["body"])
             self.assertEqual(record["validation"], "unverified")
+            self.assertEqual(success["draft_version"], record["version"])
+            self.assertEqual(success["draft_visibility"], "private")
             [pin] = record["evidence"]
             proof = self.call("evidence", "open", {"id": pin["id"], "version": pin["version"]}, agent=True)
             self.assertEqual((proof["source"]["id"], proof["source"]["version"], proof["verification"]["review"]),
@@ -283,6 +288,19 @@ class AssetContract(TestCase):
         self.assertEqual(self.call("rkg", "get", pin, project="beta")["title"], "An observed value")
         with self.store("beta") as store, store.transaction(), self.assertRaisesRegex(TaskError, "version.*no longer current"):
             verify_knowledge(store, pin)
+
+    def test_reviewed_release_drives_a_recipient_task_and_revocation_blocks_it(self):
+        directory = self.root / "reviewed-transfer"
+        directory.mkdir()
+        report = verify_reviewed_chain(directory)
+        self.assertLess(report["source"]["completion_event"], report["source"]["review_event"])
+        self.assertEqual(report["reviewed_rkg"]["id"], report["private_draft"][0])
+        self.assertEqual((report["rule"][1], report["reviewed_rkg"]["version"]), (4, 2))
+        self.assertLess(report["link_event"], report["first_recipient_action"])
+        self.assertLess(report["first_recipient_action"], report["downstream"]["review_event"])
+        self.assertTrue(report["downstream_gate_blocked"])
+        self.assertEqual(report["provider_requests"], 0)
+
 
 if __name__ == "__main__":
     main()

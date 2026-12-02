@@ -505,8 +505,13 @@ class Assets:
         return {"cursor": events[-1]["seq"], "head": head}
 
     def maintenance(self):
-        return {"items": [dict(row) for row in self.db.execute("""SELECT event,kind,task,observed,draft FROM asset_maintenance
-            WHERE project=? AND resolved IS NULL ORDER BY event DESC LIMIT 8""", (self.project,))]}
+        pending = self.db.execute("""SELECT m.event,m.kind,m.task,m.observed,m.draft,
+                v.version AS draft_version,v.visibility AS draft_visibility,v.status AS draft_status
+            FROM asset_maintenance m
+            LEFT JOIN rkg_nodes n ON n.id=m.draft AND n.project=m.project
+            LEFT JOIN rkg_node_versions v ON v.id=n.id AND v.version=n.version
+            WHERE m.project=? AND m.resolved IS NULL ORDER BY m.event DESC LIMIT 8""", (self.project,))
+        return {"items": [dict(row) for row in pending]}
 
     def resolve_maintenance(self, data):
         keys(data, "event node reason", "maintenance resolution")
@@ -608,6 +613,42 @@ def verify_knowledge(assets, ref):
                 "experiment knowledge evidence is unavailable or has changed")
     finally:
         graph.close()
+
+
+def reviewed_release_proof(store, ref, task, review_event):
+    """Tie a released summary to the approved RKG revision of this source review."""
+    from research_graph import Graph
+    from research_graph_evidence import reference
+    from research_project import Project
+
+    keys(ref, "id version", "reviewed RKG release reference")
+    asset = ident(ref.get("id"))
+    version = bounded_int(ref.get("version"), 1, 2**31 - 1, "RKG release version")
+    path = os.environ.get("OMP_RU_ASSETS_DB") or store.knowledge_path.with_name("research-assets.sqlite")
+    network = (os.environ.get("OMP_RU_ASSETS_NETWORK") or store.network_path or
+               store.knowledge_path.with_name("collaboration.sqlite"))
+    with Assets(path, network, store.project, operator=True, read_only=True) as assets, assets.transaction():
+        assets.network.knowledge = store.knowledge_path
+        require(store.setting("rpg_catalog") in (None, assets.anchor), "RKG release authority changed")
+        graph = Graph(assets)
+        try:
+            row = graph.subject("node", asset, own=True, active=True)
+            require(row["version"] == version and row["status"] not in {"archived", "superseded"} and
+                    graph.assessment("node", row) == ("verified", "approved"),
+                    "RKG release requires a current independently approved revision")
+            exact = {"kind": "review", "project": assets.project, "id": task, "version": Project(store).revision(task),
+                     "gate": "acceptance", "review": review_event}
+            approved = set(graph.approved_pins("node", row))
+            for review in graph.qualified_reviews("node", row):
+                pins = set(map(tuple, json.loads(review["evidence"])))
+                if review["decision"] == "approve" and pins <= approved:
+                    for name, revision in sorted(pins):
+                        _, source = reference(assets, name, revision, assets.project)
+                        if exact == source:
+                            return fingerprint([assets.anchor, asset, version, name, revision])
+            raise TaskError("RKG approval does not cite the exact source task review")
+        finally:
+            graph.close()
 
 
 def freeze_principles(store, task, origin, refs):

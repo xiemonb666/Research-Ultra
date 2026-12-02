@@ -22,7 +22,7 @@ python -B $ru launch -- --max-time 20m --warn-cost 2 --max-cost 3
 
 最后一行只是 CLI 示例，不是推荐额度。`--max-cost` 是本地费用门，在途请求可超限；实际额度从网关确认，保留核心 MAX、必要反证和 Advisor 预留，不用并发限制充当硬钱包上限。现有普通 `omp`、全局配置及其数据库不迁入。所有团队新装要单独走上述检查；符号链接、项目 `.omp`/扩展与发布完整性并不能替代权限隔离。
 
-**Alt+X** 打开全屏控制中心，`←` / `→` 切页，`Esc` 或 `q` 返回原草稿。`/research work` 直达任务页。批量、训练、数据与分析任务通过通用编排显式登记和审批，`/research run <ID>` 复用原生后台完成唤醒。打开界面只读取本地状态。[控制中心](CONTROL-CENTER.zh-CN.md) · [通用编排](TASKS.zh-CN.md)
+**Alt+X** 打开全屏控制中心，`←` / `→` 切页，`Esc` 或 `q` 返回原草稿。`/research progress` 或 `/research work` 显示科研目标和当前作业。批量、训练、数据与分析任务通过通用编排显式登记和审批，`/research run <ID>` 复用原生后台完成唤醒。打开界面只读取本地状态。[控制中心](CONTROL-CENTER.zh-CN.md) · [通用编排](TASKS.zh-CN.md)
 
 `/research rpg` 查看生效原则。`/research rkg` 查看知识索引。两页按 `z` 打开管理工作台。正式权限、收据和迁移操作见 [RPG 与 RKG](RPG-RKG.zh-CN.md)。
 
@@ -31,6 +31,8 @@ python -B $ru launch -- --max-time 20m --warn-cost 2 --max-cost 3
 ### 共享研究项目
 
 在可信科研项目目录使用 `launch`。交互会话默认加载 `research_project` 与 `research_lookup`。复杂问题由主 Agent 按可拆分的问题和反证需要组队。首次加入时创建项目账本。单次训练、评估及多阶段本机实验均默认走[本机队列](TASKS.zh-CN.md#本机队列)。子 Agent 把计划或已审批任务 ID 交给所属项目的主 Agent 派发。`launch --no-project-tools` 可停用项目协作。
+
+从别处启动时可用 `launch --project <项目目录>` 显式选择工作目录，避免将其他项目的 Todo 与当前会话清单混用。
 
 同一安装根中的不同项目可按名称联系。向 Agent 说出目标项目和要核对的问题即可发起，接收端只对缺少的权限弹出确认。 [跨会话协作](COLLABORATION-IMPACT.zh-CN.md)
 

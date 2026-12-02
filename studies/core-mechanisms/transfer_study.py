@@ -74,7 +74,7 @@ def enroll(root, donor, source, dataset):
         with receiver.tx():
             Project(receiver, setup=True)
         bank = Knowledge(receiver)
-        bank.enroll(dataset)
+        bank.enroll(dataset, initialize=True)
         require(bank.discover(SCOPE) == [], "the control scope already has prior evidence")
     with Store(donor) as store:
         bank = Knowledge(store)

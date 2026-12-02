@@ -59,8 +59,9 @@ def training_latency(root, register, open_terminal, call, screens):
     work.see("registered with OMP")
     work.type("/research work\r")
     queue.type("/research queue\r")
-    queue.see(f"{project.name} / {task}")
+    queue.see(f"[running] {task} · CPU · {project.name}")
     queue.type("\r")
+    queue.see("Back to batch")
     for terminal in (work, queue):
         terminal.see("Awaiting first telemetry event")
 
@@ -69,6 +70,7 @@ def training_latency(root, register, open_terminal, call, screens):
     attempt = call(project, "tasks", "inspect", task)
     assert Path(wave["project"]) == project and wave["state"] == "running" and wave["data"]["targets"] == [task], wave
     assert queued["id"] == task and attempt["approved"] and attempt["started"] is not None, attempt
+    assert queued["admission"]["phase"] == "running", queued
     for row in (queued, attempt):
         assert (row["state"], row["started"], row["telemetry_source"]) == ("running", attempt["started"], "training"), row
         assert (row["telemetry"] or {}).get("last_event") is None, row
@@ -82,19 +84,35 @@ def training_latency(root, register, open_terminal, call, screens):
     for terminal, identity in views.values():
         first_visible(terminal, identity, f"running {task} attempt {started_utc}")
 
+    queue.type(" ")
+    paused = first_visible(queue, {"pause": "PAUSED", "progress": "Awaiting first telemetry event"}, "paused training task")
+    queue.type("b")
+    queue.see("Enter exact task")
+    queue.type("\r")
+    reopened = first_visible(queue, {"pause": "PAUSED", "progress": "Awaiting first telemetry event", "back": "Back to batch"}, "paused attempt after reopening")
+    assert paused["lines"]["progress"] == reopened["lines"]["progress"], reopened
+    queue.type(" ")
+    queue.wait(lambda: "PAUSED" not in queue.visible, "resume live queue samples")
+
     samples = []
     with ThreadPoolExecutor(max_workers=2) as observers:
         for step in range(1, STEPS + 1):
             # Stagger releases across the one-second panel refresh interval.
             time.sleep(.1 * (step * 7 % 10))
             loss = step**2
-            expected = {
-                "progress": {"done": step, "total": STEPS, "unit": "optimizer steps"}, "split": "train",
-                "metrics": {"loss": {"value": loss, "unit": "squared error"},
-                            "learning_rate": {"value": .25, "unit": "ratio"}},
-            }
-            display = {"progress": f"{100 * step // STEPS}% {step}/{STEPS} optimizer steps",
-                       "loss": f"train/loss {loss} squared error", "learning_rate": "train/learning_rate 0.25 ratio"}
+            top1 = step / STEPS
+            progress = {"done": step, "total": STEPS, "unit": "optimizer steps"}
+            expected = [
+                {"progress": progress, "phase": "training", "split": "train", "metrics": {
+                    "loss": {"value": loss, "unit": "squared error"}, "learning_rate": {"value": .25, "unit": "ratio"}}},
+                {"progress": progress, "phase": "validation", "split": "validation", "metrics": {"top1": {"value": top1, "unit": "ratio"}}},
+            ]
+            display = {"progress": f"{100 * step // STEPS}% {step}/{STEPS} optimizer steps", "loss": f"train/loss {loss} squared error",
+                       "learning_rate": "train/learning_rate 0.25 ratio", "top1": f"validation/top1 {top1:g} ratio",
+                       "window": "window", "range": "min/max"}
+            if step == STEPS:
+                first = step - 15
+                display.update(loss_range=f"{first**2} / {loss} squared error", top1_range=f"{first / STEPS:g} / {top1:g} ratio")
             pending = {name: observers.submit(first_visible, terminal, {**identity, **display},
                                               f"{name} optimizer step {step}/{STEPS} with metrics")
                        for name, (terminal, identity) in views.items()}
@@ -115,7 +133,7 @@ def training_latency(root, register, open_terminal, call, screens):
     assert len(emitted) == STEPS == len(samples), (len(emitted), len(samples))
     event_file = project / ".ru-tasks" / "runs" / task / "events.jsonl"
     events = [json.loads(line) for line in event_file.read_text(encoding="ascii").splitlines()]
-    assert events == [{"v": 1, "rank": 0, "phase": "training", **sample["expected"]} for sample in samples], events
+    assert events == [{"v": 1, "rank": 0, **frame} for sample in samples for frame in sample["expected"]], events
     previous_visible = 0
     for sample, emission in zip(samples, emitted, strict=True):
         step = sample["step"]
@@ -145,10 +163,103 @@ def training_latency(root, register, open_terminal, call, screens):
     print(f"PASS: {len(emitted)} optimizer callbacks reached both native views at p95 {p95['both']:.1f} ms.")
 
 
+def mixed_task_projection(root, manager, env, register, open_terminal, call, screens):
+    project = root / "task-states"
+    project.mkdir()
+    lead, follow, review, drop = targets = ("lead", "next", "verify", "drop")
+    tasks = [{"id": task, "argv": [sys.executable, "-B", str(SOURCE / "tests/task_payload.py"),
+                                  "barrier" if index == 0 else "env", f"{task}.out"],
+              "timeout": 28 if index == 0 else 12, "resources": {"cpu": 1, "ram_mib": 48}, "artifacts": [f"{task}.out"],
+              **({"deps": [{"task": lead, "require": "acceptance"}]} if index == 2 else {})}
+             for index, task in enumerate(targets)]
+    register(project, tasks, 2)
+    terminal = open_terminal(project)
+    terminal.see("Alt+X open", timeout=16)
+    terminal.pty.setwinsize(34, 76)
+    terminal.screen.resize(34, 76)
+    until = [arg for target in targets for arg in ("--until", target)]
+    with subprocess.Popen([*manager, "tasks", "run", "--policy", "serial", *until], env=env, cwd=project,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8") as worker:
+        try:
+            terminal.type("/research queue\r")
+            expected = {"running": f"[running] {lead} · CPU", "ready": f"[ready] {follow} · CPU",
+                        "blocked": f"[blocked] {review} · CPU", "cause": f"acceptance: {lead} is running"}
+            first_visible(terminal, expected, "running, ready, and dependency-blocked rows in one batch")
+            wave, = call(project, "tasks", "queue")["waves"]
+            rows = {row["id"]: row for row in wave["data"]["tasks"]}
+            assert rows[lead]["admission"]["phase"] == "running" and rows[lead]["started"] is not None, rows
+            assert rows[follow]["admission"]["phase"] == "ready" and rows[follow]["started"] is None, rows
+            assert rows[drop]["admission"]["phase"] == "ready" and wave["data"]["next_task"] == follow, rows
+            assert rows[review]["admission"]["reason"]["task"] == lead, rows
+            if screens:
+                capture(terminal, screens / "workstation-task-states.png")
+            terminal.type(f"/task:{review}\r")
+            first_visible(terminal, {"filtered": expected["blocked"], "cause": expected["cause"]}, "filter the exact blocked task")
+            terminal.wait(lambda: expected["running"] not in terminal.visible, "filter excludes other tasks in the batch")
+            terminal.type("\r")
+            terminal.see(f"Queue ID {wave['id']}")
+            terminal.see(f"Related task · {lead} [acceptance]")
+            terminal.type("bb")
+            first_visible(terminal, {"filtered": expected["blocked"], "filter": f"task:{review}"}, "return to the exact filtered row")
+
+            terminal.type("/" + "\x7f" * len(f"task:{review}") + f"task:{drop}\r")
+            terminal.see(f"[ready] {drop} · CPU")
+            terminal.type("p")
+            terminal.see("New priority")
+            terminal.wait(lambda: any(drop in line and "New priority" in line for line in terminal.visible.splitlines()),
+                          "the task priority prompt identifies the selected non-head task")
+            terminal.type("23\r")
+            terminal.see("priority 0 → 23")
+            prioritized, = call(project, "tasks", "queue")["waves"]
+            pending = {row["id"]: row for row in prioritized["data"]["tasks"]}
+            assert pending[drop]["priority"] == 23 and pending[follow]["priority"] == rows[follow]["priority"], pending
+            assert prioritized["priority"] == wave["priority"], prioritized
+            terminal.type("x")
+            terminal.see("Task definition")
+            terminal.wait(lambda: any(drop in line and "Withdraw" in line for line in terminal.visible.splitlines()),
+                          "the task withdrawal prompt identifies the selected pending task")
+            terminal.type("\r")
+            terminal.see(f"Withdrawn {drop}")
+            terminal.see(f"[withdrawn] {drop} · CPU")
+
+            controlled, = call(project, "tasks", "queue")["waves"]
+            pending = {row["id"]: row for row in controlled["data"]["tasks"]}
+            assert controlled["id"] == wave["id"] and controlled["state"] == "running", controlled
+            assert controlled["data"]["allocations"] == wave["data"]["allocations"], controlled
+            for field in ("digest", "started", "allocation"):
+                assert pending[lead][field] == rows[lead][field], pending
+            assert pending[follow]["state"] == "queued" and pending[drop]["state"] == "withdrawn", pending
+            if screens:
+                capture(terminal, screens / "workstation-task-controls.png")
+        finally:
+            (project / "release").touch()
+        out, err = worker.communicate(timeout=6)
+        assert worker.returncode == 0, out + err
+    resulting = {row["id"]: row for row in call(project, "tasks", "status")["tasks"]}
+    assert resulting[lead]["stopped"] <= resulting[follow]["started"], resulting
+    assert resulting[review]["admission"]["phase"] == "blocked" and resulting[review]["started"] is None, resulting
+    assert "not signed" in resulting[review]["admission"]["reason"]["message"], resulting
+    assert resulting[drop]["state"] == "queued" and resulting[drop]["approved"] and resulting[drop]["started"] is None, resulting
+    assert resulting[drop]["digest"] == rows[drop]["digest"] and not (project / f"{drop}.out").exists(), resulting
+    events = call(project, "tasks", "audit")["events"]
+    spawned = [(event["task"], event["data"]["attempt"]) for event in events if event["name"] == "spawned"]
+    assert spawned == [(task, f"{wave['id']}:{task}") for task in (lead, follow)], events
+    terminal.type("q")
+    terminal.wait(lambda: not terminal.screen.alternate, "return to the native prompt")
+    terminal.type("/exit")
+    terminal.see("/exit")
+    terminal.type("\r")
+    terminal.reader.join(timeout=8)
+    assert not terminal.pty.isalive(), f"native queue terminal did not exit:\n{terminal.visible}"
+    print("PASS: native Queue filtered mixed task states, updated and withdrew only the selected task, and preserved the running sibling's reservation and attempt.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--screens", type=Path)
-    parser.add_argument("--training-latency", action="store_true", help="run only the 20-sample Queue and Work latency gate")
+    case = parser.add_mutually_exclusive_group()
+    case.add_argument("--training-latency", action="store_true", help="run only the 20-sample Queue and Work latency gate")
+    case.add_argument("--task-states", action="store_true", help="verify task-level states, filtering and selected-task controls")
     args = parser.parse_args()
     if args.screens:
         args.screens.mkdir(parents=True, exist_ok=True)
@@ -165,8 +276,21 @@ def main():
         home.mkdir()
         env = {**os.environ, "HOME": str(home), "USERPROFILE": str(home), "OMP_DAEMON_DIR": str(root / "broker"),
                "PATH": str(native.parent) + os.pathsep + os.environ["PATH"], "PI_CODING_AGENT_DIR": str(profile / "omp/agent"),
-               "PIXEL_API_KEY": "local-fixture-only", "PYTHONIOENCODING": "utf-8", "CI": "1", "OMP_DAEMON_IDLE_GRACE_MS": "0"}
+               "PIXEL_API_KEY": "local-fixture-only", "PYTHONIOENCODING": "utf-8", "CI": "1", "PI_BUNDLED": "1",
+               "OMP_DAEMON_IDLE_EXIT_GRACE_MS": "100"}
         manager = [sys.executable, "-B", str(SOURCE / "research_ultra.py"), "--root", str(profile)]
+
+        def stop_broker():
+            if not (root / "broker/token").is_file():
+                return
+            receipt = root / "shutdown.jsonl"
+            argv = [*manager, "launch", "--", "-p", "--mode=json", "--no-session", "--no-title", "--no-lsp",
+                    "--no-skills", "--no-context-files", "--no-rules", "--trusted-extension", str(SOURCE / "tests/control_center_probe.ts")]
+            done = subprocess.run(argv, cwd=root, env={**env, "OMP_RU_TEST_RECEIPT": str(receipt), "OMP_RU_TEST_STOP_BROKER": "1"},
+                                  capture_output=True, timeout=10)
+            assert done.returncode == 0 and receipt.with_suffix(".jsonl.broker-stopped").is_file(), done.stderr
+
+        cleanup.callback(stop_broker)
 
         def call(cwd, *argv):
             result = subprocess.run([*manager, *argv], cwd=cwd, env=env, encoding="utf-8", capture_output=True, timeout=12)
@@ -174,7 +298,7 @@ def main():
             return json.loads(result.stdout)
 
         call(root, "install")
-        if args.training_latency:
+        if args.training_latency or args.task_states:
             (profile / "omp/agent/research-ultra-ui.json").write_text('{"locale":"en"}', encoding="ascii")
         threads = os.process_cpu_count() or 1
         command = [*manager, "launch", "--no-project-tools", "--no-observatory", "--", "--no-session", "--no-title", "--no-rules",
@@ -194,15 +318,20 @@ def main():
         if args.training_latency:
             training_latency(root, register, open_terminal, call, args.screens)
             return
+        if args.task_states:
+            if threads < 2:
+                parser.error("--task-states requires two logical CPUs")
+            mixed_task_projection(root, manager, env, register, open_terminal, call, args.screens)
+            return
 
         projects = [root / "Training", root / "Evaluation"]
         for project in projects:
             project.mkdir()
-            inventory = ["train-probe", "train-followup"] if project == projects[0] else ["normal-eval", "high-value"]
+            inventory = ["train-probe", "train-followup"] if project == projects[0] else ["normal-eval", "high-value", "withdraw-me"]
             tasks = [{"id": task, "kind": "training" if project == projects[0] else "evaluation",
                       "priority": 1 if task == "train-probe" else 0,
                       "argv": [sys.executable, "-B", str(SOURCE / "tests/task_payload.py"),
-                               "barrier", f"{task}.out"], "timeout": 25,
+                               "barrier", f"{task}.out"], "timeout": 40,
                       "resources": {"cpu": threads, "ram_mib": 48}, "artifacts": [f"{task}.out"]} for task in inventory]
             register(project, tasks, threads)
         lead, peer = (open_terminal(project) for project in projects)
@@ -220,22 +349,51 @@ def main():
         peer.see("已登记到 OMP")
         peer.type("/research queue\r")
         peer.see("本机调度队列")
-        peer.see("#1 · Evaluation / high-value")
-        peer.see("#2 · 待派发 train-followup")
-        peer.see("#3 · Evaluation / normal-eval")
-        peer.see("Training / train-probe")
+        peer.see("high-value · CPU · #1 · Evaluation")
+        peer.see("train-followup · CPU · #2 · Training")
+        peer.see("normal-eval · CPU · #3 · Evaluation")
+        peer.see("train-probe · CPU · Training")
         peer.see("3/8 records")
-        peer.type("jj{")
-        peer.see("#1 · Evaluation / normal-eval")
-        peer.see("#2 · Evaluation / high-value")
-        peer.see("#3 · 待派发 train-followup")
+        peer.type("jjj{")
+        peer.see("normal-eval · CPU · #1 · Evaluation")
+        peer.see("high-value · CPU · #2 · Evaluation")
+        peer.see("train-followup · CPU · #3 · Training")
         peer.type("}")
-        peer.see("#1 · Evaluation / high-value")
-        peer.see("#2 · 待派发 train-followup")
-        peer.see("#3 · Evaluation / normal-eval")
+        peer.see("high-value · CPU · #1 · Evaluation")
+        peer.see("train-followup · CPU · #2 · Training")
+        peer.see("normal-eval · CPU · #3 · Evaluation")
+        normal = next(w for w in call(projects[1], "tasks", "queue")["waves"] if w["data"]["targets"] == ["normal-eval"])
+        changed = call(projects[1], "tasks", "queue", "priority", normal["id"], "-7", "--expected-rank", "3")
+        assert (changed["previous_priority"], changed["priority"], changed["rank"]) == (0, -7, 3), changed
+        peer.see("批次优先级 -7")
+        peer.type("q")
+        peer.wait(lambda: not peer.screen.alternate, "return to submit the waiting withdrawal fixture")
+        peer.type("/research run withdraw-me")
+        peer.see("/research run withdraw-me")
+        peer.type("\r")
+        peer.wait(lambda: "/research run withdraw-me" not in peer.visible, "submit the withdrawal fixture")
+        peer.type("/research queue")
+        peer.see("/research queue")
+        peer.type("\r")
+        peer.see("withdraw-me · CPU · #3 · Evaluation")
+        peer.see("normal-eval · CPU · #4 · Evaluation")
+        waiting = next(w for w in call(projects[1], "tasks", "queue")["waves"] if w["data"]["targets"] == ["withdraw-me"])
+        peer.type("jjj")
+        peer.wait(lambda: any("›" in line and "withdraw-me · CPU · #3" in line for line in peer.visible.splitlines()),
+                  "select the waiting job before withdrawing it with the wave CLI")
+        withdrawn = call(projects[1], "tasks", "queue", "withdraw", waiting["id"], "--expected-rank", "3")
+        assert withdrawn["state"] == "withdrawn" and withdrawn["rank"] is None, withdrawn
+        peer.see("normal-eval · CPU · #3 · Evaluation")
+        peer.type("d")
+        peer.see(f"队列编号 {waiting['id']}")
+        peer.type("b")
+        peer.see("本机调度队列")
         if args.screens:
             capture(peer, args.screens / "workstation-queue.png")
-        peer.type("kkr\r")
+        peer.type("kkkkkd")
+        peer.see("本批次任务")
+        peer.type("\r")
+        peer.see("b / Esc 返回批次")
         peer.see("throughput")
         peer.see("4.5 records/s")
         if args.screens:
@@ -248,12 +406,16 @@ def main():
         for project in projects:
             (project / "release").touch()
         peer.type("b")
-        peer.wait(lambda: "#1 · Evaluation / high-value" not in peer.visible and
+        peer.see("本批次任务")
+        peer.type("b")
+        peer.wait(lambda: "high-value · CPU · #1 · Evaluation" not in peer.visible and
                   (projects[1] / "normal-eval.out").is_file(), "both queued payloads finished")
         status = call(projects[1], "tasks", "status")
         rows = {row["id"]: row for row in status["tasks"]}
         training = {row["id"]: row for row in call(projects[0], "tasks", "status")["tasks"]}
         assert training["train-probe"]["stopped"] <= rows["high-value"]["started"]
+        assert rows["withdraw-me"]["state"] == "queued" and rows["withdraw-me"]["started"] is None
+        assert not (projects[1] / "withdraw-me.out").exists()
         assert rows["high-value"]["stopped"] <= training["train-followup"]["started"]
         assert training["train-followup"]["stopped"] <= rows["normal-eval"]["started"]
         print("PASS: native terminals rendered the pending rank of a running wave and dispatched train-probe → high-value → train-followup → normal-eval.")

@@ -1,5 +1,5 @@
 """Bounded local RU startup probes. Inspect existing authorities without changing them."""
-from contextlib import closing
+from contextlib import ExitStack, closing
 import json
 import os
 from pathlib import Path
@@ -83,26 +83,16 @@ def queue_state():
 
 
 def knowledge_state(path, project):
-    from research_knowledge import connection, participant
+    from research_knowledge import catalog_member, connection, missing_catalog
 
     ledger = project / ".ru-tasks" / "state.sqlite"
-    if not exists(path):
-        if exists(ledger):
-            with Store(project, read_only=True) as store:
-                require(not store.shared_tasks or store.db.execute("SELECT 1 FROM ru_skb_tasks LIMIT 1").fetchone() is None,
-                        "the project's bound knowledge bank is missing")
-        return "uninitialized"
-    with closing(connection(path)) as db:
-        require(db.execute("PRAGMA user_version").fetchone()[0] == 1, "unsupported knowledge schema")
-        require(db.execute("SELECT id FROM collection LIMIT 1").fetchone() is not None, "knowledge identity unavailable")
+    with ExitStack() as stack:
+        store = stack.enter_context(Store(project, read_only=True)) if exists(ledger) else None
+        if not exists(path):
+            return missing_catalog(path, store)
+        db = stack.enter_context(closing(connection(path)))
         db.execute("SELECT a.item, r.version FROM audience a JOIN revisions r ON r.id=a.item LIMIT 0")
-        expected = db.execute("SELECT 1 FROM projects WHERE path=?", (str(project),)).fetchone()
-        if exists(ledger):
-            with Store(project, read_only=True) as store:
-                if participant(db, store):
-                    return "ready"
-        require(expected is None, "knowledge checkout binding unavailable")
-    return "unenrolled"
+        return "ready" if catalog_member(db, store, project)[1] else "unenrolled"
 
 
 def governance_binding(project):
@@ -115,7 +105,7 @@ def network_state(path, project, binding, *, prepare):
     from research_network import Network, require_registry_seed
 
     if exists(path):
-        with Network(path, project, read_only=True) as network:
+        with Network(path, project, read_only=not prepare, prepare=prepare) as network:
             network.db.execute("SELECT event,actor FROM deliveries LIMIT 0")
             if network.project_id is not None:
                 network.enrolled()

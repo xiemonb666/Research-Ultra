@@ -15,13 +15,13 @@ import { type LabEvidence, type MemoryEvidence, type ProjectEvidence } from "./c
 import { HardwareMonitor } from "./control_center_hardware";
 import { journalProjection, type JournalProjection } from "./control_center_journal";
 import { alias, projectDirectory, requestObservation, sessionAlias, type EventSlice, type Observation, type RequestIndex } from "./control_center_observation";
-import { createObservatory, type ObservatoryView } from "./control_center_observatory";
+import { createObservatory, openReadyNetworkSession, type ObservatoryView } from "./control_center_observatory";
 import type { OperationalEvidence, ReleaseHealth } from "./control_center_operations";
 import { block as section, indexSections, observedRows, sourceState } from "./control_center_sections";
 import type { DiskKind, DiskRequest } from "./control_center_worker";
-import { createPanel, PAGES, textNode, type Frame, type Page, type Section } from "./control_center_view";
+import { createPanel, PAGES, textNode, type Frame, type Page, type Row, type Section } from "./control_center_view";
 import { collaborationSections, taskBadge, taskSections, type TaskSnapshot } from "./control_center_tasks";
-import { queueBrowser, withLiveTelemetry, type QueueMove, type QueueSnapshot } from "./control_center_queue";
+import { admissionGpuSample, queueBrowser, queueTaskTarget, withLiveTelemetry, type QueueChange, type QueueSnapshot, type QueueTaskTarget } from "./control_center_queue";
 import { createAssetPanel, openAssetWorkbench } from "./control_center_assets";
 import { launchWave } from "./control_center_wave";
 import { gpuSection, readGpu, type GpuRead } from "./control_center_gpu";
@@ -227,7 +227,7 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 			if (page === "Principles" || page === "Knowledge") { assets.refresh(page, force, now); return; }
 			const root = scope()?.root;
 			const ledgerPath = root ? resolve(root, ".ru-tasks", "state.sqlite") : undefined;
-			if (page === "Overview" || page === "Goal") load(goals, "goals", ledgerPath, now, true);
+			if (page === "Overview" || page === "Goal" || page === "Work") load(goals, "goals", ledgerPath, now, true);
 			if (page === "Governance") load(behavior, "behavior", ledgerPath, now, true, undefined, undefined, id);
 			if (page === "Goal" || page === "Governance") return;
 			if (page !== "Hardware" && page !== "Work" && page !== "Health" && page !== "Queue") {
@@ -584,9 +584,13 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 		}
 		if (page === "Principles" || page === "Knowledge") return { note: tr`LOCAL · ${new Date(sampledAt).toLocaleTimeString("en-GB", { hour12: false })}`,
 			sections: [], browser: assets.browser(page) };
-		const now = Date.now();
-		if (page === "Queue") return { note: tr`LOCAL · ${new Date(sampledAt).toLocaleTimeString("en-GB", { hour12: false })}`,
-			sections: [], browser: queueBrowser(workstation.value, now, hostSection(), gpu.value) };
+		const now = sampledAt;
+		if (page === "Queue") {
+			const source = workstation.value, host = hostSection(), reading = gpu.value;
+			return { note: tr`LOCAL · ${new Date(now).toLocaleTimeString("en-GB", { hour12: false })}`,
+				sections: [], queue: focus => queueBrowser(source, now, host, reading, focus),
+				queueTask: focus => queueTaskTarget(source, focus, Date.now()) };
+		}
 		if (page === "Goal") return { note: tr`LOCAL · ${new Date(sampledAt).toLocaleTimeString("en-GB", { hour12: false })}`,
 			sections: [], browser: goalBrowser(goals.value) };
 		if (page === "Governance") return { note: tr`LOCAL · ${new Date(sampledAt).toLocaleTimeString("en-GB", { hour12: false })}`,
@@ -601,17 +605,24 @@ function createReader(ctx: ExtensionContext, pi: ExtensionAPI, usage: UsageLog, 
 		let browser: PanelBrowser | undefined;
 		if (page === "Work") {
 			const [jobs, host] = workSections(now);
+			const summary = goals.value?.state === "ready" && goals.value.value.goals.length ? [goalHeadline(goals.value), jobs] : [jobs];
 			const current = plan();
 			const focus = selected ?? current.active?.shared?.task.id;
 			const snapshot = withLiveTelemetry(tasks(), workstation.value?.state === "ready" ? workstation.value.value : undefined, scoped?.root, now);
-			const [queue, ...details] = taskSections(snapshot, focus, now);
-			const revision = snapshot?.tasks.find(row => row.id === focus)?.revision;
-			const taskDetails = [...taskResearchSections(researchValue, focus), ...observatory.delegates(focus, revision),
-				...details, gpuSection(gpu.value, now), host];
-			if (current.stages.length || current.legacy || current.missing.length || snapshot?.collaboration && (current.history.length || current.background)) {
-				browser = planBrowser(current, focus, taskDetails, [jobs], formatPhaseDisplayName);
+			const [queue, ...details] = taskSections(snapshot, focus, now, true);
+			const selectedTask = snapshot?.tasks.find(row => row.id === focus);
+			const sample = admissionGpuSample(selectedTask?.admission);
+			const taskDetails = [...taskResearchSections(researchValue, focus), ...observatory.delegates(focus, selectedTask?.revision, scoped?.root),
+				...details, ...(sample ? [{ title: language() === "zh-CN" ? "任务 GPU 准入观测" : "Task GPU admission observation",
+					rows: [{ text: sample }] }] : []), gpuSection(gpu.value, now), host];
+			if (current.focus !== "whole" || current.stages.length || current.legacy || current.missing.length ||
+				snapshot?.collaboration && (current.history.length || current.background)) {
+				browser = planBrowser(current, focus, taskDetails, summary, formatPhaseDisplayName);
+				if (selected !== undefined && selectedTask && !browser.rows.some(row => row.task === selected)) {
+					browser = { ...browser, rows: [{ id: `task:${selected}`, task: selected, label: selectedTask.title, detail: taskDetails }, ...browser.rows] };
+				}
 				sections = [];
-			} else sections = [jobs, queue, ...taskDetails];
+			} else sections = [...summary, queue, ...taskDetails];
 		} else {
 			sections = page === "Team" ? [] : page === "Usage" ? usageSections(now)
 				: page === "Project" ? projectSections(now) : page === "Context" ? contextSections(now) : page === "Memory" ? memorySections()
@@ -660,6 +671,7 @@ export default function controlCenter(pi: ExtensionAPI) {
 	const configuredRelease = process.env.OMP_RU_RELEASE;
 	if (!configuredRelease || !/^\d+\.\d+\.\d+(?:-[a-z0-9.-]+)?$/.test(configuredRelease)) return;
 	const release = configuredRelease;
+	const todoOnly = process.env.OMP_RU_TODO_ONLY === "1";
 	// OMP loads extensions eagerly to resolve CLI flags, including on warm starts.
 	// A launch selecting the native dock needs this port before InteractiveMode initializes.
 	pi.registerFlag(DOCK_FLAG, { type: "boolean", description: "Show the Research Ultra plan in OMP's native Todo dock" });
@@ -731,22 +743,62 @@ export default function controlCenter(pi: ExtensionAPI) {
 			open: (task, history) => { void open("Work", false, task, history); },
 			signal: lifetime.signal,
 		}) : undefined;
-		async function changeRank(action: "move" | "priority", id: string, value: QueueMove | "withdraw" | number, expected?: number) {
+		async function changeQueue(id: string, change: QueueChange, expected?: number | QueueTaskTarget): Promise<Row> {
 			const { OMP_RU_TASK_PYTHON: python, OMP_RU_TASK_DRIVER: driver } = process.env;
 			if (!python || !driver || !isAbsolute(python) || !isAbsolute(driver)) {
-				ctx.ui.notify(tr("Workstation queue controls unavailable."), "warning");
-				return;
+				return { text: tr("Workstation queue controls unavailable."), tone: "warning" };
 			}
+			const action = typeof change === "number" ? "priority" : change === "withdraw" ? "withdraw" : "move";
+			const zh = language() === "zh-CN";
+			const target = typeof expected === "object" ? expected : undefined;
+			if (target && action === "move") return { text: zh ? "批次排名只接受整个批次。" : "Select a batch to change its dispatch rank.", tone: "warning" };
 			try {
-				const child = Bun.spawn([python, "-B", driver, "queue", action, id, String(value),
-					...(expected === undefined ? [] : ["--expected-rank", String(expected)])], {
-					stdin: "ignore", stdout: "pipe", stderr: "ignore", signal: AbortSignal.timeout(5000),
+				const child = Bun.spawn([python, "-B", driver, "queue", action, id, ...(action === "withdraw" ? [] : [String(change)]),
+					...(target ? ["--task", target.task, "--expected-digest", target.digest] :
+						typeof expected === "number" ? ["--expected-rank", String(expected)] : [])], {
+					stdin: "ignore", stdout: "pipe", stderr: "pipe", signal: AbortSignal.any([lifetime.signal, AbortSignal.timeout(5000)]),
 				});
-				const [code, out] = await Promise.all([child.exited, new Response(child.stdout).text()]);
-				if (code !== 0) throw new Error();
-				const result = JSON.parse(out) as { rank: number | null; priority: number | null };
-				ctx.ui.notify(result.rank === null ? tr`Withdrawn ${id}` : tr`Job ${id} · rank ${result.rank} · priority ${result.priority}`, "info");
-			} catch { ctx.ui.notify(tr("Queue update refused. Refresh and select a job with pending work."), "warning"); }
+				const [code, out, err] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+				if (code !== 0) {
+					if (target) return { text: zh ? `任务 ${target.task} 的状态已变化或不可确认，请刷新队列。` :
+						`Task ${target.task} could not be updated. Refresh the queue to check its state.`, tone: "warning" };
+					const message = err.trim();
+					if (message === "Research Ultra: queue rank changed; refresh before retrying") {
+						return { text: zh ? `批次 ${id} 的排名已变化，请查看最新排名后重试。` : `Batch ${id}: pending rank changed. Review the latest rank before retrying.`, tone: "warning" };
+					}
+					if (message === "Research Ultra: only a waiting workstation job can be withdrawn") {
+						return { text: zh ? `批次 ${id} 已不在等待中，撤回未生效。` : `Batch ${id}: withdrawal refused because the batch is no longer waiting.`, tone: "warning" };
+					}
+					if (message === "Research Ultra: only a workstation job with pending work can change rank") {
+						return { text: zh ? `批次 ${id} 已无待派发排名。` : `Batch ${id}: no pending dispatch rank remains.`, tone: "warning" };
+					}
+					throw new Error("queue result unavailable");
+				}
+				const result = JSON.parse(out) as { id: string; action: string; state: string; task?: string; digest?: string;
+					previous_rank: number; rank: number | null; previous_priority: number; priority: number };
+				if (target) {
+					if (result.id !== id || result.task !== target.task || result.digest !== target.digest || result.action !== action) throw new Error("invalid task queue receipt");
+					if (action === "withdraw" && result.state === "withdrawn") return {
+						text: zh ? `已撤回 ${target.task}` : `Withdrawn ${target.task}`, tone: "success" };
+					if (action !== "priority" || result.state !== "queued" || result.priority !== change ||
+						!Number.isInteger(result.previous_priority)) throw new Error("invalid task priority receipt");
+					const priority = result.previous_priority === result.priority ? String(result.priority) : `${result.previous_priority} → ${result.priority}`;
+					return { text: zh ? `任务 ${target.task} · 优先级 ${priority}` : `Task ${target.task} · priority ${priority}`, tone: "success" };
+				}
+				if (result.id !== id || result.action !== (action === "move" ? change : action) ||
+					!Number.isSafeInteger(result.previous_rank) || result.previous_rank < 1) throw new Error("invalid queue receipt");
+				if (result.state === "withdrawn" && result.rank === null && action === "withdraw") {
+					return { text: zh ? `已撤回等待批次 ${id}（原排名 #${result.previous_rank}）` : `Withdrawn ${id} (was pending #${result.previous_rank})`, tone: "success" };
+				}
+				if (action === "withdraw" || result.rank === null || !Number.isSafeInteger(result.rank) || result.rank < 1 ||
+					!Number.isInteger(result.previous_priority) || !Number.isInteger(result.priority)) throw new Error("invalid queue receipt");
+				const rank = result.previous_rank === result.rank ? `#${result.rank}` : `#${result.previous_rank} → #${result.rank}`;
+				const priority = result.previous_priority === result.priority ? `${result.priority}` : `${result.previous_priority} → ${result.priority}`;
+				return { text: zh ? `批次 ${id} · 待派发排名 ${rank} · 优先级 ${priority}` : `Batch ${id} · pending rank ${rank} · priority ${priority}`, tone: "success" };
+			} catch {
+				const subject = target?.task ?? id;
+				return { text: zh ? `暂无法核对 ${subject} 的更新结果，请刷新队列。` : `Cannot verify the update for ${subject}. Refresh the queue to check.`, tone: "warning" };
+			}
 		}
 		async function open(initial: Page = "Overview", help = false, initialTask?: string, initialHistory = false) {
 			await Promise.all([initialLanguage, initialTodo]);
@@ -768,7 +820,9 @@ export default function controlCenter(pi: ExtensionAPI) {
 						...reader, initial, initialTask, initialHistory, help, release, shortcut: shortcutConflict ? undefined : SHORTCUT,
 						signal: view.signal, close: () => done(undefined), unavailable,
 						changeLanguage: () => { selectLanguage(language() === "en" ? "zh-CN" : "en", ctx); },
-						changeQueueRank: (job, move, expected) => changeRank("move", job, move, expected),
+						changeQueue,
+						changeTodoFocus: dock?.cycleFocus,
+						openNetworkSession: target => { void openReadyNetworkSession(ctx, target, lifetime.signal); },
 						openWorkbench: page => { void openAssetWorkbench(ctx, page, lifetime.signal); },
 						editResearch: (page, selection) => { editor = { page, selection }; done(undefined); },
 					});
@@ -789,15 +843,17 @@ export default function controlCenter(pi: ExtensionAPI) {
 				void open(editor.page);
 			}
 		}
-		ctx.ui.setWidget(NS, () => collapsed);
-		ctx.ui.setStatus(NS, shortcutConflict ? `RU ${release} /research` : `RU ${release} Alt+X`);
+		if (!todoOnly) {
+			ctx.ui.setWidget(NS, () => collapsed);
+			ctx.ui.setStatus(NS, shortcutConflict ? `RU ${release} /research` : `RU ${release} Alt+X`);
+		}
 
 		const toggle = () => {
 			if (overlay) overlay.abort();
 			else void open();
 		};
 		// A free Alt+X switches views even when the terminal is focused away from the composer.
-		const removeInput = shortcutConflict ? undefined : ctx.ui.onTerminalInput(raw => {
+		const removeInput = todoOnly || shortcutConflict ? undefined : ctx.ui.onTerminalInput(raw => {
 			if (raw.length > 32 || raw[0] !== "\x1b") return undefined;
 			const key = decodeKey(raw, { kitty: true, backspaceIsCtrl: false });
 			if (key?.id !== SHORTCUT) return undefined;
@@ -818,7 +874,12 @@ export default function controlCenter(pi: ExtensionAPI) {
 					if (lifetime.signal.aborted || value.state === "same") return;
 					const next = value as Source<ProjectScope>;
 					selectedScope.set(next);
-					const candidate = resolve(next.state === "ready" ? next.value.root : rootHint ?? ctx.cwd, ".ru-tasks", "state.sqlite");
+					if (next.state !== "ready") {
+						tasks.set(undefined);
+						sharedTodo.set(undefined);
+						return;
+					}
+					const candidate = resolve(next.value.root, ".ru-tasks", "state.sqlite");
 					if (candidate !== path) {
 						path = candidate;
 						checkout.set(createHash("sha256").update(path).digest("hex"));
@@ -828,13 +889,13 @@ export default function controlCenter(pi: ExtensionAPI) {
 					}
 				}, process.env.OMP_RU_CENTER_ROOT ?? process.env.OMP_RU_PROJECT_ROOT);
 			}
-			if (pending || now - lastDisk < TICK_MS) return;
+			if (selectedScope()?.state !== "ready" || pending || now - lastDisk < TICK_MS) return;
 			lastDisk = now;
 			pending = true;
 			const requestedPath = path;
 			worker.read("tasks", requestedPath, now, value => {
 				pending = false;
-				if (lifetime.signal.aborted || requestedPath !== path) return;
+				if (lifetime.signal.aborted || requestedPath !== path || selectedScope()?.state !== "ready") return;
 				if (value.state === "ready") {
 					const next = value.value as TaskSnapshot;
 					tasks.set(next);
@@ -855,6 +916,7 @@ export default function controlCenter(pi: ExtensionAPI) {
 			if (!name) { toggle(); return; }
 			if (name === "close") { overlay?.abort(); return; }
 			if (name === "help") { void open("Overview", true); return; }
+			if (name === "progress") { void open("Work"); return; }
 			if (name === "rpg" || name === "rkg") { void open(name === "rpg" ? "Principles" : "Knowledge"); return; }
 			if (name === "goal edit") { if (!overlay) void editGoal(ctx, lifetime.signal).then(() => open("Goal")); return; }
 			if (name === "governance edit") { if (!overlay) void editBehavior(ctx, lifetime.signal).then(() => open("Governance")); return; }
@@ -879,24 +941,33 @@ export default function controlCenter(pi: ExtensionAPI) {
 				return;
 			}
 			if (name.startsWith("queue ")) {
-				const match = /^queue (move|priority) ([a-f0-9]{12}) (top|up|down|bottom|withdraw|[-+]?\d{1,3})$/.exec(name);
-				const numeric = match ? Number(match[3]) : NaN;
-				if (match?.[1] === "priority" && Number.isInteger(numeric) && Math.abs(numeric) <= 100) void changeRank("priority", match[2]!, numeric);
-				else if (match?.[1] === "move" && Number.isNaN(numeric)) void changeRank("move", match[2]!, match[3] as QueueMove | "withdraw");
-				else ctx.ui.notify(tr("Use /research queue move <ID> <top|up|down|bottom|withdraw> or /research queue priority <ID> <-100…100>."), "info");
+				const match = /^queue (move|priority|withdraw) ([a-f0-9]{12})(?: (top|up|down|bottom|withdraw|[-+]?\d{1,3}))?(?: --expected-rank ([1-9]\d*))?$/.exec(name);
+				const [, action, id, value, rank] = match ?? [];
+				const priority = Number(value);
+				const expected = rank === undefined ? undefined : Number(rank);
+				let change: QueueChange | undefined;
+				if (action === "withdraw" && value === undefined) change = "withdraw";
+				else if (action === "move" && (value === "withdraw" || value === "top" || value === "up" || value === "down" || value === "bottom")) change = value;
+				else if (action === "priority" && Number.isInteger(priority) && Math.abs(priority) <= 100) change = priority;
+				if (id && change !== undefined && (expected === undefined || Number.isSafeInteger(expected))) {
+					void changeQueue(id, change, expected).then(reply => ctx.ui.notify(reply.text, reply.tone === "warning" ? "warning" : "info"));
+				} else {
+					ctx.ui.notify(language() === "zh-CN" ? "使用 /research queue move <ID> <top|up|down|bottom>、priority <ID> <-100…100> 或 withdraw <ID>。可加 --expected-rank N。"
+						: "Use /research queue move <ID> <top|up|down|bottom>, priority <ID> <-100…100>, or withdraw <ID>. Add --expected-rank N to guard the observed rank.", "info");
+				}
 				return;
 			}
 			if (name === "run" || name.startsWith("run ")) {
-				const target = selectedScope();
+				if (lifetime.signal.aborted) return;
 				const tokens = name.split(/\s+/).slice(1);
 				const priority = tokens[0] === "--priority" ? Number(tokens.splice(0, 2)[1]) : undefined;
 				if (priority !== undefined && (!Number.isInteger(priority) || Math.abs(priority) > 100)) {
 					ctx.ui.notify(tr("Use /research run [--priority -100…100] <approved task ID>."), "warning");
 					return;
 				}
-				const result = launchWave(ctx, tokens, undefined, tr, target?.state === "ready" ? target.value.root : ctx.cwd,
-					{ priority, wait: tokens.length > 0 });
-				observe(ctx, "task", "User workflow request", result.state, [], "user", "invoked");
+				void launchWave(ctx, tokens, undefined, tr, { priority, wait: tokens.length > 0, signal: lifetime.signal }).then(result => {
+					if (!lifetime.signal.aborted) observe(ctx, "task", "User workflow request", result.state, [], "user", "invoked");
+				});
 				return;
 			}
 			const page = PAGES.find(value => value.toLowerCase() === name);
@@ -910,7 +981,7 @@ export default function controlCenter(pi: ExtensionAPI) {
 		queueMicrotask(tick);
 	}
 
-	pi.registerCommand("research", { description: "打开科研控制中心 / Toggle the Research Ultra Control Center", handler: async (args, ctx) => {
+	if (!todoOnly) pi.registerCommand("research", { description: "打开科研控制中心 / Toggle the Research Ultra Control Center", handler: async (args, ctx) => {
 		if (!runContext(ctx)) return;
 		await initialLanguage;
 		if (!session) start(ctx);

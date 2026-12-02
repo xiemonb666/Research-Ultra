@@ -173,22 +173,23 @@ class BehaviorContract(unittest.TestCase):
 
     def test_repeats_use_current_review_and_deduplicate_equivalent_rows(self):
         self.enable()
-        self.complete(self.task("reference"))
-        self.task("repeat")
+        split = {"recurrence": ["ordered"], "lookup": ["misordered"]}
+        self.complete(self.task("reference", predictions=split))
+        self.task("repeat", predictions=split)
         first = self.observe(question="ordering")
         self.assertEqual(first["candidate"]["type"], "avoid-repeat")
         self.assertTrue(first["recorded"])
         self.assertFalse(self.observe(question="ordering")["recorded"])
         with Store(self.checkout) as store:
             store.approve(["repeat"], approved=False)
-        self.task("other-copy")
+        self.task("other-copy", predictions=split)
         self.assertTrue(self.observe(question="ordering")["recorded"])
         history = self.view(question="ordering")["history"]
         self.assertEqual([event["action"] for event in history], ["deduplicated", "withdrawn", "suggested"])
         self.assertFalse(self.observe(question="ordering")["recorded"])
         with Store(self.checkout) as store:
             attest(store, "reference", "acceptance", None)
-        self.assertEqual(self.view(question="ordering")["candidate"]["type"], "validate-candidate")
+        self.assertIsNone(self.view(question="ordering")["candidate"])
 
     def test_network_exact_match_explicit_replication_close_and_revoke(self):
         self.enable()
@@ -311,7 +312,7 @@ class BehaviorContract(unittest.TestCase):
 
     def test_restore_reopens_current_branch_projection_and_expires_offers_once(self):
         self.enable()
-        self.task("eligible")
+        self.task("eligible", predictions={"recurrence": ["ordered"], "lookup": ["misordered"]})
         observed = self.observe(question="ordering")
         self.assertEqual(self.view(question="ordering", context=True)["cursor"], observed["cursor"])
         self.assertTrue(observed["recorded"])
@@ -331,7 +332,7 @@ class BehaviorContract(unittest.TestCase):
         self.assertIsNone(self.view(OTHER, context=True)["effective"]["mode"])
 
     def test_behavior_defaults_to_silence_until_activated(self):
-        self.task("eligible")
+        self.task("eligible", predictions={"recurrence": ["ordered"], "lookup": ["misordered"]})
         report = self.view(question="ordering", brief=True)
         self.assertIsNone(report["effective"]["mode"])
         self.assertEqual(report["detectors"], [])
@@ -339,6 +340,15 @@ class BehaviorContract(unittest.TestCase):
         self.assertFalse(self.observe(question="ordering")["recorded"])
         self.enable()
         self.assertEqual(self.view(question="ordering", brief=True)["candidate"]["type"], "validate-candidate")
+
+    def test_advice_requires_a_guaranteed_discriminating_step(self):
+        self.enable()
+        self.task("overlap", outcomes=["ordered", "misordered", "tie"],
+                  predictions={"recurrence": ["ordered", "tie"], "lookup": ["misordered", "tie"]})
+        self.assertIsNone(self.view(question="ordering", brief=True)["candidate"])
+        self.task("distinguishes", predictions={"recurrence": ["ordered"], "lookup": ["misordered"]})
+        offer = self.view(question="ordering", brief=True)["candidate"]
+        self.assertEqual(offer["evidence"][0]["task"], "distinguishes")
 
     def test_child_inherits_root_scope_and_cannot_select_another_branch(self):
         self.change("override", session=MAIN["root"], expected=0, mode="integration", reason="Combine compatible mechanisms")
@@ -517,7 +527,7 @@ class BehaviorContract(unittest.TestCase):
 
     def test_joined_child_can_rebut_with_a_reason_and_stale_responses_fail(self):
         self.enable()
-        self.task("eligible")
+        self.task("eligible", predictions={"recurrence": ["ordered"], "lookup": ["misordered"]})
         before = self.view(question="ordering")
         offer = before["candidate"]
         request = {"id": offer["id"], "expected": 0, "question": "ordering", "reason": "A cheaper oracle already resolves the same distinction"}

@@ -1,5 +1,11 @@
 import type { TaskRow, TaskSnapshot } from "./control_center_tasks";
 
+export type TodoEvidence = readonly [id: string, version: number];
+interface TodoActionFields {
+	criterion: string | null;
+	evidence: readonly TodoEvidence[] | null;
+	role: string;
+}
 const states = ["running", "blocked", "claimed", "owner_unknown", "assigned", "ready", "parked", "waiting", "delivered", "verified", "cancelled", "other"] as const;
 export type TodoState = (typeof states)[number];
 type Counts = Record<TodoState, number>;
@@ -11,11 +17,15 @@ type TodoTask = TaskRow & {
 	revision?: number;
 	owner?: string | null;
 	assignee?: string | null;
+	scope_assignee?: string | null;
 	finisher?: string | null;
 	blocked?: string | null;
 	review?: string | null;
 	parked?: number;
 	cancelled?: boolean;
+	position?: number;
+	definition_seq?: number;
+	todo?: TodoActionFields;
 };
 
 export interface TodoOwnerInfo {
@@ -26,7 +36,7 @@ export interface TodoOwnerInfo {
 	role?: string;
 }
 
-export interface TodoOwner extends TodoOwnerInfo { id: string; name: string; label: string }
+export interface TodoOwner extends TodoOwnerInfo { id: string; name: string; label: string; session?: string; root?: string }
 
 export interface TodoSummary {
 	total: number;
@@ -45,7 +55,10 @@ export interface TodoNode {
 	ownerSource?: "claim" | "finish";
 	claimFence?: number;
 	creatorRoot?: string;
+	creator?: TodoOwner;
 	assignee?: TodoOwner;
+	scopeOwner?: TodoOwner;
+	scopeRoot?: string;
 	counts: Readonly<Counts>;
 	total: number;
 }
@@ -53,6 +66,7 @@ export interface TodoNode {
 export interface TodoView {
 	at: number;
 	shared: boolean;
+	members: ReadonlyMap<string, { id: string; native: string; session?: string; root?: string }>;
 	nodes: ReadonlyMap<string, TodoNode>;
 	roots: readonly string[];
 	order: readonly string[];
@@ -112,7 +126,7 @@ export function todoView(snapshot: TaskSnapshot | undefined, enrichment?: Readon
 			const member = members.get(id);
 			const info = enrichment?.get(id);
 			const name = info?.name || member?.native || id;
-			item = { ...info, id, name, label: name, role: info?.role ?? member?.role };
+			item = { ...info, id, name, label: name, role: info?.role ?? member?.role, session: member?.session, root: member?.root };
 			owners.set(id, item);
 			names.set(name, (names.get(name) ?? 0) + 1);
 		}
@@ -121,9 +135,7 @@ export function todoView(snapshot: TaskSnapshot | undefined, enrichment?: Readon
 
 	const nodes = new Map<string, TreeNode>();
 	const actualOwners = new Set<string>();
-	const tasks: TodoTask[] = [...snapshot.tasks];
-	tasks.sort((a, b) => a.created - b.created || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-	for (const task of tasks) {
+	for (const task of snapshot.tasks) {
 		if (nodes.has(task.id)) continue;
 		const assignment = assignments.get(task.id);
 		const liveOwner = task.owner === undefined && task.state === "claimed" ? assignment?.owner : task.owner;
@@ -134,8 +146,10 @@ export function todoView(snapshot: TaskSnapshot | undefined, enrichment?: Readon
 		const claimFence = claimant && assignment?.owner === claimant.id ? assignment.fence : undefined;
 		const assignee = state === "group" ? undefined : actor(task.assignee);
 		if (owner) actualOwners.add(owner.id);
+		const scopeOwner = actor(task.scope_assignee);
 		nodes.set(task.id, { task, parent: task.parent, children: [], depth: 0, phase: null, declaredPhase: null,
-			state, owner, ownerSource, claimFence, assignee, creatorRoot: task.creator_root ?? members.get(task.creator ?? "")?.root,
+			state, owner, ownerSource, claimFence, assignee, scopeOwner, scopeRoot: scopeOwner ? task.id : undefined,
+			creator: actor(task.creator), creatorRoot: task.creator_root ?? members.get(task.creator ?? "")?.root,
 			counts: { ...zeroCounts }, total: 0 });
 	}
 	for (const owner of owners.values()) {
@@ -160,10 +174,18 @@ export function todoView(snapshot: TaskSnapshot | undefined, enrichment?: Readon
 		path.clear();
 	}
 	const roots: string[] = [];
+	const siblingOrder = (left: string, right: string) => {
+		const a = nodes.get(left)!.task, b = nodes.get(right)!.task;
+		const position = (a.position ?? Infinity) - (b.position ?? Infinity);
+		return position || a.created - b.created || ((a.definition_seq ?? 0) - (b.definition_seq ?? 0)) ||
+			(a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+	};
 	for (const node of nodes.values()) {
 		if (node.parent === null) roots.push(node.task.id);
 		else nodes.get(node.parent)!.children.push(node.task.id);
 	}
+	roots.sort(siblingOrder);
+	for (const node of nodes.values()) if (node.children.length > 1) node.children.sort(siblingOrder);
 	const order: string[] = [];
 	const stack = roots.slice().reverse();
 	let active: string | undefined;
@@ -175,6 +197,8 @@ export function todoView(snapshot: TaskSnapshot | undefined, enrichment?: Readon
 		node.declaredPhase = node.task.phase || parent?.declaredPhase || null;
 		node.phase = node.declaredPhase || node.task.telemetry?.phase || null;
 		order.push(id);
+		node.scopeOwner ??= parent?.scopeOwner;
+		node.scopeRoot ??= parent?.scopeRoot;
 		if (active === undefined && node.state === "running") active = id;
 		for (let i = node.children.length - 1; i >= 0; i--) stack.push(node.children[i]!);
 	}
@@ -192,6 +216,6 @@ export function todoView(snapshot: TaskSnapshot | undefined, enrichment?: Readon
 		if (parent) parent.total += node.total;
 		else total += node.total;
 	}
-	return { at: snapshot.at, shared: Boolean(snapshot.collaboration), nodes, roots, order,
+	return { at: snapshot.at, shared: Boolean(snapshot.collaboration), members, nodes, roots, order,
 		summary: { total, counts, owners: actualOwners.size }, active, detached };
 }

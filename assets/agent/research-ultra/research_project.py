@@ -2,6 +2,7 @@
 
 import json
 import re
+import sqlite3
 from contextlib import contextmanager
 
 from task_protocol import (
@@ -25,7 +26,7 @@ MAIL_TOPICS = ("coordination", "evidence", "disagreement", "falsification", "cor
 TODO_EVENTS = ("research_task_defined", "research_task_revised", "research_task_reopened", "research_task_assigned",
                "research_task_claimed", "research_task_transfer", "research_task_release", "research_task_cancel",
                "research_task_finish", "research_task_parked", "research_result_invalidated", "knowledge_bound",
-               "science_experiment_registered", "gate_attested", "gate_revoked")
+               "science_experiment_registered", "gate_attested", "gate_revoked", "research_task_ordered")
 TODO_SCHEMA = (
     """CREATE TABLE IF NOT EXISTS ru_todo_revisions(
         task TEXT NOT NULL REFERENCES ru_assignments(task), revision INTEGER NOT NULL,
@@ -44,6 +45,19 @@ TODO_SCHEMA = (
     """CREATE TRIGGER IF NOT EXISTS ru_todo_consume_offer AFTER UPDATE OF owner ON ru_assignments
         WHEN new.owner IS NOT NULL
         BEGIN DELETE FROM ru_todo_assignees WHERE task=new.task AND assignee=new.owner; END""",
+)
+TODO_SCOPE_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS ru_todo_scopes(
+        task TEXT PRIMARY KEY REFERENCES ru_assignments(task), assignee TEXT NOT NULL REFERENCES ru_participants(id))""",
+    "CREATE TABLE IF NOT EXISTS ru_todo_write_permit(id INTEGER PRIMARY KEY CHECK(id=1))",
+    # A legacy driver can still read the ledger. It must not mutate collaborative
+    # assignments once a scope exists, since it cannot check the new authority.
+    """CREATE TRIGGER IF NOT EXISTS ru_todo_guard_assignment_insert BEFORE INSERT ON ru_assignments
+        WHEN EXISTS(SELECT 1 FROM ru_todo_scopes) AND NOT EXISTS(SELECT 1 FROM ru_todo_write_permit)
+        BEGIN SELECT RAISE(ABORT,'update Research Ultra before writing managed Todo work'); END""",
+    """CREATE TRIGGER IF NOT EXISTS ru_todo_guard_assignment_update BEFORE UPDATE OF owner,fence ON ru_assignments
+        WHEN EXISTS(SELECT 1 FROM ru_todo_scopes) AND NOT EXISTS(SELECT 1 FROM ru_todo_write_permit)
+        BEGIN SELECT RAISE(ABORT,'update Research Ultra before writing managed Todo work'); END""",
 )
 MAIL_SCHEMA = """CREATE TABLE IF NOT EXISTS ru_message_meta(
     message INTEGER PRIMARY KEY REFERENCES ru_messages(id), topic TEXT, visibility TEXT NOT NULL, at REAL NOT NULL)"""
@@ -139,12 +153,34 @@ def change_document(base, changes):
 
 
 def todo_create_args(args):
-    keys(args, "request plan initial phases", "native Todo declaration")
+    keys(args, "request plan initial phases source expected", "native Todo declaration")
     request = text(args.get("request"), 512, "Todo request")
     plan = ident(args["plan"]) if "plan" in args else None
     initial = args.get("initial", False)
     require(type(initial) is bool, "Todo initial must be true or false")
     require(not initial or plan is None, "Todo initialization does not take a parent plan")
+    expected = bounded_int(args["expected"], 1, 2**31 - 1, "expected plan revision") if "expected" in args else None
+    require(expected is None or plan is not None, "select an existing plan to check its revision")
+    source = args.get("source")
+    if "source" in args:
+        keys(source, "session entry origin", "private Todo source")
+        for field in ("session", "entry"):
+            value = source.get(field)
+            require(value and clean_label(value, 160) == value, f"invalid private Todo source {field}")
+        if "origin" in source:
+            origin = source["origin"]
+            if isinstance(origin, dict) and origin.get("kind") == "legacy":
+                keys(origin, "kind session entry", "legacy Todo source")
+                require(origin.get("session") == source["session"], "legacy Todo source belongs to another session")
+                entry = origin.get("entry")
+                require(entry and clean_label(entry, 160) == entry, "invalid legacy Todo source entry")
+            else:
+                keys(origin, "kind file sha256", "Todo file source")
+                file, digest = origin.get("file"), origin.get("sha256")
+                require(origin.get("kind") == "file" and isinstance(file, str) and file and len(file) <= 260 and
+                        not re.search(r"[\\/:\x00-\x1f\x7f]", file) and isinstance(digest, str) and
+                        re.fullmatch(r"[a-f0-9]{64}", digest), "invalid Todo file source")
+        require(not plan or expected is not None, "supply the expected revision of the publication destination")
     phases = args.get("phases")
     require(isinstance(phases, list) and len(phases) < MAX_TASKS and (initial or phases), "invalid Todo phases")
     remaining = MAX_TASKS - 1 - len(phases)
@@ -160,10 +196,13 @@ def todo_create_args(args):
         require(len(items) <= remaining, "Todo plan exceeds the project task limit")
         remaining -= len(items)
         for item in items:
-            label = work_label(text(item, WORK_LIMIT, "original work"))
-            require(label not in labels, "duplicate Todo work in declaration")
-            labels.add(label)
-    return request, plan, initial, phases
+            text(item, WORK_LIMIT, "original work")
+            if source is None:
+                label = work_label(item)
+                require(label not in labels, "duplicate Todo work in declaration")
+                labels.add(label)
+    require(source is None or any(phase["items"] for phase in phases), "private Todo is empty")
+    return request, plan, initial, phases, source, expected
 
 
 def validate_origin(origin):
@@ -273,6 +312,80 @@ class Project:
                                 "WHERE task=? AND name='research_task_defined' ORDER BY seq LIMIT 1", (task,)).fetchone()
         return (event["actor"], event["seq"]) if event else (None, None)
 
+    def todo_scopes(self):
+        if not self.has_table("ru_todo_scopes"):
+            return {}
+        return dict(self.db.execute("SELECT task,assignee FROM ru_todo_scopes"))
+
+    def todo_authority(self, name, rows, scopes, *, inherited=False):
+        """Find the nearest explicit grant and the top collaborative ancestor."""
+        root = None
+        cursor = name
+        while cursor is not None:
+            row = rows[cursor]
+            if not (inherited and cursor == name) and cursor in scopes:
+                return (cursor, scopes[cursor]), None
+            if row["spec"]["kind"] == COLLAB_KIND:
+                root = cursor
+            cursor = row["spec"]["parent"]
+        return None, root
+
+    def todo_access(self, actor, name, rows, scopes, *, manage=False, inherited=False):
+        if actor == "operator":
+            return manage
+        grant, root = self.todo_authority(name, rows, scopes, inherited=inherited)
+        if grant is not None:
+            return actor == grant[1]
+        if root is None:
+            return not manage  # A compute-only tree has no collaborative owner.
+        creator, _ = self.creator(root)
+        member = self.db.execute("SELECT p.depth,p.root=c.root AS same_root FROM ru_participants p,ru_participants c "
+                                 "WHERE p.id=? AND c.id=?", (actor, creator)).fetchone()
+        return bool(member and member["same_root"] and
+                    (not manage or member["depth"] == 0 or self.creator(name)[0] == actor))
+
+    @staticmethod
+    def todo_descendants(name, rows):
+        children = {}
+        for task, row in rows.items():
+            children.setdefault(row["spec"]["parent"], []).append(task)
+        pending = list(children.get(name, ()))
+        for child in pending:
+            pending.extend(children.get(child, ()))
+        return pending
+
+    @staticmethod
+    def idle_subtree(tasks, rows):
+        active = next((name for name in tasks if rows[name]["state"] in ("claimed", "running", "external", "uncertain")), None)
+        require(active is None, f"active Todo work {active} must be parked or settled first")
+
+    def check_todo_move(self, actor, name, parent, rows, scopes):
+        require(parent is None or parent in rows, "unknown destination Todo parent")
+        before, _ = self.todo_authority(name, rows, scopes)
+        after = self.todo_authority(parent, rows, scopes)[0] if parent is not None else None
+        require(before == after and self.todo_access(actor, name, rows, scopes, manage=True) and
+                (parent is None or self.todo_access(actor, parent, rows, scopes, manage=True)),
+                "cannot move work outside your Todo scope")
+        descendants = self.todo_descendants(name, rows)
+        require(not scopes.keys() & set(descendants), "clear delegated child scopes before moving their parent")
+        self.idle_subtree(descendants, rows)
+
+    @contextmanager
+    def todo_write(self):
+        require(self.db.in_transaction and not self.store.read_only, "Todo changes require the task ledger write transaction")
+        if not self.has_table("ru_todo_write_permit"):
+            yield
+            return
+        self.db.execute("INSERT INTO ru_todo_write_permit VALUES(1)")
+        try:
+            yield
+        finally:
+            self.db.execute("DELETE FROM ru_todo_write_permit")
+
+    def write_assignment(self, statement, parameters):
+        with self.todo_write():
+            self.db.execute(statement, parameters)
+
     def task_metadata(self):
         if self.has_table("ru_todo_revisions"):
             fields = "coalesce(r.revision,1) AS revision,r.phase,r.review_required"
@@ -289,12 +402,20 @@ class Project:
         if self.has_table("ru_todo_assignees"):
             fields += ",s.assignee"
             joins += " LEFT JOIN ru_todo_assignees s ON s.task=a.task"
+        if self.has_table("ru_todo_scopes"):
+            fields += ",s2.assignee AS scope_assignee"
+            joins += " LEFT JOIN ru_todo_scopes s2 ON s2.task=a.task"
+        if self.has_table("ru_todo_order"):
+            fields += ",o.position"
+            joins += " LEFT JOIN ru_todo_order o ON o.task=a.task"
         return {r["task"]: dict(r) for r in self.db.execute(f"""SELECT a.task,a.owner,a.fence,a.bindings,
-            {fields},json_extract(e.data,'$.actor') AS creator FROM ru_assignments a {joins}""")}
+            {fields},e.seq AS definition_seq,json_extract(e.data,'$.actor') AS creator FROM ru_assignments a {joins}""")}
 
     def project_task(self, row, rows, gates, metadata, science):
         name, state, result = row["id"], row["state"], row["result"] or {}
-        projected = {key: metadata[key] for key in ("owner", "assignee", "creator", "revision", "phase") if metadata.get(key) is not None}
+        projected = {key: metadata[key] for key in (
+            "owner", "assignee", "scope_assignee", "creator", "revision", "phase", "position", "definition_seq"
+        ) if metadata.get(key) is not None}
         if result.get("actor"):
             projected["finisher"] = result["actor"]
         if state == "group":
@@ -336,6 +457,72 @@ class Project:
                 else:
                     projected["review"] = "awaiting_review" if science or metadata.get("review_required") else "delivered"
         return projected
+
+    def todo_board(self, actor, snapshot):
+        """Annotate the authenticated snapshot in the same read transaction as its task states."""
+        from research_goals import Goals
+
+        rows = self.store.tasks()
+        discovery = Discovery(self.store)
+        protected = discovery.development_exclusions(rows)
+        scopes = self.todo_scopes()
+        goals = Goals(self.store)
+        task_rows = [item for item in snapshot["tasks"] if item["id"] not in protected]
+        collaboration = snapshot["collaboration"]
+        members = collaboration["members"]
+        occupied = {item["owner"] for item in collaboration["assignments"] if item["owner"]}
+        idle_roots = {member["root"] for member in members if member["id"] not in occupied}
+        owners = {item["id"]: item.get("creator_root") for item in task_rows}
+        parents = {row["spec"]["parent"] for row in rows.values()}
+        criteria, goal_criteria, evidence = {}, {}, {}
+        if self.has_table("ru_todo_revisions"):
+            criteria = {(row[0], row[1]): row[2] for row in self.db.execute("""SELECT r.task,r.revision,
+                json_extract(r.body,'$.spec.acceptance') FROM ru_todo_revisions r WHERE r.review_required
+                AND r.revision=(SELECT max(revision) FROM ru_todo_revisions WHERE task=r.task)""")}
+        if self.has_table("ru_goal_tasks"):
+            for task, revision, criterion in self.db.execute("""SELECT l.task,l.task_revision,json_extract(r.body,'$.criterion')
+                FROM ru_goal_tasks l JOIN ru_goal_revisions r ON r.id=l.goal AND r.revision=l.revision
+                WHERE r.revision=(SELECT max(revision) FROM ru_goal_revisions WHERE id=r.id)
+                AND json_type(r.body,'$.criterion')='text' ORDER BY l.goal"""):
+                goal_criteria.setdefault((task, revision), criterion)
+        for task, name, revision in self.db.execute("SELECT task,record,version FROM ru_task_evidence ORDER BY task,record"):
+            evidence.setdefault(task, []).append([name, revision])
+
+        counts = {}
+        for item in task_rows:
+            name, state = item["id"], item["state"]
+            counts[state] = counts.get(state, 0) + 1
+            if item.get("revision") is None or name in parents or state in ("group", "interrupted") or item.get("review") == "accepted":
+                continue
+            target = item.get("assignee") or item.get("owner")
+            root = None
+            if target is None:
+                grant, root = self.todo_authority(name, rows, scopes)
+                target = grant[1] if grant else None
+            blocker = item.get("blocked")
+            if state == "queued" and not blocker:
+                blocker = goals.task_hold(name)
+                if not blocker and discovery.ready():
+                    _, blocker = discovery.admission(rows[name], verify_governance=True)
+                if not blocker and (target in occupied or target is None and root is not None and
+                                    owners.get(root) not in idle_roots):
+                    blocker = "eligible Agent must finish or release an existing claim"
+                if blocker:
+                    item["blocked"] = blocker
+            refs = evidence.get(name, [])
+            try:
+                if refs:
+                    self.evidence.check(refs, verify=False)
+            except (OSError, ValueError, sqlite3.Error):
+                refs = None
+            current = (name, item["revision"])
+            item["todo"] = {"criterion": criteria.get(current) or goal_criteria.get(current), "evidence": refs,
+                            "role": target or "project agent"}
+
+        return {**{key: snapshot[key] for key in ("schema", "at", "scheduler", "capacity", "observation")},
+                "counts": counts, "tasks": task_rows,
+                "collaboration": {**collaboration, "actor": actor, "evidence": [], "checkpoints": [],
+                                  "assignments": [item for item in collaboration["assignments"] if item["task"] not in protected]}}
 
     def protected_thread(self, task, rows):
         discovery = Discovery(self.store)
@@ -497,8 +684,8 @@ class Project:
 
     def create_task(self, name, actor, document, *, detail=None):
         identity = self.distinct_work(name, document)
-        self.db.execute("INSERT INTO ru_assignments(task,work,work_json) VALUES(?,?,?)",
-                        (name, work_identity(document, document["deps"]), json_text(document["work"])))
+        self.write_assignment("INSERT INTO ru_assignments(task,work,work_json) VALUES(?,?,?)",
+                              (name, work_identity(document, document["deps"]), json_text(document["work"])))
         if document["group"]:
             self.db.execute("UPDATE tasks SET state='group' WHERE id=?", (name,))
         self.evidence.bind(name, document["evidence"], record_todo=False)
@@ -554,6 +741,11 @@ class Project:
                     if dep["task"] in groups:
                         raise DefineRejected(f"data.tasks[{index}].deps[{edge}].task: work dependencies cannot target "
                                              f"presentation groups ({dep['task']})")
+        rows, scopes = self.store.tasks(), self.todo_scopes()
+        for index, (name, document) in enumerate(definitions.items()):
+            parent = document["parent"]
+            if name not in rows and parent in rows and not self.todo_access(actor, parent, rows, scopes):
+                raise DefineRejected(f"data.tasks[{index}].parent: outside your Todo scope ({parent})")
         with defining("data.tasks"):
             added = self.store.register(None, specs)
         for index, (name, document) in enumerate(definitions.items()):
@@ -583,9 +775,10 @@ class Project:
                     self.db.execute("UPDATE ru_assignments SET work_json=? WHERE task=?", (json_text(document["work"]), name))
         return {"registered": added}
 
-    def todo_create(self, actor, request, target, initial, phases):
-        member = self.db.execute("SELECT root FROM ru_participants WHERE id=?", (actor,)).fetchone()
+    def todo_create(self, actor, request, target, initial, phases, source=None, expected=None):
+        member = self.db.execute("SELECT root,session FROM ru_participants WHERE id=?", (actor,)).fetchone()
         require(member is not None, "join the project first")
+        require(source is None or source["session"] == member["session"], "private Todo source belongs to another session")
         request_key = fingerprint([actor, request])
         initial_plan = f"todo-plan-{request_key[:32]}"
         leaf_prefix = f"todo-task-{request_key[:32]}"
@@ -593,7 +786,7 @@ class Project:
         plan = initial_plan if initial else target
         if plan is None:
             plan = f"todo-plan-{fingerprint(['default', member['root']])[:32]}"
-        digest = fingerprint([plan, initial, phases])
+        digest = fingerprint([plan, initial, phases] + ([source] if source is not None else []))
         # A nonempty operation records its receipt on its first leaf. An empty init records it on its plan.
         previous = self.db.execute("SELECT data FROM events WHERE task IN (?,?) AND name='native_todo_created'",
                                    (first_leaf, initial_plan)).fetchone()
@@ -605,8 +798,11 @@ class Project:
 
         rows = self.store.tasks()
         require(target is None or plan in rows, "unknown Todo parent plan or task")
+        if expected is not None:
+            require(expected == self.revision(plan), "Todo parent revision changed")
         protected = Discovery(self.store).development_exclusions(rows) if plan in rows else set()
         require(plan not in protected, "protected research cannot have native Todo work")
+        scopes = self.todo_scopes()
         definitions = {}
         leaves = []
 
@@ -633,21 +829,59 @@ class Project:
             label = phase["name"]
             parent = f"todo-phase-{fingerprint([plan, label])[:32]}"
             group(parent, label, plan, "phase", label)
+            destination = parent if parent in rows else plan
+            require(destination not in rows or self.todo_access(actor, destination, rows, scopes), "outside your Todo scope")
             for work in phase["items"]:
                 name = f"{leaf_prefix}-{len(leaves)}"
                 title = clean_label(" ".join(work.split())) or name
-                add(name, work, title, parent, label, [plan, "task", None])
+                marker = [plan, "task", None]
+                if source is not None:
+                    marker.extend((request_key, len(leaves)))
+                add(name, work, title, parent, label, marker)
+                if source is not None:
+                    definitions[name]["todo_source"] = source
                 leaves.append(name)
 
         self.setup_todo()
         specs = [self.compile(name, document, evidence_changed=True) for name, document in definitions.items()]
         self.store.register(None, specs)
+        leaf_ids = set(leaves) if source is not None else ()
         for name, document in definitions.items():
-            self.create_task(name, actor, document)
+            detail = {"source": source} if name in leaf_ids else None
+            self.create_task(name, actor, document, detail=detail)
         result = {"plan": plan, "tasks": leaves}
         self.store.event(first_leaf if leaves else plan, "native_todo_created",
-                         {"actor": actor, "request": request_key, "fingerprint": digest, **result})
+                         {"actor": actor, "request": request_key, "fingerprint": digest, **result,
+                          **({"source": source} if source is not None else {})})
         return result
+
+    def todo_order(self, actor, args):
+        require(self.db.in_transaction and not self.store.read_only, "Todo changes require the task ledger write transaction")
+        keys(args, "task expected position", "Todo order")
+        name = ident(args.get("task"))
+        expected = bounded_int(args.get("expected"), 1, 2**31 - 1, "expected task revision")
+        require("position" in args, "supply a sibling position or null for automatic order")
+        position = args["position"]
+        if position is not None:
+            position = bounded_int(position, 1, MAX_TASKS, "Todo position")
+        rows, scopes = self.store.tasks(), self.todo_scopes()
+        require(self.assignment(name) is not None and self.todo_access(actor, name, rows, scopes, manage=True), "outside your Todo scope")
+        require(expected == self.revision(name), "task revision changed")
+        require(rows[name]["state"] in ("queued", "group"), "only unclaimed Todo work can be reordered")
+        require(not self.protected_thread(name, rows), "protected research cannot be reordered through Todo")
+        if not self.has_table("ru_todo_order"):
+            if position is None:
+                return {"task": name, "revision": expected, "position": None}
+            self.db.execute(f"""CREATE TABLE ru_todo_order(task TEXT PRIMARY KEY REFERENCES ru_assignments(task),
+                position INTEGER NOT NULL CHECK(position BETWEEN 1 AND {MAX_TASKS})) WITHOUT ROWID""")
+        previous = self.db.execute("SELECT position FROM ru_todo_order WHERE task=?", (name,)).fetchone()
+        if position != (previous[0] if previous else None):
+            if position is None:
+                self.db.execute("DELETE FROM ru_todo_order WHERE task=?", (name,))
+            else:
+                self.db.execute("INSERT INTO ru_todo_order VALUES(?,?) ON CONFLICT(task) DO UPDATE SET position=excluded.position", (name, position))
+            self.store.event(name, "research_task_ordered", {"actor": actor, "revision": expected, "position": position})
+        return {"task": name, "revision": expected, "position": position}
 
     def update_task(self, action, actor, main, args, *, origin=None):
         keys(args, "task expected reason changes" + (" fence" if action == "revise" else " successor science"), action)
@@ -656,10 +890,9 @@ class Project:
         require(assignment is not None, "only shared research tasks can be revised or reopened")
         rows = self.store.tasks()
         row = rows[name]
+        scopes = self.todo_scopes()
+        require(actor == assignment["owner"] or self.todo_access(actor, name, rows, scopes, manage=True), "outside your Todo scope")
         creator, original_event = self.creator(name)
-        finisher = (row["result"] or {}).get("actor")
-        require(main or actor in (creator, assignment["owner"]) or action == "reopen" and actor == finisher,
-                "only the creator, current owner or project lead may change this task")
         expected = bounded_int(args.get("expected"), 1, 2**31 - 2, "expected task revision")
         require(expected == self.revision(name), "task revision changed")
         reason = text(args.get("reason"), 400, "task change reason")
@@ -695,6 +928,8 @@ class Project:
         if not saved:
             self.seed_revision(name, old, original_event, creator)
         if frozen is not None and action == "reopen":
+            if document["parent"] != old["parent"]:
+                self.check_todo_move(actor, name, document["parent"], rows, scopes)
             superseded = self.db.execute("SELECT 1 FROM events WHERE task=? AND name='research_task_reopened' "
                                          "AND json_type(data,'$.successor')='text' LIMIT 1", (name,)).fetchone()
             require(superseded is None, "continue work on the preregistered successor")
@@ -708,6 +943,8 @@ class Project:
         require(action == "reopen" or old != document, "task revision changes no fields")
         topology({key: compiled if key == name else value["spec"] for key, value in rows.items()},
                  groups={key for key, value in rows.items() if value["state"] == "group"})
+        if document["parent"] != old["parent"]:
+            self.check_todo_move(actor, name, document["parent"], rows, scopes)
         identity = self.distinct_work(name, document)
         prior = None
         if action == "reopen":
@@ -720,8 +957,8 @@ class Project:
                         "allocation=NULL,result=NULL WHERE id=?", (json_text(compiled), fingerprint(compiled), state, name))
         self.evidence.inherit_shared(name, compiled["deps"])
         fence = assignment["fence"] + 1
-        self.db.execute("UPDATE ru_assignments SET owner=NULL,fence=?,bindings=NULL,result=NULL,work_json=? WHERE task=?",
-                        (fence, json_text(document["work"]) if document["work"] is not None else None, name))
+        self.write_assignment("UPDATE ru_assignments SET owner=NULL,fence=?,bindings=NULL,result=NULL,work_json=? WHERE task=?",
+                              (fence, json_text(document["work"]) if document["work"] is not None else None, name))
         offered = self.db.execute("SELECT assignee FROM ru_todo_assignees WHERE task=?", (name,)).fetchone()
         self.db.execute("DELETE FROM ru_todo_assignees WHERE task=?", (name,))
         event = self.store.event(name, "research_task_revised" if action == "revise" else "research_task_reopened",
@@ -760,7 +997,7 @@ class Project:
         registered = Discovery(self.store).experiment(science | {"task": successor, "parent": frozen["id"]}, origin=origin)
         self.db.execute("UPDATE tasks SET state='invalid_evidence',reason=? WHERE id=?", (f"reopened as {successor}", name))
         fence = assignment["fence"] + 1
-        self.db.execute("UPDATE ru_assignments SET fence=? WHERE task=?", (fence, name))
+        self.write_assignment("UPDATE ru_assignments SET fence=? WHERE task=?", (fence, name))
         self.db.execute("DELETE FROM ru_todo_assignees WHERE task=?", (name,))
         event = self.store.event(name, "research_task_reopened", {"actor": actor, "from_revision": expected,
             "revision": expected + 1, "reason": reason, "fence": fence, "successor": successor, **registered})
@@ -771,23 +1008,28 @@ class Project:
                 "successor": successor, **registered}
 
     def assign(self, actor, main, args):
+        require(self.db.in_transaction and not self.store.read_only, "Todo changes require the task ledger write transaction")
         keys(args, "task expected fence to", "assign")
         name = ident(args.get("task"))
         expected = bounded_int(args.get("expected"), 1, 2**31 - 1, "expected task revision")
         fence = bounded_int(args.get("fence"), 0, 2**53 - 2, "assignment generation")
         current = self.assignment(name)
-        require(current is not None and (main or self.creator(name)[0] == actor), "only the creator or project lead may assign a task")
+        rows, scopes = self.store.tasks(), self.todo_scopes()
+        group = name in rows and rows[name]["state"] == "group"
+        require(current is not None and self.todo_access(actor, name, rows, scopes, manage=True, inherited=group),
+                "outside your Todo scope")
         require(self.revision(name) == expected, "task revision changed")
         require(current["fence"] == fence, "task generation changed")
-        require(current["owner"] is None and self.db.execute("SELECT state FROM tasks WHERE id=?", (name,)).fetchone()[0] == "queued",
-                "only queued, unclaimed work can be assigned")
+        require(current["owner"] is None and (group or rows[name]["state"] == "queued"), "only unclaimed Todo work can be assigned")
         require("to" in args, "select a recipient or explicitly clear the assignment")
         recipient = self.assignee(args["to"]) if args["to"] is not None else None
+        if group:
+            return self.assign_scope(actor, name, rows, scopes, expected, fence, recipient)
         self.setup_todo()
         old = self.db.execute("SELECT assignee FROM ru_todo_assignees WHERE task=?", (name,)).fetchone()
         if (old[0] if old else None) != recipient:
             fence += 1
-            self.db.execute("UPDATE ru_assignments SET fence=? WHERE task=?", (fence, name))
+            self.write_assignment("UPDATE ru_assignments SET fence=? WHERE task=?", (fence, name))
             if recipient is None:
                 self.db.execute("DELETE FROM ru_todo_assignees WHERE task=?", (name,))
             else:
@@ -796,6 +1038,33 @@ class Project:
             self.store.event(name, "research_task_assigned", {"actor": actor, "assignee": recipient,
                 "previous_assignee": old[0] if old else None, "revision": expected, "fence": fence})
         return {"task": name, "revision": expected, "assignee": recipient, "fence": fence}
+
+    def assign_scope(self, actor, name, rows, scopes, revision, fence, recipient):
+        previous = scopes.get(name)
+        if recipient != previous:
+            descendants = self.todo_descendants(name, rows)
+            self.idle_subtree(descendants, rows)
+            self.setup_todo()
+            if not self.has_table("ru_todo_scopes"):
+                for statement in TODO_SCOPE_SCHEMA:
+                    self.db.execute(statement)
+            revoked_scopes = [task for task in descendants if task in scopes]
+            offered = set(row[0] for row in self.db.execute("SELECT task FROM ru_todo_assignees"))
+            revoked_offers = [task for task in descendants if task in offered]
+            with self.todo_write():
+                self.db.executemany("DELETE FROM ru_todo_scopes WHERE task=?", ((task,) for task in revoked_scopes))
+                self.db.executemany("DELETE FROM ru_todo_assignees WHERE task=?", ((task,) for task in revoked_offers))
+                if recipient is None:
+                    self.db.execute("DELETE FROM ru_todo_scopes WHERE task=?", (name,))
+                else:
+                    self.db.execute("INSERT INTO ru_todo_scopes VALUES(?,?) ON CONFLICT(task) DO UPDATE SET assignee=excluded.assignee",
+                                    (name, recipient))
+                self.db.executemany("UPDATE ru_assignments SET fence=fence+1 WHERE task=?",
+                                    ((task,) for task in (name, *revoked_scopes, *revoked_offers)))
+            fence += 1
+            self.store.event(name, "research_task_assigned", {"actor": actor, "assignee": recipient, "previous_assignee": previous,
+                "revision": revision, "fence": fence, "scope": "subtree", "revoked_scopes": revoked_scopes, "revoked_offers": revoked_offers})
+        return {"task": name, "revision": revision, "assignee": recipient, "fence": fence, "scope": "subtree"}
 
     def assignment(self, name):
         return self.db.execute("SELECT * FROM ru_assignments WHERE task=?", (name,)).fetchone()
@@ -813,8 +1082,9 @@ class Project:
                 "stale claim, task or owner")
         return current
 
-    def inputs(self, name, *, verify):
-        rows = self.store.tasks()
+    def inputs(self, name, *, verify, rows=None):
+        if rows is None:
+            rows = self.store.tasks()
         row = rows.get(name)
         require(row and row["spec"]["kind"] == COLLAB_KIND, "unknown research task")
         value, error = bindings(self.store, row, rows, self.store.gates(), verify=verify)
@@ -830,20 +1100,25 @@ class Project:
         if "expected" in args:
             expected = bounded_int(args["expected"], 1, 2**31 - 1, "expected task revision")
             require(self.revision(name) == expected, "task revision changed")
-        if self.has_table("ru_todo_assignees"):
-            offer = self.db.execute("SELECT assignee FROM ru_todo_assignees WHERE task=?", (name,)).fetchone()
-            require(offer is None or offer[0] == actor, "task was assigned to another Agent")
+        offer = (self.db.execute("SELECT assignee FROM ru_todo_assignees WHERE task=?", (name,)).fetchone()
+                 if self.has_table("ru_todo_assignees") else None)
+        require(offer is None or offer[0] == actor, "task was assigned to another Agent")
         if current["owner"] == actor:
             _, latest = self.inputs(name, verify=True)
             require(json.loads(current["bindings"]) == latest, "task dependencies changed since claim")
             return {"task": name, "fence": current["fence"]}
         require(current["owner"] is None, "task is already claimed")
+        rows = self.store.tasks()
+        require(offer is not None or self.todo_access(actor, name, rows, self.todo_scopes()), "outside your Todo scope")
+        from research_goals import Goals
+        hold = Goals(self.store).task_hold(name)
+        require(hold is None, hold)
         require(self.db.execute("SELECT 1 FROM ru_assignments WHERE owner=?", (actor,)).fetchone() is None,
                 "release or finish your existing task first")
         slots = self.agent_limit()
         if slots is not None:
             require(self.store.agent_slots_in_use() < slots, "all project Agent claims are reserved")
-        row, value = self.inputs(name, verify=True)
+        row, value = self.inputs(name, verify=True, rows=rows)
         require(row["state"] == "queued", "task is no longer queued")
         allocation = {"resources": {"agent": 1} if slots is not None else {}, "gpus": {}}
         discovery = Discovery(self.store)
@@ -855,17 +1130,22 @@ class Project:
         self.db.execute("UPDATE tasks SET state='claimed',started=?,reason=NULL,allocation=? WHERE id=?",
                         (wall(), json_text(allocation), name))
         fence = current["fence"] + 1
-        self.db.execute("UPDATE ru_assignments SET owner=?,fence=?,bindings=? WHERE task=?", (actor, fence, json_text(value), name))
+        self.write_assignment("UPDATE ru_assignments SET owner=?,fence=?,bindings=? WHERE task=?", (actor, fence, json_text(value), name))
         self.store.event(name, "research_task_claimed", {"actor": actor, "fence": fence})
         return {"task": name, "fence": fence}
 
     def transition(self, action, actor, main, args):
         keys(args, "task fence" + {"transfer": " to", "finish": " result", "cancel": " reason"}.get(action, ""), action)
-        if action in ("cancel", "release") and main:
+        if action in ("cancel", "release"):
             name = ident(args.get("task"))
             current = self.assignment(name)
             fence = bounded_int(args.get("fence"), 0, 2**53 - 1, "claim generation")
             require(current is not None and current["fence"] == fence, "task generation changed")
+            if current["owner"] != actor:
+                rows, scopes = self.store.tasks(), self.todo_scopes()
+                require(self.todo_access(actor, name, rows, scopes, manage=True), "outside your Todo scope")
+                require(current["owner"] is None or self.todo_authority(name, rows, scopes)[0] is None,
+                        "only the current owner may release or cancel active work in a managed Todo subtree")
         else:
             current = self.owned(actor, args)
             name = current["task"]
@@ -876,6 +1156,8 @@ class Project:
         row_state = self.db.execute("SELECT state FROM tasks WHERE id=?", (name,)).fetchone()[0]
         require(row_state == "claimed" or action == "cancel" and row_state == "queued", "task is not active")
         if action == "transfer":
+            require(not self.todo_authority(name, self.store.tasks(), self.todo_scopes())[0],
+                    "park the active task before assigning it to another Agent inside a managed Todo subtree")
             owner = self.assignee(args.get("to"))
             require(owner != actor and self.db.execute("SELECT 1 FROM ru_assignments WHERE owner=?", (owner,)).fetchone() is None,
                     "recipient already has a claim")
@@ -899,7 +1181,7 @@ class Project:
         self.db.execute("UPDATE tasks SET state=?,started=CASE WHEN ?='queued' THEN NULL ELSE started END,"
                         "allocation=CASE WHEN ?='claimed' THEN allocation ELSE NULL END,stopped=?,reason=?,result=? WHERE id=?",
                         (state, state, state, stopped, reason, json_text(completion) if completion else None, name))
-        self.db.execute("UPDATE ru_assignments SET owner=?,fence=?,result=? WHERE task=?", (owner, fence, result, name))
+        self.write_assignment("UPDATE ru_assignments SET owner=?,fence=?,result=? WHERE task=?", (owner, fence, result, name))
         if action == "cancel" and self.has_table("ru_todo_assignees"):
             self.db.execute("DELETE FROM ru_todo_assignees WHERE task=?", (name,))
         event = self.store.event(name, f"research_task_{action}", {"actor": actor, "owner": owner,
@@ -991,6 +1273,8 @@ class Project:
             return self.board(actor, task, revision=revision, before=before)
         if action == "todo_create":
             return self.todo_create(actor, *todo_create_args(args))
+        if action == "todo_order":
+            return self.todo_order(actor, args)
         if action in ("revise", "reopen"):
             return self.update_task(action, actor, main, args, origin=origin)
         if action == "assign":

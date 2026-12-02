@@ -7,11 +7,12 @@ import { type KeyEvent, signal, UiNode } from "@oh-my-pi/pi-tui";
 import { getAgentDir } from "@oh-my-pi/pi-utils";
 import { createHash, randomUUID } from "node:crypto";
 import { watch, type FSWatcher } from "node:fs";
-import { basename, dirname, isAbsolute, join } from "node:path";
+import { realpath } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { readLanguage, setLanguage, tr } from "./control_center_i18n";
 import { inProject, projectDriver, type ProjectActor, type ProjectDriver } from "./research_project_client";
 
-const OPERATIONS = ["contact", "discover", "profile", "match", "subscribe", "send", "inbox", "ack", "wait", "request", "respond", "bind", "deliver", "reopen", "team", "access_request", "access_status"] as const;
+const OPERATIONS = ["contact", "discover", "profile", "match", "subscribe", "send", "inbox", "ack", "wait", "request", "respond", "bind", "deliver", "reopen", "team", "access_request", "access_status", "start_session", "resume_session", "session_status"] as const;
 const TIP = "research-ultra:network-tip:v1";
 const ACCESS_TIMEOUT = 30_000;
 const CONTACT_WAIT_SECONDS = 45;
@@ -20,8 +21,12 @@ const ACCESS_DEFAULT = "discover,message";
 
 type NetworkActor = (ctx: ExtensionContext) => ProjectActor | undefined;
 type NetworkResult = Record<string, unknown>;
-type Channel = "actor" | "access-ui" | "continuation-native" | "continuation-worker";
+type Channel = "actor" | "access-ui" | "continuation-native" | "continuation-worker" | "session-native";
 type LocalMode = "manual" | "online";
+interface NetworkService {
+	call(channel: Channel, action: string, data: object, origin?: ProjectActor, signal?: AbortSignal, timeout?: number): Promise<NetworkResult>;
+	sync(channel: Channel, action: string, data: object, origin?: ProjectActor): NetworkResult;
+}
 interface NativeSource {
 	leaf: string | null;
 	goal: { id: string; digest: string; state: string } | null;
@@ -45,6 +50,8 @@ interface Presence {
 	dirty: boolean;
 	accessDirty: boolean;
 	accessBusy: boolean;
+	accessCursor: number;
+	accessReplay?: boolean;
 	receiver?: Receiver;
 	lifetime: AbortController;
 }
@@ -74,14 +81,15 @@ async function confirmAccess(ctx: ExtensionContext, offer: AccessOffer, lifetime
 				new UiNode("text", { text: tr`Requested by project ${offer.project}`, wrap: "word" }),
 				new UiNode("text", { text: tr`Session ${offer.session}`, wrap: "word" }),
 				new UiNode("text", { text: tr`Project permissions for both sides: ${offer.scopes.join(", ")}`, wrap: "word" }),
-				new UiNode("text", { spans: () => [{ t: tr`[Y] Approve (default)   [N] Deny   ·   Auto-approve in ${seconds()}s`, s: "accent" }], wrap: "word" }),
+				new UiNode("text", { spans: () => [{ t: tr`[Y] Approve   [N] Deny   ·   Stays pending after ${seconds()}s`, s: "accent" }], wrap: "word" }),
 			];
 			return new UiNode("col", {
 				onKey: (key: KeyEvent) => {
 					if (key.kind !== "press") return true;
 					const id = key.id.toLowerCase();
-					if (id === "y" || id === "shift+y" || id === "enter") done("yes");
-					if (id === "n" || id === "shift+n" || id === "escape" || id === "ctrl+c") done("no");
+					if (id === "y" || id === "shift+y") done("yes");
+					if (id === "n" || id === "shift+n") done("no");
+					if (id === "escape" || id === "ctrl+c") done("timeout");
 					return true;
 				},
 				children: rows,
@@ -147,14 +155,15 @@ async function waitForEvent(path: string, seconds: number, lookup: () => Promise
 	}
 }
 
-function networkDriver(project: ProjectDriver) {
+function networkDriver(project: ProjectDriver): NetworkService | undefined {
 	const db = process.env.OMP_RU_NETWORK_DB;
 	if (!db || !isAbsolute(db)) return;
 	const argv = [project.python, "-B", join(dirname(project.driver), "research_network.py"), "--db", db,
 		"--project", project.root, ...(project.knowledge ? ["--knowledge", project.knowledge] : [])];
 	const env = { PATH: process.env.PATH, SYSTEMROOT: process.env.SYSTEMROOT, HOME: process.env.HOME,
 		USERPROFILE: process.env.USERPROFILE, TEMP: process.env.TEMP, TMP: process.env.TMP,
-		PYTHONIOENCODING: "utf-8", OMP_RU_NETWORK_DB: db, OMP_RU_KNOWLEDGE_DB: project.knowledge };
+		PYTHONIOENCODING: "utf-8", OMP_RU_NETWORK_DB: db, OMP_RU_KNOWLEDGE_DB: project.knowledge,
+		OMP_RU_NATIVE_OMP: process.env.OMP_RU_NATIVE_OMP };
 	const encode = (action: string, data: object, origin?: ProjectActor) => {
 		const input = JSON.stringify({ origin, action, data });
 		if (Buffer.byteLength(input) > 65536) throw new Error("Collaboration arguments exceed 64 KiB.");
@@ -167,7 +176,10 @@ function networkDriver(project: ProjectDriver) {
 	return {
 		async call(channel: Channel, action: string, data: object, origin?: ProjectActor, signal?: AbortSignal, timeout = 8000) {
 			const bound = AbortSignal.timeout(timeout);
-			const child = Bun.spawn([...argv, channel], { cwd: project.root, env,
+			const launching = channel === "actor" && (action === "start_session" || action === "resume_session");
+			if (launching && !process.env.OMP_RU_NATIVE_OMP) throw new Error("Start or resume requires the verified Research Ultra launcher.");
+			const child = Bun.spawn([...argv, channel], { cwd: project.root,
+				env: launching ? { ...process.env, ...env, PYTHONPATH: undefined, PYTHONNOUSERSITE: "1" } : env,
 				stdin: new Blob([encode(action, data, origin)]), stdout: "pipe", stderr: "pipe",
 				signal: signal ? AbortSignal.any([signal, bound]) : bound });
 			const [code, text, diagnostic] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
@@ -340,14 +352,22 @@ export function installNetwork(pi: ExtensionAPI, project: ProjectDriver, identit
 		void (async () => {
 			while (active.accessDirty && attached(ctx, active)) {
 				active.accessDirty = false;
-				const result = await call(active.origin, "pending", {}, signal, 2000, true);
+				const after = active.accessReplay ? 0 : active.accessCursor;
+				active.accessReplay = false;
+				const result = await call(active.origin, "pending", { after }, signal, 2000, true);
 				if (!attached(ctx, active) || result.pending === null) continue;
 				const offer = accessOffer(result.pending);
 				if (!offer) throw new Error("Invalid authorization request.");
+				active.accessCursor = offer.request;
 				setLanguage(await readLanguage(languageFile));
 				if (!attached(ctx, active)) return;
 				const answer = await confirmAccess(ctx, offer, signal);
 				if (!answer || !await inProject(project, ctx) || !attached(ctx, active)) return;
+				if (answer === "timeout") {
+					reportAccess(ctx, { request: offer.request, state: "pending" });
+					active.accessDirty = true;
+					continue;
+				}
 				const decision = await call(active.origin, "decide", { request: offer.request, answer }, signal, 4000, true);
 				if (!attached(ctx, active)) return;
 				reportAccess(ctx, decision);
@@ -355,7 +375,11 @@ export function installNetwork(pi: ExtensionAPI, project: ProjectDriver, identit
 			}
 		})().catch(() => {
 			if (attached(ctx, active)) ctx.ui.notify(tr("Could not check or record cross-project authorization."), "warning");
-		}).finally(() => { active.accessBusy = false; scanContinuation(ctx, active); });
+		}).finally(() => {
+			active.accessBusy = false;
+			if (active.accessDirty && attached(ctx, active)) scanAccess(ctx, active);
+			else scanContinuation(ctx, active);
+		});
 	}
 
 	function reset() {
@@ -379,7 +403,7 @@ export function installNetwork(pi: ExtensionAPI, project: ProjectDriver, identit
 				model: ctx.model?.id, effort: pi.getThinkingLevel() });
 			if (generation !== currentGeneration || ctx.sessionManager.getSessionId() !== origin.session ||
 				typeof opened.signal !== "string" || !isAbsolute(opened.signal)) return;
-			const next: Presence = { origin, path: opened.signal, dirty: true, accessDirty: false, accessBusy: false, lifetime: new AbortController() };
+			const next: Presence = { origin, path: opened.signal, dirty: true, accessDirty: false, accessBusy: false, accessCursor: 0, lifetime: new AbortController() };
 			const owner = ctx.hasUI && ctx.mode === "tui" && origin.role === "main" ? ownerFor(ctx) : undefined;
 			if (owner && !owner.sessionManager.isOwnedElsewhere() &&
 				owner.sessionManager.getSessionFile() && isSessionLeaseHeld(origin.session) === true) {
@@ -429,7 +453,40 @@ export function installNetwork(pi: ExtensionAPI, project: ProjectDriver, identit
 		const receiver = active.receiver;
 		if (receiver) return receiverCall(active, receiver, "detach", { source: receiver.source }).catch(() => {});
 	}
-	pi.on("session_start", (_event, ctx) => start(ctx));
+	let opening = process.env.OMP_RU_SESSION_WINDOW;
+	delete process.env.OMP_RU_SESSION_WINDOW;
+	pi.on("session_start", async (_event, ctx) => {
+		if (opening !== undefined) {
+			const raw = opening;
+			opening = undefined;
+			const owner = ownerFor(ctx), origin = identity(ctx);
+			const stopModel = owner?.agent.addBeforeModelCall(() => ({ stop: true as const, reason: "Checking the exact native session." }));
+			let expected: unknown;
+			try {
+				expected = JSON.parse(raw);
+				if (!owner || !origin || !ctx.hasUI || ctx.mode !== "tui" || !await inProject(project, ctx) ||
+					owner.sessionManager.loadedMalformedRecords !== 0 || owner.sessionManager.isOwnedElsewhere() ||
+					isSessionLeaseHeld(origin.session) !== true || !expected || typeof expected !== "object") {
+					throw new Error("The exact native writing lease or journal is unavailable.");
+				}
+				const receipt = await service.call("session-native", "opened", {
+					...expected, source: sourceFor(pi, owner), pid: process.pid,
+				}, origin);
+				if (receipt.state !== "opened") throw new Error("Native terminal opening could not be verified.");
+				stopModel?.();
+			} catch (error) {
+				if (origin && expected && typeof expected === "object") {
+					await service.call("session-native", "open_failed", {
+						...expected, pid: process.pid, reason: errorText(error).slice(0, 240),
+					}, origin, undefined, 1500).catch(() => {});
+				}
+				ctx.ui.notify(errorText(error), "warning");
+				ctx.shutdown();
+				return;
+			}
+		}
+		start(ctx);
+	});
 	pi.on("session_before_switch", (_event, ctx) => remember(ctx));
 	const reattach = (_event: unknown, ctx: ExtensionContext) => {
 		const old = reset();
@@ -441,6 +498,15 @@ export function installNetwork(pi: ExtensionAPI, project: ProjectDriver, identit
 	};
 	pi.on("session_switch", reattach);
 	pi.on("session_clear", reattach);
+	pi.on("session_before_shutdown", async (_event, ctx) => {
+		const active = presence, receiver = active?.receiver;
+		if (!active || !receiver || !attached(ctx, active)) return;
+		remember(ctx);
+		if (receiver.source.journal && receiver.source.leaf) {
+			await receiverCall(active, receiver, "prepare_exit", { source: receiver.source }).catch(() => {});
+		}
+	});
+
 	pi.on("session_shutdown", async (_event, ctx) => {
 		remember(ctx);
 		const old = reset();
@@ -537,8 +603,16 @@ export function installNetwork(pi: ExtensionAPI, project: ProjectDriver, identit
 				ctx.ui.notify(tr`This session ID: ${origin.session}`, "info");
 				return;
 			}
+			if (target === "pending" && value === undefined) {
+				const active = await connect(ctx, origin);
+				if (active && attached(ctx, active)) {
+					active.accessReplay = true;
+					scanAccess(ctx, active);
+				}
+				return;
+			}
 			if (extra || (target === "status" && !/^[1-9]\d*$/u.test(value ?? ""))) {
-				ctx.ui.notify(tr("Use /network-access <session-id> [scopes] or /network-access status <request-id>."), "warning");
+				ctx.ui.notify(tr("Use /network-access <session-id> [scopes], pending, or status <request-id>."), "warning");
 				return;
 			}
 			try {
@@ -564,11 +638,19 @@ export function installNetwork(pi: ExtensionAPI, project: ProjectDriver, identit
 			"Use subscribe {tags,projects?} for released questions on exact topics from approved projects. An empty tags list removes the subscription. Open an opportunity by its inbox notice ID before offering help.",
 			"Address exact actor IDs with send. Use a stable key per intent. Use inbox for pending entries and to read an exact message and replyTo for its explicit reply; ack after processing.",
 			"Open a scoped request with a question, context, deliverable, acceptance and applicable RU-SKB versions. Respond in the receiving project. Bind a local unclaimed Todo revision and deliver its committed result. A dependency requires current independent acceptance.",
+			"To share or delegate a goal, first join the source project with research_project join. Add goal:{id,revision} to send or request using the current revision. Open the exact inbox message or request for the frozen title, criterion and source project. Keep the inbound message ID for fromNetwork citations, or bind through the original request ID and revision. An identical retry refers to the original share.",
 			"Use wait with a finite seconds bound and optional after cursor. Waiting returns durable IDs. Open the original evidence before acting. Team connects authorized peers on the same question.",
 			"To request specific cross-project permissions, use access_request {session,scopes,key} with the exact receiving main-session ID. Only that terminal decides. Use access_status {request} for the result.",
+			"To open a native session for an explicitly requested registered project, use start_session {project,key,delegation?} or resume_session {project,session,branch,key} with the exact saved native session and branch leaf. The target operator approves each action separately. A ready receipt identifies a persistent native journal and does not submit a prompt. Use session_status {receipt} to check a lost response. The target operator can verify an unconfirmed original with network session-recover <receipt>.",
+			"Optional start_session delegation freezes a source Todo subtree using {task,revision,question,context,deliverable,acceptance,evidence?,resources}. Resources are integer ceilings including agent for the bound leaf and its distinct declared local prerequisites. CPU, RAM and other named reservations keep their scheduler names; GPU totals use gpu_devices, gpu_vram_mib and gpu_slots. Delivery to the ready recipient requires the existing delegation authorization. Repeat the exact original arguments and key after approval or recovery.",
 			"Read skill://research-ultra/COLLABORATION-IMPACT.zh-CN.md for delivery receipts and permissions.",
 		].join(" "),
-		parameters: pi.zod.object({ operation: pi.zod.enum(OPERATIONS), data: pi.zod.record(pi.zod.string(), pi.zod.unknown()).optional() }),
+		parameters: pi.zod.object({
+			operation: pi.zod.enum(OPERATIONS),
+			data: pi.zod.object({
+				goal: pi.zod.object({ id: pi.zod.string(), revision: pi.zod.number().int().min(1).max(2_147_483_647) }).strict().optional(),
+			}).passthrough().optional(),
+		}),
 		execute: async (_id, { operation, data }, signal, _update, ctx) => {
 			const origin = identity(ctx);
 			if (!origin) return reply({ error: "This Agent role is outside the collaboration network." }, true);
@@ -582,7 +664,8 @@ export function installNetwork(pi: ExtensionAPI, project: ProjectDriver, identit
 				const active = await connect(ctx, origin);
 				if (!active || !attached()) return reply({ status: "session_changed" });
 				if (operation !== "wait") {
-					const result = await call(origin, operation, data ?? {}, signal);
+					const launching = operation === "start_session" || operation === "resume_session";
+					const result = await call(origin, operation, data ?? {}, signal, launching ? 30_000 : undefined);
 					if (operation === "contact" && result.state === "pending" && typeof result.request === "number" && !waiting && attached()) {
 						waiting = true;
 						try {
@@ -623,12 +706,74 @@ export function installNetwork(pi: ExtensionAPI, project: ProjectDriver, identit
 	});
 }
 
-/** Explicit actuation entry loaded only by the verified operator CLI. */
+/** Fixed, zero-input native launch. The parent closes the transport after the durable receipt. */
+function sessionBootstrap(pi: ExtensionAPI, project: ProjectDriver, service: NetworkService, token: string) {
+	pi.on("tool_call", () => ({ block: true, reason: "Session readiness does not execute tools." }));
+	pi.on("session_start", async (_event, ctx) => {
+		const owner = ownerFor(ctx);
+		const manager = owner?.sessionManager;
+		let status = "unconfirmed";
+		let stage = "session_start";
+		try {
+			if (!owner || !manager || ctx.mode !== "rpc" || ctx.hasUI || relative(project.root, await realpath(ctx.cwd))) {
+				throw new Error("The native main session is outside its registered checkout.");
+			}
+			owner.agent.addBeforeModelCall(() => ({ stop: true as const, reason: "Session readiness does not request model inference." }));
+			await pi.setActiveTools([]);
+			owner.agent.setTools([]);
+			owner.setAdvisorEnabled(false);
+			const session = manager.getSessionId();
+			const origin = { session, root: session, native: ctx.agent.id, role: "main", depth: 0 };
+			const call = (action: string, data: object = {}) => service.call("session-native", action, { token, ...data }, origin, undefined, 2500);
+			stage = "reservation";
+			const expected = await call("prepare");
+			stage = "identity";
+			const file = manager.getSessionFile();
+			if (expected.state !== "reserved" || !file || !isAbsolute(file) || manager.loadedMalformedRecords !== 0 ||
+				(expected.operation === "resume_session" && (expected.session !== session || expected.branch !== manager.getLeafId() ||
+					typeof expected.journal !== "string" || relative(expected.journal, await realpath(file))))) {
+				throw new Error("Native launch opened a different or unverifiable journal or branch.");
+			}
+			stage = "lease";
+			if (manager.isOwnedElsewhere()) {
+				await call("refuse", { reason: "already_attached" });
+				status = "already_attached";
+			} else {
+				if (isSessionLeaseHeld(session) !== true) throw new Error("The native writing lease could not be verified.");
+				const owned = await call("claimed", { source: { ...sourceFor(pi, owner), journal: file } });
+				if (owned.state !== "claimed") throw new Error("The exact native journal lease changed.");
+				stage = "persistence";
+				await manager.ensureOnDisk();
+				await manager.flush();
+				if (manager.getSessionId() !== session || manager.getSessionFile() !== file || !manager.isSessionConfirmedOnDisk() ||
+					manager.isOwnedElsewhere() || isSessionLeaseHeld(session) !== true) {
+					throw new Error("Native journal ownership or persistence changed.");
+				}
+				stage = "receipt";
+				const receipt = await call("ready", { source: sourceFor(pi, owner) });
+				status = receipt.state === "ready" ? "ready" : "unconfirmed";
+			}
+		} catch {
+			// The reservation stays fenced when the startup cannot prove its outcome.
+		} finally {
+			try { manager?.seal(); }
+			finally { process.stdout.write(`RU_SESSION_RESULT ${JSON.stringify({ status, stage })}\n`); }
+		}
+	});
+}
+
+/** Explicit actuation entry loaded by the verified native launcher. */
 export default function detachedReceiver(pi: ExtensionAPI) {
 	const run = process.env.OMP_RU_CONTINUATION_RUN;
 	const project = projectDriver();
 	const service = project && networkDriver(project);
-	if (!run || !/^[a-f0-9]{32}$/u.test(run) || !project || !service) return;
+	if (!project || !service) return;
+	const launchToken = process.env.OMP_RU_SESSION_TOKEN;
+	if (launchToken && /^[a-f0-9]{32}$/u.test(launchToken)) {
+		sessionBootstrap(pi, project, service, launchToken);
+		return;
+	}
+	if (!run || !/^[a-f0-9]{32}$/u.test(run)) return;
 	pi.on("tool_call", () => ({ block: true, reason: "Detached receiver tool execution is disabled." }));
 	let started = false;
 	async function respond(ctx: ExtensionContext) {

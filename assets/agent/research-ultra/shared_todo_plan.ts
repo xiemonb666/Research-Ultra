@@ -2,20 +2,24 @@ import type { TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
 import { language, term, tr } from "./control_center_i18n";
 import type { PanelBrowser, PanelItem } from "./control_center_panels";
 import type { TaskRow } from "./control_center_tasks";
-import type { TodoNode, TodoView } from "./control_center_todo";
+import type { TodoEvidence, TodoNode, TodoOwner, TodoView } from "./control_center_todo";
 import type { Row, Section, Tone } from "./control_center_view";
 
 export const PLAN_ENTRY = "research-ultra:todo-plan:v1";
+export const PRIVATE_TODO_ENTRY = "research-ultra:todo-private:v1";
 export const SHARED_TASK_ID = /^[a-z0-9][a-z0-9_-]{0,71}$/;
 export interface PlanPlacement { task: string; phase?: string; plan?: string | null }
-export interface BranchPlan { root?: string; checkout?: string; placements: PlanPlacement[] }
+export const TODO_FOCI = ["whole", "mine", "session"] as const;
+export type TodoFocus = typeof TODO_FOCI[number];
+export interface BranchPlan { root?: string; checkout?: string; focus?: TodoFocus; placements: PlanPlacement[] }
 export const EMPTY_PLAN: BranchPlan = { placements: [] };
 
 export function parseBranchPlan(data: unknown): BranchPlan | undefined {
 	if (!data || typeof data !== "object") return;
-	const { root, checkout, placements } = data as { root?: unknown; checkout?: unknown; placements?: unknown };
+	const { root, checkout, focus, placements } = data as Partial<Record<"root" | "checkout" | "focus" | "placements", unknown>>;
 	if (root !== undefined && (typeof root !== "string" || !SHARED_TASK_ID.test(root))) return;
 	if (checkout !== undefined && (typeof checkout !== "string" || !/^[a-f0-9]{64}$/u.test(checkout))) return;
+	if (focus !== undefined && focus !== "mine" && focus !== "session" && focus !== "whole") return;
 	if (!Array.isArray(placements) || placements.length > 512) return;
 	const ids = new Set<string>();
 	for (const row of placements) {
@@ -26,7 +30,7 @@ export function parseBranchPlan(data: unknown): BranchPlan | undefined {
 		if (ids.has(key)) return;
 		ids.add(key);
 	}
-	return { root, checkout, placements };
+	return { root, checkout, ...(focus === undefined ? {} : { focus }), placements };
 }
 
 export function withTodoRoot(branch: BranchPlan, root: string | undefined, previous = branch.root): BranchPlan {
@@ -43,15 +47,15 @@ export function selectTodoRoot(view: TodoView | undefined, session: string, bran
 	if (branch.root || !view) return branch.root;
 	let best: string | undefined;
 	let rank = 0;
-	// The projection orders roots by creation and stable ID. Newest wins ties.
-	for (let i = view.roots.length - 1; i >= 0; --i) {
-		const id = view.roots[i]!;
+	for (let i = view.order.length - 1; i >= 0; --i) {
+		const id = view.order[i]!;
 		const candidate = view.nodes.get(id)!;
-		if (candidate.creatorRoot !== session || candidate.task.kind !== "research-agent") continue;
+		const ownScope = candidate.scopeRoot === id && candidate.scopeOwner?.session === session;
+		if ((!ownScope && (candidate.parent !== null || candidate.creatorRoot !== session)) || candidate.task.kind !== "research-agent") continue;
 		const { total, counts } = candidate;
 		const open = total - counts.delivered - counts.verified - counts.cancelled - counts.other;
 		const score = (counts.running || counts.claimed || counts.owner_unknown || candidate.task.state === "claimed" ? 4 : open > 0 ? 2 : 0)
-			+ (candidate.state === "group" ? 2 : 1);
+			+ (candidate.state === "group" ? 2 : 1) + (ownScope ? 8 : 0);
 		if (score > rank) { best = id; rank = score; }
 	}
 	return best;
@@ -87,25 +91,52 @@ interface PlanNode {
 	phase: boolean;
 	active: boolean;
 	done: number;
-	verified: number;
+	delivered: number;
+	blocked: number;
+	cancelled: number;
 	total: number;
 	link?: TaskRow["deps"][number];
 }
 
 export interface UnifiedPlan {
 	root?: string;
+	shared: boolean;
+	focus: TodoFocus;
+	nextAction: TodoNextAction | null;
 	legacy?: PlanNode;
 	stages: PlanNode[];
 	background?: PlanNode;
 	history: PlanNode[];
 	active?: PlanNode;
 	done: number;
+	delivered: number;
+	blocked: number;
+	cancelled: number;
 	total: number;
 	missing: string[];
 	historyCount: number;
 }
 
+interface TodoNextAction {
+	task: string;
+	revision: number;
+	action: "claim" | "review" | "unblock" | "check";
+	role: string;
+	criterion: string | null;
+	blocker: string | null;
+	evidence: readonly TodoEvidence[] | null;
+	source: { tool: "research_lookup"; operation: "board"; data: { task: string; revision: number } };
+}
+
 const localize = (zh: string, en: string) => language() === "zh-CN" ? zh : en;
+
+export function todoFocusLabel(focus: TodoFocus) {
+	switch (focus) {
+		case "mine": return localize("我的", "Mine");
+		case "session": return localize("本会话", "This session");
+		case "whole": return localize("整个计划", "Whole plan");
+	}
+}
 
 type FormatPhase = (name: string, position: number) => string;
 interface TextLayout {
@@ -116,10 +147,30 @@ interface TextLayout {
 const clean = (value: string) => Bun.stripANSI(value).replace(/[\r\n\t]/gu, " ").replace(/[\x00-\x1f\x7f-\x9f]/gu, "");
 
 function node(id: string, title: string, phase = false): PlanNode {
-	return { id, title, phase, children: [], done: 0, verified: 0, total: 0, active: false };
+	return { id, title, phase, children: [], done: 0, delivered: 0, blocked: 0, cancelled: 0, total: 0, active: false };
 }
 
-export function unifiedPlan(local: readonly TodoPhase[], view: TodoView | undefined, session: string, plan: BranchPlan): UnifiedPlan {
+function matchesFocus(node: TodoNode, focus: TodoFocus, session: string, actor: string | undefined) {
+	const matches = (person?: TodoOwner) => Boolean(person && (focus === "mine" ? person.id === actor : (person.root ?? person.session) === session));
+	if (matches(node.owner) || matches(node.assignee) || matches(node.scopeOwner)) return true;
+	if (node.scopeOwner || node.owner || node.assignee) return false;
+	return focus === "mine" ? matches(node.creator) : node.creatorRoot === session;
+}
+
+function nextStep(entry: TodoNode | undefined): [rank: number, action: TodoNextAction["action"], blocker: string | null] | undefined {
+	if (!entry?.task.todo || entry.task.revision === undefined) return;
+	if (entry.task.blocked) return [3, "unblock", entry.task.blocked];
+	switch (entry.state) {
+		case "ready": case "parked": case "assigned": return [5, "claim", null];
+		case "delivered": return [4, "review", null];
+		case "claimed": case "running": return [2, "check", "work is in progress"];
+		case "owner_unknown": return [2, "check", "current claim owner status is unknown"];
+		case "other": return [1, "unblock", entry.task.review ?? entry.task.reason ?? entry.task.state];
+	}
+}
+
+export function unifiedPlan(local: readonly TodoPhase[], view: TodoView | undefined, session: string, plan: BranchPlan, actor?: string): UnifiedPlan {
+	const focus = plan.focus ?? "whole";
 	const selectedPlan = selectTodoRoot(view, session, plan);
 	const shared = Boolean(view?.shared || selectedPlan || plan.placements.length);
 	const localStages = local.map((phase, index) => {
@@ -128,14 +179,15 @@ export function unifiedPlan(local: readonly TodoPhase[], view: TodoView | undefi
 			const step = node(`local:${index}:${itemIndex}`, item.content);
 			step.local = item;
 			step.total = 1;
-			step.done = Number(item.status === "completed" || item.status === "abandoned");
+			step.done = Number(item.status === "completed");
+			step.cancelled = Number(item.status === "abandoned");
 			step.active = item.status === "in_progress";
 			return step;
 		});
 		return stage;
 	}).filter(stage => stage.children.length > 0);
 	const stages: PlanNode[] = shared ? [] : localStages;
-	const legacy = shared && localStages.length ? node("legacy-checklist", localize("历史本地清单（仅此分支）", "Legacy local checklist (this branch only)"), true) : undefined;
+	const legacy = shared && localStages.length ? node("legacy-checklist", localize("私有清单（仅此分支）", "Private checklist (this branch only)"), true) : undefined;
 	if (legacy) legacy.children = localStages;
 	const included = new Set<string>();
 	const pending: string[] = [];
@@ -160,20 +212,32 @@ export function unifiedPlan(local: readonly TodoPhase[], view: TodoView | undefi
 		const entry = view!.nodes.get(id)!;
 		for (const child of entry.children) pending.push(child);
 	}
+	const focused = new Set<string>();
+	if (view && focus !== "whole") {
+		for (let index = view.order.length - 1; index >= 0; index--) {
+			const id = view.order[index]!;
+			if (!included.has(id)) continue;
+			const entry = view.nodes.get(id)!;
+			if (entry.children.some(child => focused.has(child)) || matchesFocus(entry, focus, session, actor)) focused.add(id);
+		}
+	}
 	const roots = new Map<string, PlanNode>();
 	const history: PlanNode[] = [];
 	const background = node("background", localize("后台实验", "Background experiments"), true);
 	const historical = new Map<string, PlanNode>();
 	let historyCount = 0;
-	for (const entry of view?.nodes.values() ?? []) {
-		const id = entry.task.id;
+	for (const id of view?.order ?? []) {
+		if (focus !== "whole" && !focused.has(id)) continue;
+		const entry = view!.nodes.get(id)!;
 		const result = node(`task:${id}`, entry.task.title || id, entry.state === "group");
 		result.shared = entry;
 		result.active = entry.state === "running" || entry.state === "claimed" && entry.owner?.status === "running";
 		if (entry.state !== "group") {
 			result.total = 1;
-			result.verified = Number(entry.state === "verified");
-			result.done = Number(entry.state === "delivered" || entry.state === "verified" || entry.state === "cancelled");
+			result.done = Number(entry.state === "verified");
+			result.delivered = Number(entry.state === "delivered");
+			result.blocked = Number(entry.state === "blocked");
+			result.cancelled = Number(entry.state === "cancelled");
 		}
 		if (included.has(id)) roots.set(id, result);
 		else if (entry.task.kind !== "research-agent" && (entry.task.state === "running" || entry.task.state === "external" || entry.task.state === "uncertain")) {
@@ -223,21 +287,37 @@ export function unifiedPlan(local: readonly TodoPhase[], view: TodoView | undefi
 	let selected: PlanNode | undefined;
 	let pendingTask: PlanNode | undefined;
 	let rank = 0;
+	let nextAction: TodoNextAction | null = null;
+	let actionRank = 0;
 	const order = [...current].reverse();
 	const all: PlanNode[] = [];
 	while (order.length) {
 		const item = order.pop()!;
 		all.push(item);
-		const score = item.active ? 3 : item.shared?.state === "claimed" ? 2 : 0;
+		const entry = item.shared;
+		const step = nextStep(entry);
+		if (step && step[0] > actionRank) {
+			const [score, action, blocker] = step;
+			const { id: task, revision } = entry!.task;
+			const { criterion, evidence, role } = entry!.task.todo!;
+			const data = { task, revision: revision! };
+			actionRank = score;
+			nextAction = { ...data, action, role: action === "review" ? "independent reviewer" : role, criterion, blocker, evidence,
+				source: { tool: "research_lookup", operation: "board", data } };
+		}
+		const score = item.active ? 4 : item.shared?.state === "claimed" ? 3
+			: item.shared?.state === "ready" || item.shared?.state === "parked" ? 2 : 0;
 		if (score > rank) { selected = item; rank = score; }
-		if (pendingTask === undefined && item.total > item.done) pendingTask = item;
+		if (pendingTask === undefined && item.total > item.done + item.cancelled) pendingTask = item;
 		for (let i = item.children.length - 1; i >= 0; --i) order.push(item.children[i]!);
 	}
 	for (let i = all.length - 1; i >= 0; --i) {
 		const item = all[i]!;
 		for (const child of item.children) {
 			item.done += child.done;
-			item.verified += child.verified;
+			item.delivered += child.delivered;
+			item.blocked += child.blocked;
+			item.cancelled += child.cancelled;
 			item.total += child.total;
 			item.active ||= child.active;
 		}
@@ -245,19 +325,14 @@ export function unifiedPlan(local: readonly TodoPhase[], view: TodoView | undefi
 	// An explicit plan root is a container. Its immediate phase groups carry
 	// the same Roman numerals and per-phase counters as native phases.
 	const root = selectedPlan ? roots.get(selectedPlan) : undefined;
-	if (root?.phase && root.children.some(item => item.phase)) {
+	if (root?.phase && root.children.length && root.children.every(item => item.phase)) {
 		const index = current.indexOf(root);
-		const groups = root.children.filter(item => item.phase);
-		const own = root.children.filter(item => !item.phase);
-		if (index >= 0) {
-			for (const group of groups) { root.done -= group.done; root.verified -= group.verified; root.total -= group.total; }
-			root.children = own;
-			root.active = own.some(item => item.active);
-			current.splice(index, 1, ...(own.length ? [root, ...groups] : groups));
-		}
+		if (index >= 0) current.splice(index, 1, ...root.children);
 	}
-	return { root: selectedPlan, legacy, stages: current, background: background.children.length ? background : undefined, history,
+	return { root: selectedPlan, shared, focus, nextAction, legacy, stages: current, background: background.children.length ? background : undefined, history,
 		active: selected ?? pendingTask, done: current.reduce((sum, stage) => sum + stage.done, 0),
+		delivered: current.reduce((sum, stage) => sum + stage.delivered, 0), blocked: current.reduce((sum, stage) => sum + stage.blocked, 0),
+		cancelled: current.reduce((sum, stage) => sum + stage.cancelled, 0),
 		total: current.reduce((sum, stage) => sum + stage.total, 0), missing, historyCount };
 }
 
@@ -295,7 +370,7 @@ export function todoStateLabel(entry: TodoNode, locale = language()): string {
 
 function attribution(item: PlanNode): string {
 	const entry = item.shared ?? item.linkTarget;
-	if (item.phase || entry?.state === "group") return "";
+	if (item.phase || entry?.state === "group") return entry?.scopeOwner ? `${localize("负责人", "managed by")} ${clean(entry.scopeOwner.label)}` : "";
 	if (item.local) return localize("当前会话 · 无共享认领", "current session · no shared claim");
 	const status = entry ? todoStateLabel(entry) : "";
 	if (entry?.owner) {
@@ -316,18 +391,26 @@ function attribution(item: PlanNode): string {
 	return localize("缺少归属记录", "attribution unavailable");
 }
 
-function phaseTitle(item: PlanNode, index: number, count: number, formatPhase: FormatPhase) {
-	const title = clean(item.title);
-	return `${count > 1 ? formatPhase(title, index + 1) : title} · ${item.done}/${item.total}${item.verified ? ` · ${item.verified} ${localize("验收", "verified")}` : ""}`;
+function progressLabel(item: Pick<PlanNode, "done" | "total" | "delivered" | "blocked" | "cancelled">, shared: boolean) {
+	return `${item.done}/${item.total} ${shared ? localize("已验收", "verified") : localize("已勾选", "checked")}` +
+		(item.delivered ? ` · ${item.delivered} ${localize("待验收", "awaiting review")}` : "") +
+		(item.blocked ? ` · ${item.blocked} ${localize("受阻", "blocked")}` : "") +
+		(item.cancelled ? ` · ${item.cancelled} ${localize("取消", "cancelled")}` : "");
+}
+
+function phaseTitle(item: PlanNode, index: number, count: number, formatPhase: FormatPhase, shared: boolean) {
+	const title = clean(item.title), owner = attribution(item);
+	return `${count > 1 ? formatPhase(title, index + 1) : title} · ${progressLabel(item, shared)}${owner ? ` · ${owner}` : ""}`;
 }
 
 export function planHud(plan: UnifiedPlan, width: number, height: number, expanded: boolean, detailed: boolean, textLayout: TextLayout, formatPhase: FormatPhase): Row[] {
 	const { measure: visibleWidth, truncate, wrap } = textLayout;
-	const header = localize("TODO · 当前科研计划", "TODO · Current research plan");
-	if (!plan.stages.length && !plan.missing.length) return [];
+	const header = plan.shared ? localize("TODO · 当前科研计划", "TODO · Current research plan") + (plan.focus === "whole" ? "" : ` · ${todoFocusLabel(plan.focus)}`)
+		: localize("TODO · 私有清单", "TODO · Private checklist");
+	if (!plan.stages.length && !plan.missing.length) return [{ text: truncate(localize("TODO · 尚无当前任务", "TODO · No tasks in this plan"), width), tone: "dim" }];
 	const focus = plan.active;
 	if (height < 18 && !expanded) {
-		const title = `TODO ${plan.done}/${plan.total}`;
+		const title = `TODO ${progressLabel(plan, plan.shared)}`;
 		const who = focus ? attribution(focus) : "";
 		const suffix = who ? ` [${truncate(who, Math.max(7, Math.floor(width / 3)))}]` : "";
 		const room = width - visibleWidth(title) - visibleWidth(suffix) - 7;
@@ -360,10 +443,9 @@ export function planHud(plan: UnifiedPlan, width: number, height: number, expand
 		const columnDepth = Math.max(0, Math.floor((width - 21) / 3));
 		const indent = "│  ".repeat(Math.min(depth, columnDepth)) + (depth > columnDepth ? "… " : "");
 		const branch = indent + (tail ? "└─ " : "├─ ") + (item.phase ? "" : `${marker(item)} `);
-		const who = attribution(item);
-		const owner = who ? `[${truncate(who, Math.max(7, Math.floor(width / 3)))}]` : "";
+		const owner = attribution(item);
 		const body = clean(item.title) + (item.link ? ` · ${term(item.link.require)} → ${item.link.task}` : "");
-		const count = item.phase ? ` · ${item.done}/${item.total}` : "";
+		const count = item.phase ? ` · ${progressLabel(item, plan.shared)}` : "";
 		const tone: Tone | undefined = item.active ? "accent" : item.shared?.state === "verified" ? "success"
 			: item.shared?.state === "blocked" ? "warning" : undefined;
 		const cap = Math.max(4, width - visibleWidth(branch) - visibleWidth(owner) - visibleWidth(count) - Number(Boolean(owner)));
@@ -387,7 +469,7 @@ export function planHud(plan: UnifiedPlan, width: number, height: number, expand
 	for (let i = first; i < end; i++) {
 		const stage = plan.stages[i]!;
 		const show = expanded || i === activeStage || activeStage < 0 && i === first;
-		rows.push({ text: truncate(`├─ ${phaseTitle(stage, i, plan.stages.length, formatPhase)}`, width), tone: show ? "accent" : "dim" });
+		rows.push({ text: truncate(`├─ ${phaseTitle(stage, i, plan.stages.length, formatPhase, plan.shared)}`, width), tone: show ? "accent" : "dim" });
 		if (!show) continue;
 		const children = expanded ? stage.children : [...stage.children].sort((left, right) => Number(path.has(right)) - Number(path.has(left)));
 		for (let j = 0; j < children.length; j++) if (!next(children[j]!, 1, j === children.length - 1)) { omitted = true; break; }
@@ -399,7 +481,7 @@ export function planHud(plan: UnifiedPlan, width: number, height: number, expand
 
 export function planBrowser(plan: UnifiedPlan, selected: string | undefined, detail: Section[], sections: Section[], formatPhase: FormatPhase): PanelBrowser {
 	const rows: PanelItem[] = [];
-	const activeStage = plan.stages.find(stage => stage.active) ?? plan.stages.find(stage => stage.done < stage.total);
+	const activeStage = plan.stages.find(stage => stage.active) ?? plan.stages.find(stage => stage.done + stage.cancelled < stage.total);
 	function visit(root: PlanNode, parent: string | undefined, initialOpen: boolean, label?: string) {
 		const pending = [{ item: root, parent, initialOpen, label }];
 		while (pending.length) {
@@ -408,7 +490,7 @@ export function planBrowser(plan: UnifiedPlan, selected: string | undefined, det
 			const task = item.shared?.task ?? undefined;
 			const id = item.link?.task ?? task?.id;
 			const source = item.shared ?? item.linkTarget;
-			const owner = source?.owner ?? source?.assignee;
+			const owner = source?.owner ?? source?.assignee ?? source?.scopeOwner;
 			const who = attribution(item);
 			const subtitle = task?.blocked ? clean(task.blocked) : (item.link ? `← ${item.link.task} (${term(item.link.require)})` : undefined);
 			rows.push({ id: item.id, parent: entry.parent, label: entry.label ?? `${item.phase ? "" : `${marker(item)} `}${clean(item.title)}${who ? ` [${who}]` : ""}`,
@@ -418,6 +500,7 @@ export function planBrowser(plan: UnifiedPlan, selected: string | undefined, det
 					{ text: `${id} · ${todoStateLabel(item.shared!)}` },
 					...(who ? [{ text: `${localize("归属", "Attribution")} · ${who}${owner ? ` · ${owner.id}${owner.model ? ` · ${owner.model}` : ""}${owner.effort ? `/${owner.effort}` : ""}${owner.role ? ` · ${owner.role}` : ""}` : ""}` }] : []),
 					...(source?.claimFence === undefined ? [] : [{ text: `${localize("认领代次", "Claim fence")}: ${source.claimFence}` }]),
+					...(source?.scopeOwner && !item.phase ? [{ text: `${localize("范围负责人", "Scope owner")}: ${clean(source.scopeOwner.label)} · @${source.scopeRoot}` }] : []),
 					...(source?.ownerSource === "claim" && owner?.status ? [{ text: `${localize("认领者状态", "Owner status")}: ${term(owner.status)}` }] : []),
 					...(task.ready == null ? [] : [{ text: `${localize("调度就绪时间", "Scheduler ready at")}: ${new Date(task.ready * 1000).toISOString()}` }]),
 					...(task.parked ? [{ text: `${localize("检查点版本", "Checkpoint revision")}: ${task.parked}` }] : []),
@@ -431,7 +514,7 @@ export function planBrowser(plan: UnifiedPlan, selected: string | undefined, det
 			}
 		}
 	}
-	for (const [index, stage] of plan.stages.entries()) visit(stage, undefined, stage === activeStage, phaseTitle(stage, index, plan.stages.length, formatPhase));
+	for (const [index, stage] of plan.stages.entries()) visit(stage, undefined, stage === activeStage, phaseTitle(stage, index, plan.stages.length, formatPhase, plan.shared));
 	if (plan.history.length || plan.background || plan.legacy) {
 		const key = "history";
 		rows.push({ id: key, label: localize("历史与并行任务", "History and parallel work") + (plan.historyCount ? ` · ${plan.historyCount}` : ""), tone: "dim" });
@@ -454,5 +537,6 @@ export function planBrowser(plan: UnifiedPlan, selected: string | undefined, det
 		}
 	}
 	for (const id of plan.missing) rows.push({ id: `missing:${id}`, label: `${id} · ${localize("共享任务暂不可读", "shared task unavailable")}`, task: id, tone: "warning" });
-	return { sections, rows, empty: localize("暂无当前任务", "No tasks in this plan"), hint: tr("Todo"), stacked: true };
+	return { sections, rows, empty: localize("暂无当前任务", "No tasks in this plan"),
+		hint: `${tr("Todo")} · ${todoFocusLabel(plan.focus)} · ${localize("s 切换视图", "s switch view")}`, stacked: true };
 }

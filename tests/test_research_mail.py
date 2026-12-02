@@ -1,9 +1,11 @@
 """Mailbox regressions exercised through the project and scheduler entry points."""
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from test_tasks import Store
 from harness_operations import read_snapshot
@@ -16,6 +18,8 @@ from tasks import external
 
 class ResearchMail(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(os.environ, {key: "" for key in ("OMP_RU_KNOWLEDGE_DB", "OMP_RU_NETWORK_DB",
+                                                                      "OMP_RU_ASSETS_DB", "OMP_RU_ASSETS_NETWORK")}))
         directory = tempfile.TemporaryDirectory(prefix="ru-mail-")
         self.addCleanup(directory.cleanup)
         self.project = Path(directory.name).resolve()

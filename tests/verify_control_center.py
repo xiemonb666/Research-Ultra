@@ -14,10 +14,11 @@ import subprocess
 import sys
 import tempfile
 from threading import Thread
-from time import monotonic, time_ns
+from time import monotonic, sleep, time_ns
 
 import pyte
 from winpty import PtyProcess
+from wcwidth import wcwidth
 
 from verify_carry import completion
 
@@ -30,6 +31,21 @@ class Screen(pyte.Screen):
         super().__init__(columns, lines)
         self.alternate = False
         self.primary = None
+
+    @property
+    def display(self):
+        lines = []
+        for y in range(self.lines):
+            row = self.buffer[y]
+            text = []
+            x = 0
+            while x < self.columns:
+                glyph = row[x].data
+                # A partial redraw can erase a wide glyph and leave its empty continuation cell.
+                text.append(glyph or " ")
+                x += 2 if glyph and wcwidth(glyph[0]) == 2 else 1
+            lines.append("".join(text))
+        return lines
 
     def set_mode(self, *modes, **kwargs):
         if kwargs.get("private") and 1049 in modes and not self.alternate:
@@ -243,6 +259,47 @@ def compare_live_gpu(terminal, manager, cwd, env, home, tools, pid, screens):
     print("RU_GPU_LIVE", json.dumps(proof))
 
 
+def upgrade_with_running_work(seed, manager, env, checkout, previous, current, release_step):
+    checkout.mkdir()
+    plan = checkout / "workflow.json"
+    worker = [sys.executable, "-B", str(SOURCE / "tests/task_payload.py"), "barrier", "preserved.txt"]
+    plan.write_text(json.dumps({"schema": 1, "limits": {"cpu": 1, "ram_mib": 128}, "tasks": [
+        {"id": "preserved", "argv": worker, "timeout": 40, "resources": {"cpu": 1, "ram_mib": 64},
+         "artifacts": ["preserved.txt"]}]}), encoding="utf-8")
+    for arguments in (["submit", str(plan)], ["approve", "preserved"]):
+        subprocess.run([*seed, "tasks", *arguments], cwd=checkout, env=env, check=True, capture_output=True, timeout=8)
+
+    def attempt():
+        with closing(sqlite3.connect(checkout / ".ru-tasks/state.sqlite")) as db:
+            return (db.execute("SELECT state,started FROM tasks WHERE id='preserved'").fetchone(),
+                    db.execute("SELECT count(*) FROM events WHERE task='preserved' AND name='spawned'").fetchone()[0])
+
+    with subprocess.Popen([*seed, "tasks", "run", "--until", "preserved"], cwd=checkout, env=env,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8") as runner:
+        try:
+            deadline = monotonic() + 8
+            before = attempt()
+            while before[1] != 1:
+                assert runner.poll() is None and monotonic() < deadline, before
+                sleep(.04)
+                before = attempt()
+            assert before[0][0] == "running" and before[0][1] is not None
+            installed = release_step(manager, "install")
+            assert installed == {"active": current, "previous": previous} and attempt() == before
+            assert release_step(manager, "rollback") == {"active": previous, "previous": current}
+            assert attempt() == before and runner.poll() is None
+            assert release_step(manager, "install") == installed and attempt() == before
+        finally:
+            (checkout / "release").touch()
+        stdout, stderr = runner.communicate(timeout=10)
+        assert runner.returncode == 0, stderr
+        assert json.loads(stdout)["targets"] == {"preserved": "succeeded"}
+        assert attempt() == (("succeeded", before[0][1]), 1)
+        assert (checkout / "preserved.txt").read_text(encoding="ascii") == "released"
+    print("PASS: live CPU attempt survived isolated upgrade, rollback and reinstall with one spawned event.")
+    return installed
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--native", type=Path, default=Path.home() / ".bun/bin/omp.exe")
@@ -322,7 +379,10 @@ def main():
                     "providers:\n  openaiResponsesWebsockets: false\n")
         overrides.write_text(settings, encoding="utf-8")
         personal = (model_catalog.read_bytes(), overrides.read_bytes())
-        installed = release_step(manager, "install")
+        if previous and previous.startswith("0.4."):
+            installed = upgrade_with_running_work(seed, manager, env, temp / "live-upgrade", previous, current, release_step)
+        else:
+            installed = release_step(manager, "install")
         assert installed == {"active": current, "previous": previous}
         assert (model_catalog.read_bytes(), overrides.read_bytes()) == personal
 
@@ -346,6 +406,13 @@ def main():
         register(local_task("train", "train", "fit.txt", ".18"), local_task("producer", "env", "source.txt"),
                  local_task("review-one", "env", "first.txt", deps=review))
         task_step("approve", "train", "producer", "review-one")
+        nested = workspace / "nested-checkout"
+        (nested / ".git").mkdir(parents=True)
+        nested_plan = nested / "workflow.json"
+        nested_plan.write_text(json.dumps({"schema": 1, "limits": {"cpu": 1, "ram_mib": 128},
+                                          "tasks": [local_task("train", "env", "foreign.txt")]}), encoding="utf-8")
+        for argv in (["submit", str(nested_plan)], ["approve", "train"]):
+            subprocess.run([*manager, "tasks", *argv], cwd=nested, env=env, check=True, capture_output=True, timeout=8)
         wave = task_step("run", "--until", "review-one")
         assert wave["targets"] == {"review-one": "queued"} and "harness" not in wave
         register(local_task("review-two", "env", "second.txt", deps=review))
@@ -471,7 +538,7 @@ def main():
             terminal.see("Session jobs · /jobs")
             terminal.wait(lambda: any("Session jobs · /jobs" in line and "│" in line and "Project queue" in line
                                       for line in terminal.screen.display), "Work shows jobs and project queue side by side")
-            terminal.see("train  [queued]")
+            terminal.see("train  [ready]")
             if args.gpu_pid:
                 compare_live_gpu(terminal, manager, workspace, env, home, agent / "research-ultra", args.gpu_pid, args.screens)
             if args.screens:
@@ -559,7 +626,7 @@ def main():
             answer = Path(str(receipt) + ".answer")
             terminal.wait(answer.is_file, "native confirmation settled")
             assert json.loads(answer.read_bytes()) is False
-            terminal.type("/research work\r")
+            terminal.type("/research progress\r")
             terminal.see("Project queue")
             terminal.type("q")
             terminal.wait(lambda: not terminal.screen.alternate and f"/jobs · RU {current}" in terminal.visible,
@@ -581,6 +648,15 @@ def main():
             print(f"ConPTY Alt+X to first fullscreen Overview={open_ms:.1f} ms, close after source reads={close_ms:.1f} ms")
             print("PASS: fullscreen Alt+X, arrows, Work, timeline drilldown, evidence pages, hardware, native confirmation, and draft editing.")
             print("PASS: no provider requests or turns from UI; prompt, journal, tool fingerprints and profile files match.")
+            terminal.type("/ru-test-foreign-wave\r")
+            rejected = receipt.with_suffix(".jsonl.foreign-wave")
+            terminal.wait(rejected.is_file, "cross-checkout dispatch decision")
+            assert json.loads(rejected.read_bytes()) == {"state": "refused"}
+            assert not (nested / "foreign.txt").exists()
+            with closing(sqlite3.connect(nested / ".ru-tasks/state.sqlite")) as db:
+                assert db.execute("SELECT state,started FROM tasks WHERE id='train'").fetchone() == ("queued", None)
+                assert db.execute("SELECT count(*) FROM events WHERE name='spawned'").fetchone()[0] == 0
+            assert not OfflineModel.hits
             terminal.type("/research run train\r")
             terminal.see("registered with OMP")
             terminal.wait(lambda: bool(OfflineModel.hits), "one native async-result wake to loopback", timeout=10)
@@ -658,8 +734,10 @@ def main():
                 capture(terminal, args.screens / "control-center-communication.png")
             terminal.type("q")
             terminal.wait(lambda: not terminal.screen.alternate, "return from communication detail")
-            terminal.type("/todo rm\r")
-            terminal.see("Cleared all todos.")
+            terminal.type("/todo private append Temporary private note\r")
+            terminal.see("Private checklist updated.")
+            terminal.type("/todo private rm Temporary private note\r")
+            terminal.see("Private checklist updated.")
             task = collaborate(nested, "board", task="theory-proof")["tasks"][0]
             assert (task["owner"], task["fence"], task["state"]) == (owner, claim["fence"], "claimed")
             assert len(OfflineModel.hits) == 1, OfflineModel.hits
@@ -766,7 +844,7 @@ def main():
                     "upper": {"seconds": 12, "quota": 0, "gpu_seconds": 0}}), encoding="utf-8")
                 task_step("science-experiment", str(declaration))
             assert task_step("run", "--until", "science-complete")["targets"] == {"science-complete": "succeeded"}
-            task_step("knowledge-enroll", "rollback-fixture")
+            task_step("knowledge-enroll", "rollback-fixture", "--initialize")
             register(local_task("linked-complete", "train", "linked-complete.txt", ".01"))
             declaration.write_text(json.dumps({"id": "local-proof", "expected": 0, "category": "observation", "subject": "fit",
                 "unit": "weight", "acquisition": "isolated-fixture", "path": "fit.txt", "lines": [1, 1],

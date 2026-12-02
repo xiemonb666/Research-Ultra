@@ -56,14 +56,23 @@ PRIVATE_DONOR = "RU_PRIVATE_DONOR_3AFF"
 
 
 def tool_response(index, model, name, arguments):
-    item = {"id": f"fc_{index}", "call_id": f"call_{index}", "type": "function_call", "name": name,
-            "arguments": json.dumps(arguments), "status": "completed"}
-    response = {"id": f"resp_{index}", "object": "response", "model": model, "status": "completed", "output": [item],
+    return tools_response(index, model, [(name, arguments)])
+
+
+def tools_response(index, model, calls):
+    items, events = [], []
+    for position, (name, arguments) in enumerate(calls):
+        identifier = str(index) if position == 0 else f"{index}_{position}"
+        item = {"id": f"fc_{identifier}", "call_id": f"call_{identifier}", "type": "function_call", "name": name,
+                "arguments": json.dumps(arguments), "status": "completed"}
+        items.append(item)
+        events.extend([("output_item.added", {"output_index": position, "item": {**item, "arguments": "", "status": "in_progress"}}),
+                       ("function_call_arguments.delta", {"output_index": position, "item_id": item["id"], "delta": item["arguments"]}),
+                       ("output_item.done", {"output_index": position, "item": item})])
+    response = {"id": f"resp_{index}", "object": "response", "model": model, "status": "completed", "output": items,
                 "usage": {"input_tokens": 3100, "output_tokens": 42, "total_tokens": 3142,
                           "input_tokens_details": {"cached_tokens": 0}, "output_tokens_details": {"reasoning_tokens": 0}}}
-    events = [("output_item.added", {"output_index": 0, "item": {**item, "arguments": "", "status": "in_progress"}}),
-              ("function_call_arguments.delta", {"output_index": 0, "item_id": item["id"], "delta": item["arguments"]}),
-              ("output_item.done", {"output_index": 0, "item": item}), ("completed", {"response": response})]
+    events.append(("completed", {"response": response}))
     return "".join(f"event: response.{kind}\ndata: " + json.dumps({"type": f"response.{kind}", "sequence_number": sequence, **body})
                    + "\n\n" for sequence, (kind, body) in enumerate(events)).encode("ascii")
 
@@ -443,7 +452,7 @@ def verify(directory):
             donor = directory / "donor"
             donor.mkdir()
             command("tasks", "submit", str(plan), project=donor)
-            command("tasks", "knowledge-enroll", "author", project=donor)
+            command("tasks", "knowledge-enroll", "author", "--initialize", project=donor)
             command("tasks", "knowledge-enroll", "receiver")
             method_release = release_method(donor)
             private_evidence = donor / "private-basis.txt"

@@ -27,11 +27,15 @@
 | CLI | OMP 工具 | 必需资料 |
 | --- | --- | --- |
 | `tasks science-question <file>` | `research_project` 的 `science_question` | `id`、`question`、`scope`、`hypotheses`。每条假设含 `id`、`mechanism`、`conditions`、`falsifier`。可选 `risk`、`analogy`、`parent`、`alphaPpm`、`importantPairs`、`knowledgeScope`。 |
-| `tasks science-experiment <file>` | `research_project` 的 `science_experiment` | 冻结任务、干预、正负对照、停止规则、预测和资源。可用 `design:[本地知识ID,版本]` 导入已获授权的设计，再独立审批。 |
-| `tasks science-status <file>` | `research_lookup` 的 `discovery` | `question` 和剩余资源 `remaining`。协作工具排除已登记密封材料及其派生实验。评估者通过受管 CLI 核对待签材料。 |
-| `tasks run --advance <JSON>` | `research_project` 的 `advance` | `{"kind":"science","data":{"question":"known-question","remaining":{"seconds":10,"quota":0,"gpu_seconds":0}}}`。 |
+| `tasks science-experiment <file>` | `research_project` 的 `science_experiment` | 冻结任务、干预、正负对照、停止规则、预测和资源。`goal:{id,revision}` 绑定定性目标，准确率目标额外提供 `candidate`。可引用已获授权的共享设计。 |
+| `tasks science-status <file>` | `research_lookup` 的 `discovery` | `question` 和剩余资源 `remaining`。用 `goal:{id,revision}` 查看目标及其现行阻塞。协作工具排除密封材料及其派生实验。 |
+| `tasks run --advance <JSON>` | `research_project` 的 `advance` | `{"kind":"science","data":{"question":"known-question","goal":{"id":"control","revision":1},"remaining":{"seconds":10,"quota":0,"gpu_seconds":0}}}`。 |
 
 自适应选择枚举每项试验的可能结果，计算扣除首次实验上界后仍可运行的最佳检查，优先压低最坏情况下剩余的解释数。每次派发运行当前一步，后续依据新的独立审查及剩余预算重新选择。等待签署或存在评审冲突时停止。Work、Timeline 和 `tasks audit` 通过选择、启动和门禁事件关联实际结果。
+
+目标范围先于排序、证据归并和发起检查。主会话已用 `goal_focus` 选定目标时，原生派发沿用该目标与版本。用户明确要求改变当期判据时，Agent 可以用 `goal_patch` 的 `hold:true` 挂起受影响的任务。原生作业保留原尝试与产物，后续执行重新核对目标。操作者可批准或驳回待审修订。
+
+用户委托中已经授权下一项本机科学步骤时，主 Agent 可在原始 `run` 的 `continuation:{id,revision,question,remaining,mode?}` 附上该范围。普通进度或取证询问答复完成后，系统按当前审批、依赖和资源限制使用一次授权。暂停、目标切换或含糊的控制输入会使旧授权失效。适用范围为当前会话内的同一执行目标和零额外模型额度、零 GPU 秒的续步。
 
 `rc.7` 的两步原生实研验证先运行一个能排除样本数解释的对照。验收后在同一会话运行第二项检查，排除只在浮点计算下出现的解释。每次运行一个已批准 CPU 作业。独立双盲及精确 CPU 判据验证联合删除反例，记录源行、同样本量对照和剩余解释。公开开发结果及作用域见项目 `research/STATE.md`。
 

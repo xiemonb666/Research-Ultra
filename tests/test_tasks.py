@@ -1,12 +1,13 @@
 """Local command, authorization, recovery, telemetry and matched-policy acceptance."""
 
 import gzip
-from contextlib import closing, nullcontext
+from contextlib import ExitStack, closing, nullcontext
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
 import sqlite3
+import re
 import subprocess
 import sys
 import tempfile
@@ -25,15 +26,17 @@ from harness_operations import KEY as HARNESS_KEY
 from task_events import Events
 from task_schedule import GPU_BENCHMARK, GPU_LOAD, GPU_RESERVED, GPU_STALE, GPU_TELEMETRY, Supply, gpu_blocker
 from task_protocol import EVENT_SIGNAL, Store, TaskError, sha256
-from tasks import Scheduler, atomic, external
+from tasks import Attempt, Scheduler, atomic, external, publish
 from training_telemetry import TrainingRecorder
 
 from task_process import host_capacity
-from workstation_queue import Workstation, queue_status
+from workstation_queue import IO_POOLS, Workstation, change_task_queue, database, queue_status, transaction
 from run import gpu_lease
 
 class Workflow(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(os.environ, {key: "" for key in ("OMP_RU_KNOWLEDGE_DB", "OMP_RU_NETWORK_DB",
+                                                                      "OMP_RU_ASSETS_DB", "OMP_RU_ASSETS_NETWORK")}))
         temp = tempfile.TemporaryDirectory(prefix="ru work 测试 ")
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
@@ -187,7 +190,7 @@ class Workflow(unittest.TestCase):
         queued, = wave["data"]["tasks"]
         self.assertEqual((project["state"], project["exit_code"]), ("failed", 7))
         self.assertIsNotNone(project["started"])
-        for key in ("state", "started", "telemetry_source", "telemetry"):
+        for key in ("state", "ready", "started", "stopped", "exit_code", "telemetry_source", "telemetry"):
             self.assertEqual(project[key], queued[key])
         self.assertEqual(project["telemetry_source"], "training")
         self.assertEqual(project["telemetry"]["progress"],
@@ -336,10 +339,11 @@ class Workflow(unittest.TestCase):
         self.assertFalse((self.project / "timeout.out").exists())
         self.assertEqual(self.rows()["crash"]["state"], "interrupted")
 
-    def start_wave(self, project, *tasks, priority=0):
+    def start_wave(self, project, *tasks, priority=0, owner=None):
         targets = [value for task in tasks for value in ("--until", task)]
+        env = self.env if owner is None else {**self.env, "OMP_RU_WAVE_OWNER": owner}
         proc = subprocess.Popen(self.program("run", "--queued", "--priority", str(priority), *targets, project=project),
-                                env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         def stop():
             if proc.poll() is None:
                 proc.kill()
@@ -357,6 +361,137 @@ class Workflow(unittest.TestCase):
             self.assertIsNone(proc.poll(), proc.communicate() if proc.poll() is not None else None)
             time.sleep(.04)
         self.fail(f"{project.name}: {state} not observed: {waves}")
+
+    def completed_wave(self, proc, target, timeout=7):
+        out, err = proc.communicate(timeout=timeout)
+        self.assertEqual(proc.returncode, 0, out + err)
+        result = json.loads(out)
+        self.assertEqual(result["targets"], {target: "succeeded"})
+        return result["workstation_job"]
+
+    def work_interval(self, project, control, name, ticket):
+        receipt = json.loads((control / f"{name}.interval.json").read_text(encoding="ascii"))
+        self.assertEqual((receipt["task"], receipt["attempt"]), (name, f"{ticket}:{name}"))
+        self.assertLess(receipt["start_ns"], receipt["stop_ns"])
+        with Store(project, read_only=True) as store:
+            spawned = store.db.execute("SELECT data FROM events WHERE task=? AND name='spawned'", (name,)).fetchall()
+        self.assertEqual([json.loads(row[0])["attempt"] for row in spawned], [receipt["attempt"]])
+        return receipt
+
+    def test_queue_exposes_dispatching_after_reservation_and_before_process_start(self):
+        self.record(self.task("next", "env"))
+        self.call("approve", "next")
+        entered, release = Event(), Event()
+        work = Attempt.work
+
+        def await_dispatch(attempt):
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError("reservation was never observed")
+            return work(attempt)
+
+        def run_wave():
+            with Store(self.project) as store, Workstation.join(store, ["next"], {"next"}, 0, None, None, atomic) as station:
+                scheduler = Scheduler(store, None, "critical", None, ["next"])
+                scheduler.station = station
+                return scheduler.run()
+
+        with (patch.dict(os.environ, HOME=str(self.home), USERPROFILE=str(self.home)),
+              patch.object(Attempt, "work", await_dispatch), ThreadPoolExecutor(1) as pool):
+            wave = pool.submit(run_wave)
+            try:
+                self.assertTrue(entered.wait(4))
+                current, = queue_status()["waves"]
+                pending, = current["data"]["tasks"]
+                self.assertEqual(pending["admission"]["phase"], "dispatching")
+                self.assertEqual(pending["admission"]["reason"]["code"], "reservation")
+                self.assertIsNone(pending["started"])
+                self.assertEqual(current["data"]["allocations"], [pending["allocation"]])
+                ledger = self.rows()["next"]
+                self.assertEqual(ledger["admission"]["phase"], "dispatching")
+                self.assertIsNone(ledger["started"])
+                self.assertFalse((self.project / "next.out").exists())
+            finally:
+                release.set()
+            self.assertEqual(wave.result(timeout=5)["targets"], {"next": "succeeded"})
+        self.assertEqual(sum(e["name"] == "spawned" for e in self.call("audit")["events"]), 1)
+
+    def test_task_queue_controls_change_only_the_selected_pending_member(self):
+        self.caps["cpu"] = 1
+        lead, ordinary, raised, withdrawn = targets = ("lead", "ordinary", "raised", "drop")
+        self.record(self.task(lead, "env", priority=40), self.task(ordinary, "env", priority=5),
+                    self.task(raised, "env"), self.task(withdrawn, "env"))
+        self.call("approve", *targets)
+        with (patch.dict(os.environ, HOME=str(self.home), USERPROFILE=str(self.home)), Store(self.project) as store,
+              Workstation.join(store, list(targets), set(targets), 40, "native-job", "session", atomic) as station,
+              patch("tasks.wall", return_value=time.time())):
+            scheduler = Scheduler(store, None, "critical", 0., list(targets))
+            scheduler.station = station
+
+            def admission_pass():
+                rows = store.tasks()
+                with transaction(station.db, reservation=True):
+                    _, reasons = scheduler.admit(rows, None)
+                scheduler._record_reasons(rows, reasons)
+                return queue_status()["waves"][0]
+
+            before = admission_pass()
+            self.assertEqual(before["data"]["next_task"], ordinary)
+            self.assertEqual(set(scheduler.pending), {lead})
+            # Keep the real reservation at the pre-spawn boundary while evaluating the next offer.
+            attempt = scheduler.pending.pop(lead)
+            scheduler.active[lead] = (attempt, None)
+            ledger = store.tasks()
+            with self.assertRaisesRegex(TaskError, "no longer pending"):
+                change_task_queue(station.ticket, lead, ledger[lead]["digest"])
+            with self.assertRaisesRegex(TaskError, "digest changed"):
+                change_task_queue(station.ticket, raised, ledger[ordinary]["digest"], priority=23)
+
+            priority = change_task_queue(station.ticket, raised, ledger[raised]["digest"], priority=23)
+            self.assertEqual(priority, {"id": station.ticket, "task": raised, "digest": ledger[raised]["digest"],
+                                        "action": "priority", "state": "queued", "previous_priority": 0, "priority": 23})
+            withdrawal = change_task_queue(station.ticket, withdrawn, ledger[withdrawn]["digest"])
+            self.assertEqual((withdrawal["task"], withdrawal["state"]), (withdrawn, "withdrawn"))
+            self.assertEqual(store.tasks(), ledger)
+
+            # A publication using rows read before the control cannot resurrect the withdrawn member.
+            station.publish(ledger, {lead: attempt})
+            after = admission_pass()
+            self.assertEqual(after["data"]["next_task"], raised)
+            self.assertEqual(after["state"], "running")
+            self.assertEqual(after["priority"], before["priority"])
+            self.assertEqual(after["data"]["allocations"], before["data"]["allocations"])
+            self.assertNotIn(withdrawn, after["data"]["scope"])
+            rows = {row["id"]: row for row in after["data"]["tasks"]}
+            self.assertEqual((rows[raised]["priority"], rows[ordinary]["priority"]), (23, 5))
+            self.assertEqual(rows[withdrawn]["state"], "withdrawn")
+            self.assertEqual(rows[withdrawn]["admission"]["phase"], "terminal")
+            self.assertEqual(store.tasks()[lead], ledger[lead])
+            self.assertEqual(store.tasks()[withdrawn], ledger[withdrawn])
+            with Workstation.join(store, [withdrawn], {withdrawn}, 0, "later-job", "session", atomic) as later:
+                self.assertNotEqual(later.ticket, station.ticket)
+                self.assertEqual(later.data["tasks"][0]["digest"], ledger[withdrawn]["digest"])
+                self.assertEqual(later.data["tasks"][0]["state"], "queued")
+                with self.assertRaisesRegex(TaskError, "no longer pending"):
+                    change_task_queue(station.ticket, withdrawn, ledger[withdrawn]["digest"], priority=10)
+
+    def test_queue_reads_legacy_task_rows_and_stale_ownership_without_writing(self):
+        station = self.home / ".research-ultra-workstation"
+        now = time.time()
+        data = json.dumps({"targets": ["a", "b"], "offer": None, "allocations": [],
+                           "tasks": [{"id": "a", "state": "running", "started": now - 1},
+                                     {"id": "b", "state": "queued", "reason": "awaiting task approval"}]})
+        with database(station, write=True) as db:
+            db.executemany("INSERT INTO waves VALUES(?,?,?,?,?,'running',0,?,?,?,?)",
+                           [(ticket, str(self.project), "legacy", None, None, position, now - 15, at, data)
+                            for position, (ticket, at) in enumerate((("fresh", now), ("stale", now - 7)), 1)])
+            with patch.dict(os.environ, HOME=str(self.home), USERPROFILE=str(self.home)):
+                fresh, expired = queue_status()["waves"]
+            self.assertEqual(fresh["pending_rank"], 1)
+            self.assertEqual([t["admission"]["phase"] for t in fresh["data"]["tasks"]], ["running", "blocked"])
+            self.assertEqual([t["admission"]["phase"] for t in expired["data"]["tasks"]], ["reconcile", "reconcile"])
+            self.assertEqual(expired["data"]["last_observed"], now - 7)
+            self.assertEqual([row[0] for row in db.execute("SELECT data FROM waves ORDER BY position")], [data, data])
 
     def test_scheduler_survives_queue_lock_with_a_live_child(self):
         self.record(self.task("training", "barrier", timeout=8))
@@ -443,6 +578,7 @@ class Workflow(unittest.TestCase):
         self.assertEqual(self.call("queue")["waves"], [])
         running = self.start_wave(projects["holding"], "same-id")
         hold = self.observe_wave(projects["holding"], "running", running)
+        self.assertIsNone(hold["pending_rank"])
         self.assertIn("with pending work", self.call("queue", "move", hold["id"], "down", code=2))
         workers = {}
         tickets = {}
@@ -450,13 +586,17 @@ class Workflow(unittest.TestCase):
             workers[name] = self.start_wave(projects[name], "same-id", priority=priority)
             tickets[name] = self.observe_wave(projects[name], "waiting", workers[name])["id"]
         def order():
-            return [wave["label"] for wave in self.call("queue")["waves"] if wave["state"] == "waiting"]
-        self.assertEqual(order(), ["urgent", "normal", "moved"])
-        self.assertEqual(self.call("queue", "priority", tickets["normal"], "10")["rank"], 2)
-        self.assertEqual(self.call("queue", "move", tickets["moved"], "top", "--expected-rank", "3")["rank"], 1)
+            return [(wave["label"], wave["pending_rank"]) for wave in self.call("queue")["waves"] if wave["state"] == "waiting"]
+        self.assertEqual(order(), [("urgent", 1), ("normal", 2), ("moved", 3)])
+        changed = self.call("queue", "priority", tickets["normal"], "10", "--expected-rank", "2")
+        self.assertEqual(changed, {"id": tickets["normal"], "action": "priority", "state": "waiting", "previous_rank": 2,
+                                   "rank": 2, "previous_priority": 0, "priority": 10})
+        moved = self.call("queue", "move", tickets["moved"], "top", "--expected-rank", "3")
+        self.assertEqual((moved["action"], moved["previous_rank"], moved["rank"], moved["priority"]), ("top", 3, 1, -50))
+        self.assertIn("rank changed", self.call("queue", "priority", tickets["moved"], "100", "--expected-rank", "3", code=2))
         self.assertIn("rank changed", self.call("queue", "move", tickets["moved"], "down", "--expected-rank", "3", code=2))
         self.assertEqual(self.call("queue", "move", tickets["urgent"], "bottom")["rank"], 3)
-        self.assertEqual(order(), ["moved", "normal", "urgent"])
+        self.assertEqual(order(), [("moved", 1), ("normal", 2), ("urgent", 3)])
         self.assertEqual({wave["label"]: wave["priority"] for wave in self.call("queue")["waves"] if wave["state"] == "waiting"},
                          {"normal": 10, "urgent": 90, "moved": -50})
         self.assertTrue(all(not (project / "same-id.out").exists() for project in projects.values()))
@@ -492,7 +632,7 @@ class Workflow(unittest.TestCase):
         peer = self.start_wave(self.project, "b")
         waiting = self.observe_wave(self.project, "waiting", peer)
         moved = self.call("queue", "move", waiting["id"], "top")
-        withdrawal = self.call("queue", "move", running["id"], "withdraw", code=2)
+        withdrawal = self.call("queue", "withdraw", running["id"], "--expected-rank", "2", code=2)
         after_move = self.observe_wave(first, "running", lead)
         self.assertEqual(after_move["data"]["allocations"], running["data"]["allocations"])
         self.assertFalse((first / "a1.out").exists())
@@ -507,6 +647,7 @@ class Workflow(unittest.TestCase):
                 spawned.extend((row["at"], row["task"]) for row in store.db.execute("SELECT at,task FROM events WHERE name='spawned'"))
         self.assertEqual([task for _, task in sorted(spawned)], ["a1", "b", "a2"])
         self.assertEqual((moved["previous_rank"], moved["rank"]), (2, 1))
+        self.assertEqual(after_move["pending_rank"], 2)
         self.assertEqual(after_move["data"]["next_task"], "a2")
         self.assertIn("can be withdrawn", withdrawal)
 
@@ -529,6 +670,60 @@ class Workflow(unittest.TestCase):
         out, err = worker.communicate(timeout=4)
         self.assertEqual(worker.returncode, 0, out + err)
         self.assertEqual(json.loads(out)["workstation_job"], wave["id"])
+
+    @unittest.skipUnless((os.process_cpu_count() or 1) > 1, "two logical CPU reservations required")
+    def test_named_workstation_io_serializes_only_the_matching_physical_pool(self):
+        control = self.root / "control"
+        control.mkdir()
+        source = self.root / "input.txt"
+        data = b"fixture work for the disk pool\n" * 1024
+        source.write_bytes(data)
+        station = self.home / ".research-ultra-workstation"
+        station.mkdir()
+        (station / IO_POOLS).write_text('{"io.nvme0":1}', encoding="ascii")
+        self.caps["io.nvme0"] = 1
+        projects = {}
+        for name, needs, gate in (("hold", {"io": 1, "io.nvme0": 1}, ("release",)), ("same", {"io.nvme0": 1}, ()),
+                                  ("local", {"io": 1}, ())):
+            self.project = projects[name] = self.root / name
+            self.project.mkdir()
+            self.record(self.task(name, "cpu-compress", str(source), str(control), *gate, timeout=16,
+                                  resources={"cpu": 1, "ram_mib": 48, **needs}))
+            self.call("approve", name)
+        first = self.start_wave(projects["hold"], "hold")
+        try:
+            live = self.observe_wave(projects["hold"], "running", first)
+            started = time.monotonic() + 4
+            while not (control / "hold.started").is_file():
+                self.assertLess(time.monotonic(), started, "workstation reservation did not start CPU work")
+                time.sleep(.02)
+            second = self.start_wave(projects["same"], "same")
+            deadline = time.monotonic() + 5
+            while True:
+                waiting = self.observe_wave(projects["same"], "waiting", second)
+                task, = waiting["data"]["tasks"]
+                if task["admission"]["reason"]["code"] == "resource_reserved":
+                    break
+                self.assertLess(time.monotonic(), deadline, waiting)
+            self.assertEqual(task["admission"]["phase"], "blocked")
+            self.assertEqual(task["admission"]["reason"]["pools"], ["io.nvme0"])
+            self.assertIsNone(task["started"])
+            local = self.completed_wave(self.start_wave(projects["local"], "local"), "local")
+            self.assertFalse((projects["hold"] / "hold.out").exists())
+            self.assertFalse((projects["same"] / "same.out").exists())
+        finally:
+            (control / "release").touch()
+        main = self.completed_wave(first, "hold")
+        shared = self.completed_wave(second, "same")
+        self.assertEqual(main, live["id"])
+        receipts = {name: self.work_interval(projects[name], control, name, ticket)
+                    for name, ticket in (("hold", main), ("same", shared), ("local", local))}
+        self.assertLessEqual(receipts["hold"]["stop_ns"], receipts["same"]["start_ns"])
+        self.assertLess(max(receipts["hold"]["start_ns"], receipts["local"]["start_ns"]),
+                        min(receipts["hold"]["stop_ns"], receipts["local"]["stop_ns"]))
+        for name, receipt in receipts.items():
+            self.assertGreater(receipt["compressions"], 0)
+            self.assertEqual(gzip.decompress((projects[name] / f"{name}.out").read_bytes()), data)
 
     def test_equals_oracle_for_serial_fifo_and_critical(self):
         comparison = {}
@@ -580,6 +775,81 @@ class Workflow(unittest.TestCase):
         self.assertEqual(self.rows()["gpu"]["reason"], GPU_TELEMETRY)
         self.assertFalse((self.project / "gpu.out").exists())
         self.assertEqual((self.project / "cpu.out").read_text(), "[]")
+
+    @unittest.skipUnless((os.process_cpu_count() or 1) > 1, "two logical CPU reservations required to prove planner compatibility")
+    def test_unassessed_and_stale_gpu_waves_allow_independent_cpu_and_show_cause(self):
+        uuid = "gpu-00000000-0000-0000-0000-000000000002"
+        gpu_project = self.project
+        self.gpus = {uuid: {"vram_mib": 512, "slots": 1}}
+        self.record(self.task("gpu", "env", gpu={"vram_mib": 128}, priority=20))
+        self.call("approve", "gpu")
+        cpu_project = self.project = self.root / "cpu-project"
+        self.project.mkdir()
+        self.gpus = {}
+        self.record(self.task("planning-cpu", "env"), self.task("expired-cpu", "env"))
+        self.call("approve", "planning-cpu", "expired-cpu")
+        with (patch.dict(os.environ, HOME=str(self.home), USERPROFILE=str(self.home)), Store(gpu_project) as store,
+              Workstation.join(store, ["gpu"], {"gpu"}, 20, None, "gpu-owner", atomic) as station, ThreadPoolExecutor(1) as pool):
+            # No admission pass has run on the higher-ranked wave. Its declared feeder resources fit alongside CPU.
+            self.assertEqual(queue_status()["waves"][0]["data"]["planning"][0]["gpus"], [uuid])
+            self.completed_wave(self.start_wave(cpu_project, "planning-cpu"), "planning-cpu")
+            frame = self.observed_gpu(uuid)
+            frame.update(started_mono=frame["started_mono"] - 60, started_at=frame["started_at"] - 60)
+            scheduler = Scheduler(store, None, "critical", 0., ["gpu"])
+            scheduler.station, scheduler.gpu_frame = station, frame
+            rows = store.tasks()
+            with transaction(station.db, reservation=True):
+                _, reasons = scheduler.admit(rows, pool)
+            scheduler._record_reasons(rows, reasons)
+            snapshot = next(w for w in queue_status()["waves"] if w["id"] == station.ticket)
+            task, = snapshot["data"]["tasks"]
+            observed = task["admission"]
+            self.assertEqual(observed["phase"], "blocked")
+            self.assertEqual(observed["reason"], {"code": "gpu_telemetry", "message": GPU_TELEMETRY, "pools": [uuid]})
+            self.assertEqual(observed["observation"]["gpu_state"], "stale")
+            self.assertEqual(observed["observation"]["gpu_sample"], frame["id"])
+            self.assertEqual(snapshot["data"]["offer"], [])
+            self.completed_wave(self.start_wave(cpu_project, "expired-cpu"), "expired-cpu")
+            self.assertFalse((gpu_project / "gpu.out").exists())
+            self.assertEqual(store.db.execute("SELECT count(*) FROM events WHERE name='spawned'").fetchone()[0], 0)
+        self.assertEqual((cpu_project / "planning-cpu.out").read_text(), "[]")
+        self.assertEqual((cpu_project / "expired-cpu.out").read_text(), "[]")
+
+    def test_repeated_gpu_blocker_preserves_the_same_observation_in_queue_and_work(self):
+        uuid = "gpu-00000000-0000-0000-0000-000000000002"
+        self.gpus = {uuid: {"vram_mib": 512, "slots": 1}}
+        self.record(self.task("gpu", "env", gpu={"vram_mib": 128}))
+        self.call("approve", "gpu")
+        first, second = self.observed_gpu(uuid), self.observed_gpu(uuid)
+        self.assertNotEqual(first["id"], second["id"])
+        for frame in (first, second):
+            frame["started_mono"] -= 60
+            frame["started_at"] -= 60
+        with (patch.dict(os.environ, HOME=str(self.home), USERPROFILE=str(self.home)), Store(self.project) as store,
+              Workstation.join(store, ["gpu"], {"gpu"}, 0, None, None, atomic) as station):
+            scheduler = Scheduler(store, None, "critical", 0., ["gpu"])
+            scheduler.station = station
+            now = time.time()
+            observations = []
+            for index, frame in enumerate((first, second, second)):
+                scheduler.gpu_frame = frame
+                rows = store.tasks()
+                with patch("tasks.wall", return_value=now + index / 10), transaction(station.db, reservation=True):
+                    _, reasons = scheduler.admit(rows, None)
+                scheduler._record_reasons(rows, reasons)
+                wave, = queue_status()["waves"]
+                queue_task, = wave["data"]["tasks"]
+                admission = queue_task["admission"]
+                self.assertEqual(admission["reason"]["message"], GPU_TELEMETRY)
+                self.assertEqual(admission["observation"]["gpu_state"], "stale")
+                self.assertEqual(admission["observation"]["gpu_sample"], frame["id"])
+                self.assertEqual(self.call("inspect", "gpu")["admission"], admission)
+                publish(store, live=True)
+                work_task, = json.loads((store.base / "view.json").read_bytes())["tasks"]
+                self.assertEqual(work_task["admission"], admission)
+                observations.append(admission["observation"])
+            self.assertEqual(observations[1], observations[2])
+            self.assertEqual(store.db.execute("SELECT count(*) FROM events WHERE name='blocked'").fetchone()[0], 1)
 
     def test_lost_roster_during_preflight_requeues_without_a_spawn(self):
         uuid = "gpu-00000000-0000-0000-0000-000000000001"
@@ -731,26 +1001,101 @@ class Workflow(unittest.TestCase):
                 self.assertEqual(external(outside, "outside"), "succeeded")
             self.assertEqual(run(), {"next": "succeeded"})
 
+    def native_cuda_waves(self, control, gpu_project, cpu_project, mode):
+        from verify_unified_todo import Install, completion, db_rows, identity, responses, slash
+
+        native = (Path.home() / ".bun/bin/omp.exe").resolve(strict=True)
+        projects = {"gpu": gpu_project, "cpu": cpu_project}
+        with responses(lambda serial, request: completion(serial, request["model"], 20)) as (url, failures), ExitStack() as stack:
+            install = Install(control / "native", native, gpu_project, url, SOURCE)
+            terminals = {task: stack.enter_context(install.terminal(task, cwd=project, launch_project=project))
+                         for task, project in projects.items()}
+            sessions = {task: identity(*term)["session"] for task, term in terminals.items()}
+            self.assertNotEqual(sessions["cpu"], sessions["gpu"])
+            ledger = {task: project / ".ru-tasks/state.sqlite" for task, project in projects.items()}
+            jobs = {}
+            for task, (terminal, _) in terminals.items():
+                slash(terminal, f"/research run {task}", "registered with OMP")
+                matches = re.findall(r"Workflow (ru-wave-[a-f0-9]{12}) registered with OMP", terminal.visible)
+                self.assertEqual(len(matches), 1, terminal.visible)
+                jobs[task] = matches[0]
+                if task == "gpu" and mode == "serial":
+                    terminal.wait(lambda: (control / "gpu.interval.json").is_file(), "CUDA work and synchronization completed", timeout=16)
+            receipts = {}
+            queue = Path(install.env["HOME"]) / ".research-ultra-workstation/queue-v1.sqlite"
+            for task, (terminal, _) in terminals.items():
+                terminal.wait(lambda: db_rows(ledger[task], "SELECT state FROM tasks WHERE id=?", (task,)) == [{"state": "succeeded"}],
+                              f"native {task} wave completed", timeout=18)
+                [row] = db_rows(ledger[task], "SELECT data FROM events WHERE task=? AND name='admitted'", (task,))
+                admitted = json.loads(row["data"])
+                [wave] = db_rows(queue, "SELECT owner,native_job,project FROM waves WHERE id=?", (admitted["workstation_job"],))
+                self.assertEqual((wave["owner"], wave["native_job"], Path(wave["project"])), (sessions[task], jobs[task], projects[task]))
+                self.assertEqual(admitted["native_job"], jobs[task])
+                receipts[task] = {"session": sessions[task], "native_job": jobs[task], "wave": admitted["workstation_job"]}
+            self.assertFalse(failures, failures)
+        return receipts
+
     def test_cuda_operation_only_when_existing_work_is_idle(self):
         if os.environ.get("RU_CHECK_CUDA") != "1":
             self.skipTest("explicit GPU workload validation is disabled")
-        sample = admission_devices(collect_gpu())
+        sample = admission_devices(collect_gpu(trace=[]))
         uuid = next((u for u, g in sample.items() if gpu_blocker(g) is None and g["free_mib"] >= 1024), None)
         if uuid is None:
             self.skipTest("no NVIDIA device with known idle compute roster and sufficient free memory; existing work left untouched")
+        native_owners = os.environ.get("RU_CHECK_CUDA_NATIVE") == "1"
+        if native_owners and os.name != "nt":
+            self.skipTest("native owner verification uses Windows ConPTY")
         self.gpus = {uuid: {"vram_mib": 512, "slots": 1}}
-        self.record(self.task("gpu", "gpu", gpu={"vram_mib": 256}), self.task("cpu", "zip", "input.dat", ".44"))
-        self.call("approve", "gpu", "cpu")
-        result = self.call("run", "--wait", "1.5")
-        rows = self.rows()
-        self.assertEqual(rows["cpu"]["state"], "succeeded")
-        if rows["gpu"]["state"] == "queued":
-            self.skipTest("GPU availability changed before admission")
-        self.assertEqual(rows["gpu"]["state"], "succeeded", result)
-        self.assertEqual(int((self.project / "gpu.out").read_text()), 137 * 1024)
-        self.assertEqual(list(rows["gpu"]["allocation"]["gpus"]), [uuid])
-        print("RU_CUDA_ORACLE", json.dumps({"accepted": True, "device_index": sample[uuid]["index"],
-                                           "overlapped": rows["gpu"]["started"] < rows["cpu"]["stopped"]}))
+        if host_capacity()["cpu"] < 2:
+            self.skipTest("two logical CPU reservations are needed for a CUDA feeder plus independent CPU work")
+        report = {"device_uuid": uuid, "device_index": sample[uuid]["index"]}
+        for mode in ("serial", "overlap"):
+            control = self.root / mode
+            control.mkdir()
+            data = (b"1 3 7 12\n" * 4096)
+            (control / "input.dat").write_bytes(data)
+            gpu_project, cpu_project = control / "cuda-wave", control / "cpu-wave"
+            for project in (gpu_project, cpu_project):
+                project.mkdir()
+            self.project = gpu_project
+            self.record(self.task("gpu", "gpu", str(control), mode, timeout=18, gpu={"vram_mib": 256}))
+            self.call("approve", "gpu")
+            self.project = cpu_project
+            until = ("gpu.interval.json",) if mode == "overlap" else ()
+            self.record(self.task("cpu", "cpu-compress", str(control / "input.dat"), str(control), *until, timeout=18))
+            self.call("approve", "cpu")
+
+            owners = self.native_cuda_waves(control, gpu_project, cpu_project, mode) if native_owners else None
+            if owners:
+                gpu_ticket, cpu_ticket = (owners[task]["wave"] for task in ("gpu", "cpu"))
+            else:
+                gpu_worker = self.start_wave(gpu_project, "gpu", owner=f"{mode}-cuda")
+                if mode == "overlap":
+                    cpu_worker = self.start_wave(cpu_project, "cpu", owner=f"{mode}-cpu")
+                gpu_ticket = self.completed_wave(gpu_worker, "gpu", timeout=20)
+                if mode == "serial":
+                    cpu_worker = self.start_wave(cpu_project, "cpu", owner=f"{mode}-cpu")
+                cpu_ticket = self.completed_wave(cpu_worker, "cpu", timeout=8)
+            gpu = self.work_interval(gpu_project, control, "gpu", gpu_ticket)
+            cpu = self.work_interval(cpu_project, control, "cpu", cpu_ticket)
+            self.assertNotEqual(gpu["pid"], cpu["pid"])
+            self.assertNotEqual(gpu_ticket, cpu_ticket)
+            self.assertEqual(gpu["gpu_uuid"], uuid)
+            self.assertIs(gpu["synchronized"], True)
+            self.assertGreater(cpu["compressions"], 0)
+            self.assertGreater(cpu["cpu_ns"], 0)
+            self.assertEqual(int((gpu_project / "gpu.out").read_text()), 137 * 1024)
+            self.assertEqual(gzip.decompress((cpu_project / "cpu.out").read_bytes()), data)
+            with Store(gpu_project, read_only=True) as store:
+                self.assertEqual(list(store.tasks()["gpu"]["allocation"]["gpus"]), [uuid])
+            overlap = max(cpu["start_ns"], gpu["start_ns"]) < min(cpu["stop_ns"], gpu["stop_ns"])
+            self.assertEqual(overlap, mode == "overlap", {"cpu": cpu, "gpu": gpu})
+            if mode == "serial":
+                self.assertLessEqual(gpu["stop_ns"], cpu["start_ns"])
+            report[mode] = {"cpu": cpu, "gpu": gpu, "overlapped": overlap}
+            if owners:
+                report[mode]["native_owners"] = owners
+        print("RU_CUDA_ORACLE", json.dumps(report))
 
 
 class Invariants(unittest.TestCase):
@@ -841,6 +1186,32 @@ class Invariants(unittest.TestCase):
                 source.feed(b'{"v":1,"rank":1}', at=1022, stamp=22)
                 source.feed(b'{"v":1,"rank":0,"progress":{"done":6,"unit":"batches"}}', at=1022, stamp=22)
                 self.assertEqual((source.snapshot()["invalid"], source.snapshot()["last_event"]), (2, 1021))
+
+    def test_training_windows_keep_split_and_unit_and_fold_final_metric_at_eof(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "events.jsonl"
+            with patch.dict(os.environ, {"RU_TASK_EVENTS": str(path)}):
+                recorder = TrainingRecorder(rank=0)
+            recorder.record(0, total=20, split="train", metrics={"loss": (-99, "nats/token")})
+            for step in range(1, 20):
+                recorder.record(step, total=20, split="train", metrics={"loss": (step, "nats/token")})
+            recorder.record(19, total=20, split="validation", metrics={"loss": (3, "nats/token"), "top1": (.75, "ratio")})
+            recorder.record(19, total=20, split="validation", metrics={"top1": (75, "%")})
+            recorder.record(20, total=20, split="validation", metrics={"top1": (100, "%")})
+            path.write_bytes(path.read_bytes().rstrip(b"\n"))
+            source = Events(path, False, training=True)
+            source.read()
+            self.assertEqual(source.snapshot()["metrics"]["validation/top1 [%]"]["trend"], [75])
+            source.read(final=True)
+            snapshot = source.snapshot(final=True)
+            self.assertEqual(snapshot["progress"]["done"], 20)
+            metrics = snapshot["metrics"]
+            self.assertEqual(metrics["train/loss"]["trend"], list(range(4, 20)))
+            self.assertEqual(metrics["validation/loss"]["trend"], [3])
+            self.assertEqual(metrics["validation/top1"],
+                             {"value": .75, "name": "top1", "split": "validation", "unit": "ratio", "trend": [.75]})
+            self.assertEqual(metrics["validation/top1 [%]"],
+                             {"value": 100, "name": "top1", "split": "validation", "unit": "%", "trend": [75, 100]})
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import { dirname, isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join, relative } from "node:path";
 import { inProject, projectDriver } from "./research_project_client";
 import { MailboxGraph } from "./control_center_conversations";
 import { language, term, tr, type Language } from "./control_center_i18n";
@@ -10,6 +10,9 @@ export type ObservatoryView =
 	| { page: "Network" }
 	| { page: "Work"; task: string }
 	| { page: "Impact"; query: string; events: boolean; chain?: string };
+
+export type ReadyNetworkSession = { receipt: number; project: string; session: string; branch: string | null };
+export type NetworkSessionRow = PanelItem & { readySession?: ReadyNetworkSession };
 
 type Json = Record<string, unknown>;
 type Page = "Network" | "Impact";
@@ -25,6 +28,7 @@ const IMPACT_FLAGS = {
 type Facet = keyof typeof IMPACT_FLAGS;
 export const IMPACT_FIELDS = Object.keys(IMPACT_FLAGS) as Facet[];
 const SAFE_ID = /^[a-zA-Z0-9_.:@/+\-]{1,384}$/u;
+const NATIVE_SESSION_ID = /^[A-Za-z0-9_-]{1,80}$/u;
 const POLARITIES = ["positive", "negative", "none", "unverified", "unknown"] as const;
 const IMPACT_FILTER_TOKEN = /(?:^|\s+)([a-z]+):(?:"([^"\r\n]+)"|([^\s"]+))/giu;
 const FAILURE_PHASES = ["failed", "http_failed", "degraded"] as const;
@@ -130,12 +134,18 @@ function dependencies(item: Json): Row[] {
 
 function requestInfo(item: Json): Row[] {
 	const binding = record(item.binding);
+	const subtree = record(item.subtree);
 	const delivery = record(item.delivery);
 	const review = record(item.review);
 	const rows = fields(item, [["id", "Request"], ["state", "State"], ["revision", "Request revision"],
 		["sender", "From"], ["source_project", "Source project"], ["recipient", "To"], ["target_project", "Target project"],
 		["localTask", "Sender task reference"], ["team", "Team"], ["blocked", "Dependency status"]]);
 	if (binding) rows.push(...fields(binding, [["project", "Bound project"], ["task", "Task"], ["revision", "Task revision"]]));
+	if (subtree) {
+		rows.push(...fields(subtree, [["task", "Source Todo"], ["revision", "Source Todo revision"]]));
+		const limits = metrics(subtree.resources);
+		if (limits) rows.push({ text: tr`Delegated resource envelope: ${limits}` });
+	}
 	if (delivery) {
 		rows.push(...fields(delivery, [["finisher", "Delivered by"], ["completion", "Completion"]]));
 		rows.push({ text: tr`Independent review revision: ${text(review?.review) ?? tr("not recorded")}` });
@@ -153,6 +163,49 @@ function evidencePins(value: unknown): string | undefined {
 		if (identity && Number.isSafeInteger(item.version)) pins.push(`${identity}@${item.version}`);
 	}
 	return pins.length ? pins.join(" · ") : undefined;
+}
+
+function readySession(item: Json): ReadyNetworkSession | undefined {
+	const { receipt, project, session, branch } = item;
+	if (item.openable !== true || item.state !== "ready" || typeof receipt !== "number" || !Number.isSafeInteger(receipt) || receipt <= 0 ||
+		typeof project !== "string" || !NATIVE_SESSION_ID.test(project) || typeof session !== "string" || !NATIVE_SESSION_ID.test(session) ||
+		!(branch === null || typeof branch === "string" && NATIVE_SESSION_ID.test(branch))) return;
+	return { receipt, project, session, branch };
+}
+
+function nativeOrigin(ctx: ExtensionContext) {
+	const session = ctx.sessionManager.getSessionId();
+	return { session, root: session, native: ctx.agent.id, depth: 0, role: "main" };
+}
+
+export async function openReadyNetworkSession(ctx: ExtensionContext, target: ReadyNetworkSession, signal: AbortSignal): Promise<void> {
+	const project = projectDriver(), db = process.env.OMP_RU_NETWORK_DB;
+	const origin = nativeOrigin(ctx);
+	try {
+		if (!ctx.hasUI || ctx.mode !== "tui" || ctx.agent.kind !== "main" || !project || !db || !isAbsolute(db) ||
+			!await inProject(project, ctx) || ctx.sessionManager.getSessionId() !== origin.session) {
+			throw new Error(tr("Ready session opening is unavailable in this terminal."));
+		}
+		if (signal.aborted) return;
+		const child = Bun.spawn([project.python, "-B", join(dirname(project.driver), "research_network.py"), "--db", db,
+			"--project", project.root, ...(project.knowledge ? ["--knowledge", project.knowledge] : []), "session-ui"], {
+			cwd: project.root, env: { ...process.env, PYTHONIOENCODING: "utf-8", PYTHONPATH: undefined, PYTHONNOUSERSITE: "1" },
+			stdin: new Blob([JSON.stringify({ origin, action: "open", data: target })]), stdout: "pipe", stderr: "pipe",
+			signal: AbortSignal.any([signal, AbortSignal.timeout(25_000)]),
+		});
+		const [code, output, error] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+		if (signal.aborted || ctx.sessionManager.getSessionId() !== origin.session) return;
+		if (code !== 0) throw new Error(error.trim().slice(0, 240) || tr("The exact target terminal could not be opened."));
+		const receipt = record(JSON.parse(output));
+		if (receipt?.state !== "opened" || receipt.receipt !== target.receipt || receipt.session !== target.session) {
+			throw new Error(tr("The target terminal opening could not be verified."));
+		}
+		ctx.ui.notify(tr`Opened native session ${target.session}.`, "info");
+	} catch (error) {
+		if (!signal.aborted && ctx.sessionManager.getSessionId() === origin.session) {
+			ctx.ui.notify(error instanceof Error ? error.message : tr("The exact target terminal could not be opened."), "warning");
+		}
+	}
 }
 
 export function networkBrowser(data: Json): PanelBrowser {
@@ -202,12 +255,16 @@ export function networkBrowser(data: Json): PanelBrowser {
 			const label = text(item.title ?? item.topic ?? item.question ?? item.native) ?? identity;
 			const state = text(item.state ?? item.status);
 			const reply = group === "messages" ? id(item.reply_to) : undefined;
-			const row: PanelItem = {
+			const launch = group === "sessions" ? readySession(item) : undefined;
+			const source = group === "sessions" ? record(item.source_subtree) : undefined;
+			const row: NetworkSessionRow = {
 				id: `${group}:${identity}`, parent: group, label,
 				subtitle: [label === identity ? undefined : identity, state && term(state), text(item.sender)].filter(Boolean).join(" · ") || undefined,
 				search: [text(item.project), text(item.source_project), text(item.target_project), text(record(item.binding)?.task),
 					ids(item.recipients ?? item.recipient), ids(item.recipient_projects), text(item.sender_project)].filter(Boolean).join(" "),
 				replyTo: reply ? `messages:${reply}` : undefined,
+				...(launch ? { readySession: launch } : {}),
+				...(source ? { task: id(source.task) } : {}),
 				detail: details(item),
 			};
 			rows.push(row);
@@ -253,6 +310,19 @@ export function networkBrowser(data: Json): PanelBrowser {
 		}
 		return [{ title: text(item.question ?? item.id) ?? tr("Request"), rows }];
 	}, true);
+	const launches = entries(data.session_launches).flatMap(item => {
+		const receipt = id(item.receipt), project = text(item.target_project ?? item.project);
+		return receipt && project ? [{ ...item, id: receipt, title: project }] : [];
+	});
+	add("Cross-project sessions", "sessions", launches, item => [{ title: text(item.title) ?? tr("Project"), rows: [
+		...fields(item, [["receipt", "Receipt"], ["operation", "Operation"], ["source_project", "Source project"],
+			["target_project", "Target project"], ["state", "State"], ["session", "Session"], ["branch", "Branch"],
+			["reason", "Reason"], ["delegation", "Request"], ["delegation_state", "Delegation status"]]),
+		...fields(record(item.source_subtree) ?? {}, [["task", "Source Todo"], ["revision", "Source Todo revision"]]),
+		...(readySession(item) ? [{ text: language() === "zh-CN" ? "z 打开确切会话" : "z opens the exact session", tone: "accent" as const }] : []),
+		...(item.state === "unconfirmed" ? [{ text: language() === "zh-CN" ? `在目标目录核验 · network session-recover ${item.id}` :
+			`Verify from the target checkout · network session-recover ${item.id}`, tone: "warning" as const }] : []),
+	] }]);
 	add("Teams", "teams", teams, item => {
 		const members = ids(item.members);
 		return [{ title: text(item.title ?? item.id) ?? tr("Team"), rows: [
@@ -300,7 +370,8 @@ export function networkBrowser(data: Json): PanelBrowser {
 			...(data.capped === true ? [{ text: tr("The source limited the returned records."), tone: "warning" as const }] : []),
 		])],
 		rows, stacked: true,
-		hint: tr("↑↓ select · Enter expand · d detail · l reply · / search"),
+		hint: language() === "zh-CN" ? "↑↓ 选择 · Enter 展开 · d 详情 · l 回复 · / 搜索 · z 打开就绪会话" :
+			"↑↓ select · Enter expand · d detail · l reply · / search · z open ready session",
 		empty: tr("No network records visible to this session."),
 	};
 }
@@ -509,10 +580,7 @@ export function createObservatory(ctx: ExtensionContext, release: string, lifeti
 	const knowledge = absolute(project?.knowledge);
 	const childEnv = { PATH: env.PATH, SYSTEMROOT: env.SYSTEMROOT, HOME: env.HOME, USERPROFILE: env.USERPROFILE,
 		TEMP: env.TEMP, TMP: env.TMP, PYTHONIOENCODING: "utf-8", OMP_RU_NETWORK_DB: network, OMP_RU_KNOWLEDGE_DB: knowledge };
-	const session = ctx.sessionManager.getSessionId();
-	const networkInput = network ? new Blob([JSON.stringify({
-		origin: { session, root: session, native: ctx.agent.id, depth: 0, role: "main" }, action: "panel", data: {},
-	})]) : undefined;
+	const origin = nativeOrigin(ctx);
 	let current: Read | undefined;
 
 	function prepare(view: ObservatoryView): Read {
@@ -544,17 +612,21 @@ export function createObservatory(ctx: ExtensionContext, release: string, lifeti
 	async function load(read: Read, argv: string[], controller: AbortController) {
 		try {
 			if (!project || !await inProject(project, ctx)) throw new Error("observatory outside launch project");
-			if (controller.signal.aborted || lifetime.aborted) return;
+			if (controller.signal.aborted || lifetime.aborted || ctx.sessionManager.getSessionId() !== origin.session) return;
+			const work = read.view.page === "Work" ? { task: read.view.task } : undefined;
+			const stdin = read.view.page === "Impact" ? "ignore" : new Blob([JSON.stringify({ origin,
+				action: work ? "work_delegations" : "panel", data: work ?? {},
+			})]);
 			const child = Bun.spawn(argv, {
-				cwd: project.root, stdin: read.view.page === "Impact" ? "ignore" : networkInput ?? "ignore",
+				cwd: project.root, stdin,
 				stdout: "pipe", stderr: "ignore", env: childEnv,
 				signal: AbortSignal.any([controller.signal, lifetime, AbortSignal.timeout(5000)]),
 			});
 			const [code, output] = await Promise.all([child.exited, readOutput(child.stdout, () => child.kill())]);
 			if (read !== current || lifetime.aborted) return;
-			const data = code === 0 ? record(JSON.parse(output)) : undefined;
-			if (!data || data.error) throw new Error("observatory source unavailable");
-			read.data = read.view.page === "Work" ? { project: data.project, requests: data.requests } : data;
+			const result = code === 0 ? record(JSON.parse(output)) : undefined;
+			if (!result || result.error) throw new Error("observatory source unavailable");
+			read.data = result;
 			read.projection = undefined;
 			read.failed = false;
 		} catch {
@@ -594,15 +666,17 @@ export function createObservatory(ctx: ExtensionContext, release: string, lifeti
 		return browser;
 	}
 
-	function delegates(task: string | undefined, revision: number | undefined): Section[] {
+	function delegates(task: string | undefined, revision: number | undefined, root: string | undefined): Section[] {
 		const read = current;
-		if (!task || read?.view.page !== "Work" || read.view.task !== task || !read.data || !Number.isSafeInteger(revision)) return [];
-		const projectId = id(read.data.project);
-		if (!projectId) return [];
+		if (!task || !project || !root || !isAbsolute(root) || relative(project.root, root) || read?.view.page !== "Work" ||
+			read.view.task !== task || read.data?.task !== task || !Number.isSafeInteger(revision)) return [];
 		const rows: Row[] = [];
-		for (const item of entries(read.data.requests)) {
-			const binding = record(item.binding);
-			if (!binding || binding.project !== projectId || binding.task !== task || binding.revision !== revision) continue;
+		for (const edge of entries(read.data.edges)) {
+			const item = record(edge.request);
+			if (!item || edge.revision !== revision) continue;
+			const review = edge.acceptance === "no_longer_current" ? tr("No longer current") : text(edge.acceptance);
+			if (edge.side === "source") rows.push({ text: tr("Source Todo delegation"), tone: "accent" });
+			if (review) rows.push({ text: tr`Independent acceptance: ${term(review)}`, tone: edge.acceptance === "accepted" ? "success" : "warning" });
 			rows.push(...requestInfo(item));
 		}
 		return rows.length ? [{ title: tr("Related delegate edges"), rows }] : [];

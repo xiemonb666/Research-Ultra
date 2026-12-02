@@ -16,6 +16,7 @@ from threading import Thread
 from urllib.parse import parse_qs, urlsplit
 
 from verify_carry import completion, text
+from verify_knowledge_science import reviewed_chain
 from verify_research_project import tool_response
 from verify_unified_todo import (Install, LEDGER, MODELS, SOURCE, db_rows, identity, is_native_task_label, origin_for,
                                  project_tool, recorded_answer, records, responses, root_journal, slash, spawn, write_json)
@@ -134,8 +135,7 @@ class Route:
                                    "request_json_bytes": encoded_bytes(body), "entries": len(cards), "behavior_bytes": behavior_bytes})
 
     def __call__(self, serial, body):
-        # Includes the selected Todo read and two first requests with and without an unrelated setting.
-        assert serial <= 67, "native fixture request ceiling"
+        assert serial <= 74, "native fixture request ceiling"
         self.requests = serial
         model = body["model"]
         assert model in MODELS, model
@@ -287,6 +287,46 @@ def workbench(install, peer_project, evidence):
             proc.wait(timeout=5)
         proc.stdout.close()
         proc.stderr.close()
+
+
+def verify_transfer(lead, peer, origin, route):
+    installs = {lead.work: lead, peer.work: peer}
+
+    def task_cli(project, *args, request=None, expected=0):
+        if request is not None:
+            path = project / "reviewed-chain-request.json"
+            write_json(path, request)
+            args = (*args, str(path))
+        return installs[project].command("tasks", *args, expected=expected)
+
+    def participant(project, operation, data, expected=0):
+        return installs[project].command("tasks", "collaborate", expected=expected,
+            request={"origin": origins[project], "action": operation, "data": data})
+
+    def asset_call(project, domain, operation, data, *, agent=False, key=None, expected=0):
+        install = installs[project]
+        if not agent:
+            return asset(install, domain, operation, data, expected=expected)
+        request = {"origin": origins[project], "domain": domain, "operation": operation, "data": data}
+        if key is not None:
+            request["key"] = key
+        return install.command("assets", "native", request=request, expected=expected)
+
+    with peer.terminal("reviewed-transfer", knowledge=True) as (term, receipt):
+        peer_identity = identity(term, receipt)
+        session = peer_identity["session"]
+        assert session != origin["session"]
+        origins = {lead.work: origin, peer.work: {**peer_identity, "root": session, "role": "main", "depth": 0}}
+
+        def receive(phase, calls):
+            native = [(name, {"operation": operation, "data": data}) for name, operation, data in calls]
+            lane = route.phase(f"KNOWLEDGE_CHAIN_{phase.upper()}", *native)
+            return list(map(json.loads, native_turn(peer, term, session, route, lane)))
+
+        chain = reviewed_chain(lead.work, peer.work, task_cli=task_cli, participant=participant, asset=asset_call, receive=receive)
+        [member] = db_rows(peer.work / LEDGER, "SELECT id,session FROM ru_participants WHERE session=?", (session,))
+        assert member["id"] == chain["recipient_actor"], (member, chain)
+    return {**chain, "source_session": origin["session"], "recipient_session": session}
 
 
 def verify(root, native, url, route):
@@ -544,11 +584,12 @@ def verify(root, native, url, route):
     assert route.prompts[before][0]["policy_bytes"] < route.prompts[main][0]["policy_bytes"]
     assert route.prompts[removed][0]["policy_bytes"] < route.prompts[resumed][0]["policy_bytes"]
     workbench(lead, peer_project, evidence)
+    transfer = verify_transfer(lead, peer, origin, route)
     return {"release": lead.release, "projects": [lead_project, peer_project], "loopback_requests": route.requests,
             "provider_route": {"provider": "pixel", "api": "openai-responses", "models": list(MODELS), "transport": "loopback"},
             "native_task_labels": route.labels, "native_compactions": route.compactions, "external_model_requests": 0,
             "frozen_protocol": saved["digest"], "frozen_principles": frozen["rpg"], "negative_graph_review": LOCAL_NODE,
-            "cross_project_evidence": evidence, "graph_workbench_checked": True, "prompt_payloads": route.prompts,
+            "cross_project_evidence": evidence, "graph_workbench_checked": True, "reviewed_transfer": transfer, "prompt_payloads": route.prompts,
             "first_child_requests": {lane: route.first_requests[lane] for lane in route.children}}
 
 

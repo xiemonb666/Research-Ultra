@@ -174,6 +174,10 @@ class Discovery:
     def ready(self):
         return self.db.execute("SELECT 1 FROM sqlite_schema WHERE name='ru_questions'").fetchone() is not None
 
+    def setup(self):
+        for statement in TABLES:
+            self.db.execute(statement)
+
     def registration(self, task, event, data, origin):
         if origin is not None:
             from research_project import validate_origin
@@ -213,8 +217,7 @@ class Discovery:
             rivals = identifiers(pair)
             require(len(rivals) == 2 and rivals <= hypotheses.keys(), "important pairs must name two registered hypotheses")
             important.add(tuple(sorted(rivals)))
-        for statement in TABLES:
-            self.db.execute(statement)
+        self.setup()
         parent = ident(data["parent"]) if "parent" in data else None
         if parent:
             _, prior_question = self.load_question(parent)
@@ -377,6 +380,8 @@ class Discovery:
         declared = {"experiment": name, "protocol": digest}
         if mode is not None:
             declared["mode"] = mode
+        if "goal" in body:
+            declared["goal"] = body["goal"]
         self.registration(task, "science_experiment_registered", {"question": question, **declared}, origin)
         return {**declared, **({"rpg": body["rpg"]} if "rpg" in body else {})}
 
@@ -386,6 +391,13 @@ class Discovery:
             return None, None
         spec = row["spec"]
         body = json.loads(node["body"])
+        from research_goals import Goals
+
+        goals = Goals(self.store)
+        binding = body.get("goal")
+        blocker = (goals.execution_blocker(binding) if binding else None) or goals.task_hold(row["id"])
+        if blocker:
+            return node["digest"], blocker
         if (verify_governance or allocation is not None) and "rpg" in body:
             from research_assets import check_governed_experiment
 
@@ -413,7 +425,7 @@ class Discovery:
             required = self.evidence.required(task["id"])
             self.evidence.check(required, verify=True)
             bound, error = bindings(self.store, task, rows, gates, verify=True, authorize=authorize)
-            require(not error and bound == task["result"]["bindings"], "execution dependencies changed")
+            require(not error and bound == task["result"]["bindings"], error or "execution dependencies changed")
             if (task["id"], "acceptance") in gates and (task["id"], "evidence") in gates:
                 return {"state": "conflicting_reviews", "reason": "independent reviews disagree; reconcile the gates"}
             kind = "acceptance" if (task["id"], "acceptance") in gates else "evidence"
@@ -427,7 +439,7 @@ class Discovery:
             result = self.parse_review(node, body, mark, task["result"])
             result["authority"] = "signed_custodian" if body.get("custodian") else "operator_attestation"
             return result
-        except (OSError, ValueError, KeyError, TypeError) as error:
+        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as error:
             return {"state": "invalid_evidence", "reason": str(error)[:200]}
 
     def parse_review(self, node, body, mark, completion, *, verify_seal=False):
@@ -611,41 +623,69 @@ class Discovery:
         return excluded
 
     def status(self, data, *, reserved=None, choose=False, public_only=False):
-        keys(data, "question remaining mode", "discovery view")
+        keys(data, "question remaining mode goal" + ("" if choose else " experiment"), "discovery view")
         mode_filter = requested_mode(data)
         name = ident(data.get("question"))
+        exact = ident(data["experiment"]) if "experiment" in data else None
         parent, question = self.load_question(name)
         remaining = data.get("remaining")
         keys(remaining, "seconds quota gpu_seconds", "remaining budget")
         budget = resource_limits(remaining)
+        from research_goals import Goals, goal_scope
+
+        goals = Goals(self.store)
+        scope = goal_scope(data["goal"]) if "goal" in data else None
+        selection = {"question": name, **({"goal": scope} if scope else {})}
+        scope_blocker = goals.execution_blocker(scope) if scope else None
+        if choose and scope_blocker:
+            return {"state": "goal_blocked", **selection, "reason": scope_blocker}
         rows, gates = self.store.tasks(), self.store.gates()
-        excluded = self.development_exclusions(rows, gates=gates) if choose or public_only else set()
+        excluded = self.development_exclusions(rows, gates=gates) if choose or public_only or scope else set()
         if reserved in rows and rows[reserved]["state"] == "running" and rows[reserved]["started"] is None:
             rows[reserved]["state"] = "queued"
-        nodes = self.db.execute("SELECT * FROM ru_experiments WHERE question=? ORDER BY rowid", (name,))
+        if exact is None:
+            nodes = self.db.execute("SELECT * FROM ru_experiments WHERE question=? ORDER BY rowid", (name,))
+        else:
+            nodes = self.db.execute("SELECT * FROM ru_experiments WHERE question=? AND id=?", (name, exact))
         experiments, tests, outcomes, links, blocked, executable = [], [], {}, [], set(), set()
         reviews, outstanding, exploratory = [], [], []
+        goal_blockers = {(scope["id"], scope["revision"]): scope_blocker} if scope else {}
+        local_exploration = []
         for node in nodes:
-            if node["task"] in excluded:
+            protected = node["task"] in excluded
+            if protected and (choose or public_only):
                 continue
             body = json.loads(node["body"])
             mode = body.get("mode", LEGACY_MODE)
             if mode_filter is not None and mode != mode_filter:
                 continue
+            binding = body.get("goal")
+            bound_scope = (binding["id"], binding["revision"]) if binding else None
+            if scope and bound_scope != (scope["id"], scope["revision"]):
+                continue
+            if binding and bound_scope not in goal_blockers:
+                goal_blockers[bound_scope] = goals.execution_blocker(binding)
+            goal_blocker = goal_blockers.get(bound_scope)
             exploration = mode == "exploration"
             row = rows[node["task"]]
-            local = (choose and not node["alpha"] and local_process(row["spec"]) and
+            local = (not protected and not goal_blocker and not node["alpha"] and local_process(row["spec"]) and
                      body["upper"]["quota"] == body["upper"]["gpu_seconds"] == 0)
-            result = self.verdict(node, body, rows, gates)
+            result = self.verdict(node, body, rows, gates, authorize=False)
             if local and not exploration and result["state"] in ("awaiting_scientific_review", "conflicting_reviews"):
                 outstanding.append(node["id"])
             key = node["id"]
             experiments.append({"id": key, "parent": node["parent"], "task": node["task"], "protocol": node["digest"],
                                 **body, "mode": mode, "result": result})
+            if goal_blocker:
+                experiments[-1]["ledger_blocker"] = goal_blocker
+            elif result["state"] == "invalid_evidence" and result.get("reason"):
+                experiments[-1]["ledger_blocker"] = result["reason"]
             if rows[node["task"]]["state"] == "succeeded":
                 completion = rows[node["task"]]["result"]
                 experiments[-1]["review_target"] = {"completion": fingerprint(completion), "artifacts": completion["artifacts"],
                                                     "receipt": completion["receipt"]}
+            if protected or goal_blocker:
+                continue
             if not exploration and result["state"] == "accepted":
                 outcomes[key] = result["outcome"]
                 reviews.append([node["digest"], fingerprint(rows[node["task"]]["result"]), gates[(node["task"], "acceptance")]["revision"]])
@@ -654,46 +694,70 @@ class Discovery:
                                   "relation": "compatible" if result["outcome"] in possible else "contradicts"})
             if result["state"] == "queued":
                 blocker = ("awaiting task approval" if row["spec"]["kind"] != COLLAB_KIND and not row["approved"] else
-                           bindings(self.store, row, rows, gates, verify=True)[1] or self.admission(row)[1] or
-                           input_error(self.store.project, row["spec"]))
+                           bindings(self.store, row, rows, gates, verify=True, authorize=False)[1] or
+                           self.admission(row, verify_governance=True)[1] or input_error(self.store.project, row["spec"]))
                 if blocker:
                     experiments[-1]["ledger_blocker"] = blocker
                     blocked.add(key)
-                elif exploration and (not choose or local):
+                elif exploration:
                     ceiling = resource_limits(body["upper"])
                     if all(needed <= available for needed, available in zip(ceiling, budget)):
                         exploratory.append((ceiling, key))
+                        if local:
+                            local_exploration.append((ceiling, key))
                 elif local:
                     executable.add(key)
             if not exploration and not node["alpha"] and result["state"] in ("accepted", "queued"):
                 tests.append({"id": key, "predictions": body["predictions"], "upper": body["upper"]})
         plan = {"schema": 1, "hypotheses": list(question["hypotheses"]), "remaining_budget": remaining,
                 "tests": tests, "accepted_outcomes": outcomes, "important_pairs": question.get("importantPairs", [])}
-        if choose:
-            if outstanding:
-                return {"state": "awaiting_independent_review", "question": name, "experiments": sorted(outstanding)}
-            selected = [test for test in tests if test["id"] in outcomes or test["id"] in executable]
-            require(len(executable) <= 32, "bound adaptive selection to at most 32 eligible local experiments")
-            decision = evaluate({**plan, "tests": selected}, adaptive=True).get("adaptive") if selected else None
-            if decision is None and exploratory:
-                # Exploratory probes use a bounded resource order and carry no elimination policy.
-                decision = {"test": min(exploratory)[1]}
-            if decision is None:
-                return {"state": "no_executable_step", "question": name}
-            node = next(item for item in experiments if item["id"] == decision["test"])
-            return {"state": "selected", "question": name, "task": node["task"], "protocol": node["protocol"],
-                    "mode": node["mode"], "accepted_reviews": fingerprint(reviews if node["mode"] != "exploration" else []), **decision}
+        if choose or scope and exact is None:
+            step = {"state": "no_executable_step", **selection}
+            if scope_blocker:
+                step = {"state": "goal_blocked", **selection, "reason": scope_blocker}
+            elif outstanding:
+                step = {"state": "awaiting_independent_review", **selection, "experiments": sorted(outstanding)}
+            else:
+                selected = [test for test in tests if test["id"] in outcomes or test["id"] in executable]
+                require(len(executable) <= 32, "bound adaptive selection to at most 32 eligible local experiments")
+                decision = evaluate({**plan, "tests": selected}, adaptive=True).get("adaptive") if selected else None
+                if decision is None and local_exploration:
+                    # Exploration has a bounded resource order and carries no elimination policy.
+                    decision = {"test": min(local_exploration)[1]}
+                if decision is not None:
+                    node = next(item for item in experiments if item["id"] == decision["test"])
+                    step = {"state": "selected", **selection, "task": node["task"], "protocol": node["protocol"],
+                            "mode": node["mode"], "accepted_reviews": fingerprint(reviews if node["mode"] != "exploration" else []),
+                            **decision}
+            if choose:
+                return step
         frontier = evaluate(plan) if tests else None
         eligible = [test for test in tests if test["id"] not in blocked] if blocked else tests
         ready = evaluate({**plan, "tests": eligible}) if blocked and eligible else frontier if eligible else None
-        report = {"id": name, "parent": parent, **question, "experiments": experiments, "relations": links,
-                  "frontier": frontier, "ledger_frontier": ready["frontier"] if ready else [],
-                  "exploration_frontier": [key for _, key in sorted(exploratory)]}
-        if mode_filter is not None:
-            report["mode"] = mode_filter
-        if "knowledgeScope" in question:
-            from research_knowledge import Knowledge
-            report["knowledge_matches"] = Knowledge(self.store).discover(question["knowledgeScope"])
+        report = {"project": self.store.setting(COLLAB_SCOPE), "id": name, "parent": parent, **question,
+                  "mode": mode_filter or "all", "visibility": "public" if public_only else "operator",
+                  "status": "visible" if experiments else "no_visible_experiments",
+                  "experiments": experiments, "relations": links, "frontier": frontier,
+                  "ledger_frontier": ready["frontier"] if ready else [],
+                  "exploration_frontier": [key for _, key in sorted(exploratory)], "next_action": None}
+        selected_mode = {"mode": mode_filter} if mode_filter is not None else {}
+        if not experiments:
+            report["next_action"] = {"tool": "research_project", "operation": "science_experiment",
+                                     "data": {"question": name, **selected_mode}}
+        elif exact is None:
+            report["next_action"] = {"tool": "research_lookup", "operation": "discovery",
+                                     "data": {**selection, **selected_mode, "remaining": remaining, "experiment": experiments[0]["id"]}}
+        if scope:
+            report["goal"] = scope
+            if exact is None:
+                report["research_step"] = step
+            if scope_blocker:
+                report["goal_blocker"] = scope_blocker
+        from research_knowledge import Knowledge
+
+        knowledge_scope = question.get("knowledgeScope")
+        knowledge = Knowledge(self.store).discover(knowledge_scope)
+        report.update(knowledgeScope=knowledge_scope, knowledge_status=knowledge["status"], knowledge_matches=knowledge["matches"])
         return report
 
     def snapshot(self):

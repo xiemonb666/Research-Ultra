@@ -11,7 +11,7 @@ from unicodedata import normalize
 
 from harness_operations import read_snapshot
 from research_assets import Assets
-from research_goals import GoalSnapshot
+from research_goals import Goals, GoalSnapshot
 from research_knowledge import Knowledge, revision_id
 from research_network import Network
 from research_principles import LEVELS, SCOPES, Context, Principles, policy
@@ -130,6 +130,11 @@ class ResearchSnapshot:
 
     def _select_work(self):
         root, question, focus = scope_key(self.scope)
+        linked = set()
+        if focus and self.mail.has("ru_goal_tasks"):
+            linked = {row["task"] for row in self.db.execute("""SELECT task,task_revision FROM ru_goal_tasks WHERE goal=?
+                AND revision=(SELECT max(revision) FROM ru_goal_revisions WHERE id=?)""", (focus, focus))
+                if row["task_revision"] == self.metadata.get(row["task"], {}).get("revision", 1)}
         work = {}
         for name, task in self.rows.items():
             if task["state"] == "group" or not self.mail.public_task(name):
@@ -153,14 +158,14 @@ class ResearchSnapshot:
                 continue
             if not root and not (node or meta):
                 # Standalone operational tasks enter a research view through a declared focus or lineage.
-                if not focus or name != focus and task["spec"]["parent"] != focus:
+                if name not in linked and (not focus or name != focus and task["spec"]["parent"] != focus):
                     continue
             work[name] = task
         if not focus:
             return work
         focused_questions = {node["question"] for name in work if name in self.nodes for node, _ in (self.nodes[name],)
                              if focus in (name, node["id"], node["question"])}
-        roots = {name for name, task in work.items() if name == focus or task["spec"]["parent"] == focus or
+        roots = {name for name, task in work.items() if name in linked or name == focus or task["spec"]["parent"] == focus or
                  (name in self.nodes and (self.nodes[name][0]["question"] in focused_questions or
                     focus in (self.nodes[name][1].get("goal", {}).get("id"), self.nodes[name][1].get("goal", {}).get("candidate"))))}
         # Include declared prerequisites and siblings for interventions on the focused work.
@@ -183,8 +188,13 @@ class ResearchSnapshot:
     def _candidates(self):
         candidates, goals = {}, {}
         if self.mail.has("ru_goal_revisions"):
-            visible_bindings = {(body["goal"]["id"], body["goal"]["candidate"]) for name in self.work
-                                if name in self.nodes for _, body in (self.nodes[name],) if "goal" in body}
+            if focus := self.scope["focus"]:
+                goal = self.db.execute("SELECT revision,epoch,body FROM ru_goal_revisions WHERE id=? ORDER BY revision DESC LIMIT 1",
+                                       (focus,)).fetchone()
+                if goal is not None:
+                    goals[focus] = {"id": focus, "version": goal["revision"], "epoch": goal["epoch"], "body": json.loads(goal["body"])}
+            visible_bindings = {(binding["id"], binding["candidate"]) for name in self.work if name in self.nodes
+                                if (binding := self.nodes[name][1].get("goal")) and "candidate" in binding}
             if visible_bindings:
                 for row in self.db.execute("""SELECT c.goal,c.id,c.revision,c.body FROM ru_goal_candidates c
                     WHERE c.goal IN (SELECT value FROM json_each(?)) ORDER BY c.goal,c.id""",
@@ -240,7 +250,7 @@ class ResearchSnapshot:
         if name in self.nodes:
             node, body = self.nodes[name]
             ref.update(experiment=node["id"], protocol=node["digest"], question=node["question"])
-            if (goal := body.get("goal")) and (candidate := self.candidates.get((goal["id"], goal["candidate"]))):
+            if (goal := body.get("goal")) and (candidate := self.candidates.get((goal["id"], goal.get("candidate")))):
                 ref["candidate"] = candidate
         return ref
 
@@ -333,6 +343,39 @@ class ResearchSnapshot:
             return False
         return len({review["outcome"] in values for values in self.nodes[name][1]["predictions"].values()}) > 1
 
+    def selected_probe(self, names):
+        eligible = set(names)
+        # Use declared local seconds for advice. Actual dispatch checks the caller's authorization again.
+        seconds = sum(self.nodes[name][1]["upper"]["seconds"] or 0 for name in names)
+        visited = set()
+        focused = self.goals.get(self.scope["focus"])
+        for name in names:
+            node, body = self.nodes[name]
+            mode = body.get("mode", "investigation")
+            if mode == "exploration":
+                continue
+            binding = body.get("goal")
+            scope = (binding["id"], binding["revision"]) if binding else None
+            if focused and scope != (focused["id"], focused["version"]):
+                continue
+            question = node["question"]
+            key = question, mode, scope
+            if key in visited:
+                continue
+            visited.add(key)
+            data = {"question": question, "mode": mode,
+                    "remaining": {"seconds": seconds, "quota": 0, "gpu_seconds": 0}}
+            if scope:
+                data["goal"] = {"id": scope[0], "revision": scope[1]}
+            try:
+                selection = self.discovery.status(data, choose=True)
+                task = selection.get("task")
+                if selection["state"] == "selected" and task in eligible and self.checked_cpu(task):
+                    return task
+            except SOURCE_ERRORS:
+                continue
+        return None
+
     def breakthrough(self):
         if not self.goals:
             return None
@@ -340,7 +383,7 @@ class ResearchSnapshot:
         for name, review in self.reviews.items():
             node, body = self.nodes[name]
             binding = body.get("goal")
-            if not binding or review["verdict"]["state"] not in ("accepted", "paired_reviewed"):
+            if not binding or "candidate" not in binding or review["verdict"]["state"] not in ("accepted", "paired_reviewed"):
                 continue
             goal = self.goals.get(binding["id"])
             if goal is None or (binding["id"], binding["candidate"]) not in self.candidates:
@@ -410,8 +453,7 @@ class ResearchSnapshot:
                    [self.reviews[name]["proof"]], self.nodes[name][0]["question"])
 
         for waiting in gpu:
-            alternative = next((name for name in ready if self.same_lineage(waiting, name) and self.discriminator(name) and
-                                self.checked_cpu(name)), None)
+            alternative = self.selected_probe([name for name in ready if name in self.nodes and self.same_lineage(waiting, name)])
             if alternative is not None:
                 signal("gpu-alternative", "rapid-validation", "Advance a related CPU test",
                        "The scheduler records a GPU admission blocker and a related CPU test has current approval and checked inputs.",
@@ -428,7 +470,7 @@ class ResearchSnapshot:
                 continue
             _, body = self.nodes[name]
             goal = body.get("goal")
-            candidate = self.candidates.get((goal["id"], goal["candidate"])) if goal else None
+            candidate = self.candidates.get((goal["id"], goal.get("candidate"))) if goal else None
             if not candidate or candidate["baseline"] or self.work[name]["spec"]["gpu"] is None:
                 continue
             frozen = next((dep["task"] for dep in self.work[name]["spec"]["deps"] if dep["require"] == "acceptance" and
@@ -528,7 +570,7 @@ class ResearchSnapshot:
                    "Compare the released mechanisms and choose a distinct prediction, complementary task, or disclosed replication.",
                    overlap["evidence"], overlap["project"])
         if not offers:
-            target = next((name for name in ready if self.discriminator(name) and not self.replica(name) and self.checked_cpu(name)), None)
+            target = self.selected_probe([name for name in ready if name in self.nodes and not self.replica(name)])
             if target:
                 signal("validate-candidate", "rapid-validation", "Review an approved discriminating test",
                        "A bounded CPU experiment has checked inputs and distinguishes registered rival predictions.",
@@ -575,6 +617,7 @@ class Behavior:
         self.project = Project(store)
         self.identity = self.project.scope or checkout_digest(store.project)
         self.now = wall()
+        self.goal_focus = None
 
     def _network_path(self):
         path = os.environ.get("OMP_RU_ASSETS_NETWORK")
@@ -587,6 +630,7 @@ class Behavior:
         question = ident(data["question"]) if data.get("question") is not None else None
         focus = ident(data["focus"]) if data.get("focus") is not None else None
         self.scope_projection = None
+        self.goal_focus = None
         self.caller = None
         if origin is not None:
             _, canonical, *_ = validate_origin(origin)
@@ -604,6 +648,9 @@ class Behavior:
     def _current_context(self, root, actors):
         has_science = self.project.has_table("ru_experiments")
         for actor in actors:
+            if selected := Goals(self.store).current_focus(actor):
+                self.goal_focus = selected
+                return None, selected["id"]
             claimed = self.db.execute("""SELECT a.task FROM ru_assignments a JOIN tasks t ON t.id=a.task
                 WHERE a.owner=? AND t.state='claimed'""", (actor,)).fetchone()
             if claimed is None:
@@ -834,7 +881,7 @@ class Behavior:
                     effective.update(mode=state["mode"], source="operator-strategy", reason=state["reason"])
                 elif snapshot and snapshot.goals:
                     goal = next(iter(snapshot.goals.values()))
-                    effective.update(mode="rapid-validation", source="goal", reason="A frozen development goal is bound to this research scope.",
+                    effective.update(mode="rapid-validation", source="goal", reason="A revisioned goal is bound to this research scope.",
                                      goal={key: goal[key] for key in ("id", "version")})
                 elif snapshot and snapshot.questions:
                     question = next(iter(snapshot.questions.values()))
@@ -953,6 +1000,9 @@ class Behavior:
             interventions.append(candidate)
         effective = self._effective(scope, state, base, snapshot if active else None, candidate, origin)
         result = self._envelope(scope, state, effective, candidate, interventions, detectors if detailed else detectors[:4])
+        if self.goal_focus is not None:
+            result["goalFocus"] = self.goal_focus
+            result["cursor"] = fingerprint([result["cursor"], self.goal_focus])
         if detailed:
             result.update(progress=progress, candidates=candidates, history=self._history(scope, snapshot), modes=list(MODES),
                           network=snapshot.network if snapshot else {"state": "unknown", "relations": []})

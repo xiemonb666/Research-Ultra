@@ -1,6 +1,6 @@
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import { access, realpath } from "node:fs/promises";
-import { isAbsolute, join } from "node:path";
+import { access, lstat, realpath } from "node:fs/promises";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import type { TaskSnapshot } from "./control_center_tasks";
 
 export interface ProjectActor {
@@ -28,9 +28,24 @@ export function projectDriver(allowCenter = false): ProjectDriver | undefined {
 	return { root, launchCwd: env.OMP_RU_PROJECT_CWD, python, driver, knowledge: env.OMP_RU_KNOWLEDGE_DB };
 }
 
-export async function inProject(project: ProjectDriver, ctx: Pick<ExtensionContext, "cwd">) {
+async function checkoutBoundary(path: string) {
+	const stat = async (candidate: string) => {
+		try { return await lstat(candidate); }
+		catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
+	};
+	const git = await stat(join(path, ".git"));
+	return git?.isDirectory() || git?.isFile() || (await stat(join(path, ".ru-tasks", "state.sqlite")))?.isFile() === true;
+}
+
+export async function inProject(project: Pick<ProjectDriver, "root" | "launchCwd">, ctx: Pick<ExtensionContext, "cwd">) {
 	const cwd = await realpath(ctx.cwd);
-	return cwd === project.root || cwd === project.launchCwd;
+	const subdir = relative(project.root, cwd);
+	if (!subdir) return true;
+	if (isAbsolute(subdir) || subdir === ".." || subdir.startsWith(`..${sep}`)) return false;
+	for (let path = cwd; relative(project.root, path); path = dirname(path)) {
+		if (await checkoutBoundary(path)) return false;
+	}
+	return (project.launchCwd !== undefined && relative(cwd, project.launchCwd) === "") || await checkoutBoundary(project.root);
 }
 
 const DEFINE_REJECTION = "Research Ultra: define rejected: ";

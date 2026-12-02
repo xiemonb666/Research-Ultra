@@ -130,7 +130,7 @@ def verify(root, release, native):
         plan = work / "plan.json"
         write_json(plan, {"schema": 1, "limits": {"cpu": 1, "ram_mib": 128, "agent": 1}, "tasks": [{"id": "ru-health"}]})
         install.command("tasks", "submit", str(plan))
-        install.command("tasks", "knowledge-enroll", "ru-health")
+        install.command("tasks", "knowledge-enroll", "ru-health", "--initialize")
         scratch = root / "probe"
         scratch.mkdir()
         probe = release / "tests/control_center_probe.ts"

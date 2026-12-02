@@ -31,7 +31,8 @@ test("goal modes expose scoped actions and evidence without inflating the candid
 	const score = { candidate: "mixed", experiment: "probe", task: "probe-task", correct: 8, total: 10,
 		accuracy: "4/5", acceptance: "a".repeat(64), artifact: "results/measure.json", sha256: "b".repeat(64) };
 	const empty = { registered: 0, queued: 0, running: 0, succeeded: 0, awaitingReview: 0, accepted: 0, scored: 0, blocked: 0, failed: 0 };
-	const goal: Goal = { id: "quality", revision: 2, activeRevision: 2, title: "Improve accuracy", target: "9/10",
+	const goal: Goal = { id: "quality", kind: "accuracy", status: "open", revision: 2, activeRevision: 2, title: "Improve accuracy", target: "9/10",
+		criterion: "Accuracy ≥ 9/10 under the frozen evaluation protocol.", links: [], completion: null,
 		protocol: { metric: "accuracy", cohort: "c".repeat(64) }, development: { best: score }, proposals: [], notes: [], breakthroughs: [], reveals: [],
 		candidates: [
 			{ id: "mixed", title: "Mixed candidate", best: score, blockers: [],
@@ -69,6 +70,24 @@ test("goal modes expose scoped actions and evidence without inflating the candid
 	expect(row(`${confirmation}:experiment:confirm`)).toMatchObject({ parent: confirmation, task: "confirm-task" });
 	expect(detail(`${confirmation}:experiment:confirm`)).toContain("Frozen goal: quality@2");
 	expect(detail(`${root}:pending:candidate:draft`)).toContain("Next: Register public plan");
+});
+
+test("the deliverable goal shows its criterion, linked task revision and independent proof", () => {
+	const checksum = "a".repeat(64);
+	const goal: Goal = { id: "synthesis", kind: "deliverable", status: "complete", revision: 2, activeRevision: 2,
+		title: "Synthesize the accounts", criterion: "Compare both accounts and give each uncertainty.", development: {},
+		nextAction: "Compare sources", proposals: [], notes: [], breakthroughs: [], reveals: [], candidates: [],
+		links: [{ task: "report", title: "Report", goalRevision: 2, taskRevision: 3, currentTaskRevision: 3, state: "succeeded",
+			status: "complete", owner: null, assignee: "collaborator" }],
+		completion: { task: "report", taskRevision: 3, witness: { kind: "deliverable", sha256: checksum },
+			review: { authority: "operator", kind: "acceptance", event: 17, path: "review.json", sha256: checksum }, proof: checksum },
+	};
+	const [root, linked] = goalBrowser({ state: "ready", value: { goals: [goal] } }).rows;
+	expect(root?.subtitle).toBe("Complete · Linked work 1");
+	expect(root?.detail?.flatMap(section => section.rows.map(item => item.text))).toContain(`Completion criterion: ${goal.criterion}`);
+	expect(root?.detail?.flatMap(section => section.rows.map(item => item.text))).toContain(`review.json · acceptance #17 · SHA-256 ${checksum}`);
+	expect(linked).toMatchObject({ parent: "goal:synthesis", task: "report", subtitle: "Complete · report@3 · synthesis@2" });
+	expect(linked?.detail?.[0]?.rows.map(item => item.text)).toContain("Assigned to: collaborator");
 });
 
 test("usage uses whole prompt denominator and omits missing latency and pricing", () => {
@@ -312,10 +331,17 @@ test("project discovery stays in the enclosing checkout and requires explicit cr
 	mkdirSync(join(root, ".git"));
 	const scope = await projectScope(child);
 	expect(scope.state === "ready" && scope.value.root).toBe(root);
+	const bound = await projectScope(child, root);
+	expect(bound.state === "ready" && bound.value.root).toBe(root);
 	const nested = join(child, "nested");
 	mkdirSync(join(nested, ".git"), { recursive: true });
 	const nestedScope = await projectScope(nested);
 	expect(nestedScope.state === "ready" && nestedScope.value.root).toBe(nested);
+	expect(await projectScope(nested, root)).toEqual({ state: "unavailable" });
+	const unbound = privateFile("launcher");
+	const belowUnbound = join(unbound, "unrelated");
+	mkdirSync(belowUnbound, { recursive: true });
+	expect(await projectScope(belowUnbound, unbound)).toEqual({ state: "unavailable" });
 	expect(await linkedProjects(root, undefined)).toEqual({ state: "unset" });
 	expect(await linkedProjects(root, JSON.stringify(["../other"]))).toEqual({ state: "unavailable" });
 });
@@ -419,7 +445,7 @@ test("an empty managed queue shows live local GPU processes once per PID", () =>
 		gpus: { "gpu-first": device, "gpu-second": { ...device, index: 1 } } };
 	const output = (at: number) => queueBrowser({ state: "ready", value: { schema: 1, waves: [] } }, at,
 		{ title: "Host", rows: [] }, { state: "ready", value: sample }).sections[0]!.rows.map(row => row.text);
-	expect(output(now)).toContain("托管批次 · 0 运行 · 0 待派发 · 0 待核对");
+	expect(output(now)).toContain("0 运行中 · 0 派发中 · 0 就绪 · 0 受阻 · 0 待核对 · 0 历史");
 	expect(output(now)).toContain("本机 NVIDIA GPU 计算进程 1 · g 硬件");
 	device.processes!.push({ pid: 17640, used_mib: null, memory_state: "unavailable", state: "idle_context" });
 	expect(output(now)).toContain("本机 NVIDIA GPU 计算进程 1 · 桌面上下文 1 · g 硬件");

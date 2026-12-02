@@ -1,9 +1,11 @@
-"""Accuracy goals through the task ledger, frozen experiments and exact reviews."""
+"""Research goals through the project tool and exact independent reviews."""
 
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -17,6 +19,9 @@ from research_graph_evidence import read_bytes
 from scientific_discovery import AXES, REVIEW_NAMESPACE, Discovery
 from task_protocol import KNOWLEDGE_ENV, NETWORK_ENV, attest, fingerprint, json_text
 from tasks import external
+
+DRIVER = Path(__file__).resolve().parents[1] / "assets" / "agent" / "research-ultra" / "tasks.py"
+CRITERION = "Compare both hypotheses against the same sources and state one unresolved uncertainty."
 
 
 class ResearchGoals(unittest.TestCase):
@@ -32,10 +37,11 @@ class ResearchGoals(unittest.TestCase):
         self.cohort = fingerprint("Frozen development cases")
         with Store(self.checkout, create=True) as store, store.tx():
             project = Project(store, setup=True)
-            root = {"session": "lead", "root": "lead", "native": "Lead", "role": "main", "depth": 0}
-            self.lead, _ = project.participant(root, join=True)
-            self.peer, _ = project.participant(root | {"session": "peer", "native": "Peer", "parent": "Lead",
-                                                       "role": "research-collaborator", "depth": 1}, join=True)
+            self.origin = {"session": "lead", "root": "lead", "native": "Lead", "role": "main", "depth": 0}
+            self.peer_origin = self.origin | {"session": "peer", "native": "Peer", "parent": "Lead",
+                                               "role": "research-collaborator", "depth": 1}
+            self.lead, _ = project.participant(self.origin, join=True)
+            self.peer, _ = project.participant(self.peer_origin, join=True)
             Discovery(store).question({"id": "models", "question": "Does the variant improve measured accuracy?",
                 "scope": "Frozen classification fixture", "hypotheses": [
                     {"id": "gain", "mechanism": "Better labels", "conditions": "Same cases", "falsifier": "No gain"},
@@ -44,6 +50,18 @@ class ResearchGoals(unittest.TestCase):
     def change(self, operation, key, *, actor="operator", goal="quality", **data):
         with Store(self.checkout) as store, store.tx():
             return Goals(store).change(actor, actor == "operator", "goal_" + operation, {"id": goal, "key": key, **data})
+
+    def bridge(self, action, data, *, origin=None, error=None):
+        call = subprocess.run([sys.executable, "-B", str(DRIVER), "--project", str(self.checkout), "collaborate"],
+                              input=json_text({"origin": origin or self.origin, "action": action, "data": data}),
+                              capture_output=True, encoding="utf-8", timeout=5)
+        if error:
+            self.assertEqual(call.returncode, 2, call.stderr)
+            self.assertIn(error, call.stderr)
+            self.assertEqual(call.stdout, "")
+            return
+        self.assertEqual(call.returncode, 0, call.stderr)
+        return json.loads(call.stdout)
 
     def create(self, *, total=None):
         protocol = {"metric": "accuracy", "cohort": self.cohort}
@@ -143,7 +161,7 @@ class ResearchGoals(unittest.TestCase):
             self.assertFalse(store.db.in_transaction)
             with self.assertRaisesRegex(TaskError, "write transaction"):
                 Goals(store).change("operator", True, "goal_create", {})
-        with self.assertRaisesRegex(TaskError, "requires the operator"):
+        with self.assertRaisesRegex(TaskError, "declare a goal title"):
             self.change("create", "rejected", actor=self.lead)
         self.assertEqual(self.create(), {"id": "quality", "revision": 1})
         self.assertEqual(self.create(), {"id": "quality", "revision": 1})
@@ -191,6 +209,226 @@ class ResearchGoals(unittest.TestCase):
             self.assertNotEqual(brief["cursor"], full["cursor"])
             self.assertTrue(goals.view({"id": "quality", "after": brief["cursor"]}, compact=True)["unchanged"])
             self.assertEqual(goals.view({"id": "quality", "detail": True}, compact=True), full)
+
+    def test_agents_create_and_focus_independent_goals_on_the_normal_bridge(self):
+        data = {"id": "synthesis", "key": "create-synthesis", "title": "Synthesize the competing accounts",
+                "criterion": CRITERION, "nextAction": "Open the two source records"}
+        stranger = self.peer_origin | {"session": "stranger", "native": "Stranger"}
+        self.bridge("goal_create", data, origin=stranger, error="join the project first")
+        self.assertEqual(self.bridge("goal_create", data), {"id": "synthesis", "revision": 1})
+        self.assertEqual(self.bridge("goal_create", data), {"id": "synthesis", "revision": 1})
+        self.bridge("goal_create", data | {"title": "Different request"}, error="different request")
+        self.bridge("goal_create", data | {"key": "duplicate-id"}, error="already registered")
+        self.bridge("goal_create", data | {"id": "mixed", "key": "ambiguous", "target": "0.9"},
+                    error="either a written criterion or an exact accuracy target")
+        other = {"id": "controls", "key": "create-controls", "title": "Design a discriminating control",
+                 "criterion": "Specify a negative control and a result that would falsify each claim.",
+                 "nextAction": "Derive predictions for each claim"}
+        self.bridge("goal_create", other, origin=self.peer_origin)
+        for origin, selected, unselected in ((self.origin, "synthesis", "controls"), (self.peer_origin, "controls", "synthesis")):
+            self.bridge("goal_focus", {"id": selected, "key": "focus-goal", "expected": 1}, origin=origin)
+            view = self.bridge("goal", {}, origin=origin)
+            self.assertEqual(view["focus"], {"id": selected, "revision": 1})
+            self.assertEqual({x["id"]: x["status"] for x in view["goals"]}, {selected: "open", unselected: "open"})
+            behavior = self.bridge("behavior", {"brief": True}, origin=origin)
+            self.assertEqual(behavior["scope"]["focus"], selected)
+            self.assertEqual(behavior["goalFocus"], view["focus"])
+        self.bridge("goal_note", {"id": "synthesis", "key": "internal", "text": "An internal contribution"})
+        share = {"id": "synthesis", "revision": 1, "share": True}
+        self.assertEqual(self.bridge("goal", share, origin=self.peer_origin),
+                         {"id": "synthesis", "revision": 1, "title": data["title"], "criterion": CRITERION})
+        self.bridge("goal", share, origin=stranger, error="join the project first")
+        self.bridge("goal", share | {"detail": True}, error="unknown field")
+        proposed = self.change("patch", "new-criterion", goal="synthesis", actor=self.lead, expected=1,
+                               changes={"criterion": "Compare both sources and identify two uncertainties."})
+        with self.assertRaisesRegex(TaskError, "only the operator"):
+            self.change("patch", "self-approve", goal="synthesis", actor=self.lead, expected=1, proposal=proposed["proposal"])
+        self.change("patch", "approve-criterion", goal="synthesis", expected=1, proposal=proposed["proposal"])
+        self.bridge("goal", share, error="current goal revision")
+        self.bridge("goal_focus", {"id": "synthesis", "key": "stale-focus", "expected": 1}, error="goal revision changed")
+        self.assertIsNone(self.bridge("goal", {})["focus"])
+        self.assertEqual(self.bridge("goal", share | {"revision": 2})["criterion"], "Compare both sources and identify two uncertainties.")
+        self.create()
+        self.assertEqual(self.bridge("goal", share | {"id": "quality"}),
+                         {"id": "quality", "revision": 1, "title": "Validation accuracy",
+                          "criterion": "Accuracy ≥ 9/10 under the frozen evaluation protocol."})
+
+    def test_todo_completion_is_revisioned_and_cannot_self_approve(self):
+        goal, task = "synthesis", "compare-sources"
+        self.change("create", "create-synthesis", goal=goal, actor=self.lead, title="Synthesis", criterion=CRITERION,
+                    nextAction="Prepare the source comparison")
+        self.change("create", "create-controls", goal="controls", actor=self.peer, title="Controls",
+                    criterion="List two negative controls.", nextAction="List candidates")
+        with Store(self.checkout) as store, store.tx():
+            Project(store).defined(self.lead, {"tasks": [{"id": task, "work": "Compare both sources on their common claims."}]})
+        selection = {"id": goal, "expected": 1, "task": task, "taskRevision": 1}
+        assignment = {"to": self.peer, "fence": 0}
+        self.bridge("goal_link", selection | {"key": "not-mine"}, origin=self.peer_origin, error="may link this work")
+        self.bridge("goal_link", selection | {"key": "stale-assignment", "assign": assignment | {"fence": 2}},
+                    error="task generation changed")
+        self.assertEqual(self.view(id=goal)["goals"][0]["links"], [])
+        linked = self.bridge("goal_link", selection | {"key": "link-and-assign", "assign": assignment})
+        self.assertEqual(linked["assignment"], {"task": task, "revision": 1, "assignee": self.peer, "fence": 1})
+        self.assertEqual(self.bridge("goal_link", selection | {"key": "link-and-assign", "assign": assignment}), linked)
+        self.bridge("goal_link", selection | {"key": "duplicate-link"}, error="already linked")
+        claim = self.bridge("claim", {"task": task, "expected": 1}, origin=self.peer_origin)
+        delivered = "Both accounts predict A. The sources differ on B, and C remains unresolved."
+        self.bridge("finish", {"task": task, "fence": claim["fence"], "result": delivered}, origin=self.peer_origin)
+        close = selection | {"key": "complete-synthesis"}
+        item, = self.view(id=goal)["goals"]
+        self.assertEqual(item["status"], "awaiting_review")
+        self.assertEqual((item["links"][0]["goalRevision"], item["links"][0]["taskRevision"]), (1, 1))
+        self.bridge("goal_complete", close | {"passed": True}, origin=self.peer_origin, error="unknown field")
+        self.bridge("goal_complete", close, origin=self.peer_origin, error="current independent task acceptance")
+        proof = {"goal": goal, "revision": 1, "task": task, "taskRevision": 1, "criterion": CRITERION, "passed": True,
+                 "witness": {"kind": "deliverable"}, "reason": "The comparison covers both sources, including their uncertainty."}
+        report = "acceptance.json"
+        self.file(report, proof | {"criterion": "A different criterion"})
+        with Store(self.checkout) as store:
+            attest(store, task, "acceptance", report)
+        self.bridge("goal_complete", close, error="bind the exact goal, criterion and task revision")
+        self.file(report, proof)
+        with Store(self.checkout) as store:
+            attest(store, task, "acceptance", report)
+        self.assertEqual(self.view(id=goal, compact=True)["goals"][0]["status"], "ready")
+        closed = self.bridge("goal_complete", close)
+        self.assertEqual(self.bridge("goal_complete", close), closed)
+        self.assertEqual(closed["completion"]["witness"], {"kind": "deliverable", "sha256": fingerprint(delivered)})
+        self.assertEqual(closed["completion"]["review"]["authority"], "operator")
+        self.assertEqual({item["id"]: item["status"] for item in self.view()["goals"]}, {"synthesis": "complete", "controls": "open"})
+        self.file(report, proof | {"reason": "Unsigned change after completion"})
+        item, = self.view(id=goal)["goals"]
+        self.assertEqual(item["status"], "proof_invalid")
+        self.assertIsNone(item["completion"])
+        self.bridge("goal_complete", close, error="current independent task acceptance")
+        self.file(report, proof)
+        with Store(self.checkout) as store:
+            attest(store, task, "acceptance", report)
+        self.assertEqual(self.view(id=goal)["goals"][0]["status"], "ready")
+        self.bridge("goal_complete", close, error="proof is no longer current")
+        renewed = self.bridge("goal_complete", close | {"key": "record-new-review"})
+        self.assertNotEqual(renewed["completion"]["proof"], closed["completion"]["proof"])
+        self.bridge("reopen", {"task": task, "expected": 1, "reason": "One source needs rechecking"})
+        item, = self.view(id=goal)["goals"]
+        self.assertEqual(item["status"], "proof_invalid")
+        self.assertEqual((item["links"][0]["status"], item["links"][0]["currentTaskRevision"]), ("stale", 2))
+        self.bridge("goal_complete", close | {"key": "reopened", "taskRevision": 2}, error="link the exact task revision")
+        self.change("patch", "revise-criterion", goal=goal, expected=1, changes={"criterion": "Compare the sources and add a third control."})
+        self.bridge("goal_complete", close, error="goal revision changed")
+        self.assertEqual(self.view(id=goal, revision=1)["goals"][0]["status"], "superseded")
+
+    def test_user_hold_blocks_new_claims_and_completion_and_preserves_late_work(self):
+        goal, first, late = "synthesis", "first-report", "late-report"
+        self.change("create", "hold-goal", goal=goal, actor=self.lead, title="Synthesis", criterion=CRITERION,
+                    nextAction="Compare the registered claims")
+        with Store(self.checkout) as store, store.tx():
+            Project(store).defined(self.lead, {"tasks": [{"id": first, "work": "Compare sources on the first claim."},
+                {"id": late, "work": "Compare sources on the second claim."}]})
+        selection = {"id": goal, "expected": 1, "taskRevision": 1}
+        for task in (first, late):
+            self.bridge("goal_link", selection | {"task": task, "key": f"link-{task}"})
+        running = self.bridge("claim", {"task": first, "expected": 1})
+        change = {"id": goal, "expected": 1, "changes": {"criterion": "Compare all three sources with a new control."}}
+        advice = self.bridge("goal_patch", change | {"key": "advice"}, origin=self.peer_origin)
+        self.assertEqual(self.view(id=goal)["goals"][0]["status"], "open")
+        self.bridge("goal_patch", change | {"key": "peer-hold", "hold": True}, origin=self.peer_origin,
+                    error="project main")
+        self.bridge("goal_patch", change | {"key": "cosmetic-hold", "hold": True, "changes": {"title": "New title"}},
+                    error="material criterion or evaluation change")
+        requested = change | {"key": "user-hold", "hold": True, "reason": "User changed the scope"}
+        hold = self.bridge("goal_patch", requested)
+        self.assertEqual(self.bridge("goal_patch", requested), hold)
+        held = self.bridge("goal", {"id": goal})["goals"][0]
+        self.assertEqual((held["status"], held["hold"]["proposal"]), ("held", hold["proposal"]))
+        self.bridge("claim", {"task": late, "expected": 1}, error="goal change is on hold")
+        with self.assertRaisesRegex(TaskError, "goal change is on hold"):
+            self.change("patch", "not-the-hold", goal=goal, expected=1, proposal=advice["proposal"])
+        with Store(self.checkout) as store:
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "goal change is on hold"), store.tx():
+                store.db.execute("UPDATE tasks SET state='claimed' WHERE id=?", (late,))
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "goal change is on hold"), store.tx():
+                store.db.execute("""INSERT INTO ru_goal_revisions SELECT id,revision+1,epoch,body
+                                   FROM ru_goal_revisions WHERE id=? AND revision=1""", (goal,))
+
+        def review(task):
+            report = self.file(f"{task}-review.json", {"goal": goal, "revision": 1, "task": task, "taskRevision": 1,
+                "criterion": CRITERION, "passed": True, "witness": {"kind": "deliverable"},
+                "reason": "Independent verification under the original criterion."})
+            with Store(self.checkout) as store:
+                attest(store, task, "acceptance", report.name)
+
+        self.bridge("finish", {"task": first, "fence": running["fence"], "result": "The first comparison is preserved."})
+        review(first)
+        self.bridge("goal_complete", selection | {"task": first, "key": "held-close"}, error="goal change is on hold")
+        with Store(self.checkout) as store:
+            gate = store.gates()[(first, "acceptance")]["revision"]
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "goal change is on hold"), store.tx():
+                store.db.execute("INSERT INTO ru_goal_completions VALUES(?,1,?,1,?,'{}')", (goal, first, gate))
+
+        def resolve(key, proposal, **fields):
+            call = subprocess.run([sys.executable, "-B", str(DRIVER), "--project", str(self.checkout), "goal", "patch"],
+                                  input=json_text({"id": goal, "expected": 1, "key": key, "proposal": proposal, **fields}),
+                                  capture_output=True, encoding="utf-8", timeout=5)
+            self.assertEqual(call.returncode, 0, call.stderr)
+            return json.loads(call.stdout)
+
+        self.bridge("goal_patch", {"id": goal, "key": "self-dismiss", "expected": 1, "proposal": hold["proposal"],
+                                  "dismiss": True}, error="only the operator")
+        dismissed = resolve("dismiss", hold["proposal"], dismiss=True)
+        self.assertEqual((dismissed["status"], dismissed["revision"]), ("dismissed", 1))
+        ready = self.view(id=goal)["goals"][0]
+        self.assertEqual((ready["status"], ready["proposals"][-1]["status"]), ("ready", "dismissed"))
+        self.assertNotIn("hold", ready)
+        running = self.bridge("claim", {"task": late, "expected": 1})
+        revised = self.bridge("goal_patch", requested | {"key": "user-hold-again"})
+        applied = resolve("apply", revised["proposal"])
+        self.assertEqual((applied["status"], applied["revision"]), ("applied", 2))
+        delivered = "The second comparison arrived under the original criterion."
+        self.bridge("finish", {"task": late, "fence": running["fence"], "result": delivered})
+        review(late)
+        current = self.view(id=goal)["goals"][0]
+        self.assertEqual((current["revision"], current["criterion"], current["completion"]), (2, change["changes"]["criterion"], None))
+        self.assertEqual([(link["goalRevision"], link["status"], link["state"]) for link in current["links"]],
+                         [(1, "stale", "succeeded"), (1, "stale", "succeeded")])
+        self.bridge("goal_complete", selection | {"task": late, "key": "superseded"}, error="goal revision changed")
+        self.bridge("goal_link", selection | {"expected": 2, "task": late, "key": "recheck-late"})
+        self.bridge("goal_complete", selection | {"expected": 2, "task": late, "key": "old-review"},
+                    error="bind the exact goal, criterion and task revision")
+        with Store(self.checkout, read_only=True) as store:
+            self.assertEqual(store.tasks()[late]["result"]["deliverable_sha256"], fingerprint(delivered))
+            self.assertIn((late, "acceptance"), store.gates())
+
+    def test_exact_artifact_completion_rechecks_the_current_bytes(self):
+        goal, task, artifact = "report", "recorded-report", "report.txt"
+        self.change("create", "artifact-goal", goal=goal, actor=self.lead, title="Publish the reproducible report",
+                    criterion=CRITERION, nextAction="Check the recorded report")
+        self.file(artifact, "Comparison of both accounts and its remaining uncertainty.\n")
+        with Store(self.checkout) as store:
+            store.submit({"schema": 1, "limits": {"cpu": 1, "ram_mib": 64}, "tasks": [{"id": task, "artifacts": [artifact]}]})
+            store.approve([task])
+            external(store, task, reference="fixture-report")
+            self.assertEqual(external(store, task), "succeeded")
+        selection = {"goal": goal, "actor": self.lead, "expected": 1, "task": task, "taskRevision": 1}
+        self.change("link", "artifact-result", **selection)
+        report = self.file("review.json", {"goal": goal, "revision": 1, "task": task, "taskRevision": 1, "criterion": CRITERION,
+            "passed": True, "witness": {"kind": "artifact", "path": artifact}, "reason": "The recorded report meets the written criterion."})
+        with Store(self.checkout) as store:
+            attest(store, task, "acceptance", report.name)
+        completed = self.change("complete", "artifact-close", **selection)["completion"]
+        self.assertEqual(completed["witness"]["sha256"], sha256(self.checkout / artifact))
+        self.file(artifact, "Changed report")
+        self.assertEqual(self.view(id=goal)["goals"][0]["status"], "proof_invalid")
+        self.create()
+        self.change("candidate", "sealed-candidate", candidate="variant")
+        checksum = sha256(self.checkout / artifact)
+        self.declare("sealed-report", custodian={"publicKey": "ssh-ed25519 " + "A" * 68,
+            "evaluatorSha256": fingerprint("outside evaluator"), "casesSha256": checksum}, inputs={artifact: checksum})
+        self.bridge("goal_link", {"id": goal, "key": "sealed-link", "expected": 1, "task": task, "taskRevision": 1},
+                    error="goal task is unavailable")
+        item, = self.view(id=goal)["goals"]
+        self.assertEqual((item["status"], item["links"], item["completion"]), ("open", [], None))
+        self.assertEqual(self.bridge("goal", {"id": goal, "revision": 1, "share": True}),
+                         {"id": goal, "revision": 1, "title": "Publish the reproducible report", "criterion": CRITERION})
 
     def test_cross_project_note_requires_exact_read_and_current_grant(self):
         self.create()
@@ -442,6 +680,21 @@ class ResearchGoals(unittest.TestCase):
         with self.assertRaisesRegex(TaskError, "^goal sources are unavailable$"):
             self.change("patch", "apply", expected=1, proposal=hidden["proposal"])
         self.assertEqual(self.goal()["revision"], 1)
+
+    def test_material_accuracy_revision_fences_stale_sealed_release(self):
+        self.create()
+        self.change("candidate", "variant", candidate="variant")
+        self.declare("final", custodian={"publicKey": "ssh-ed25519 " + "A" * 68,
+            "evaluatorSha256": fingerprint("evaluator"), "casesSha256": fingerprint("separate cases")})
+        release = {"experiment": "final", "revision": 1, "candidate": "variant"}
+        hold = self.change("patch", "hold-target", actor=self.lead, expected=1, changes={"target": "0.91"}, hold=True)
+        with self.assertRaisesRegex(TaskError, "goal change is on hold"):
+            self.change("reveal", "while-held", **release)
+        self.change("patch", "apply-target", expected=1, proposal=hold["proposal"])
+        with self.assertRaisesRegex(TaskError, "current goal evaluation for this cohort"):
+            self.change("reveal", "stale-release", **release)
+        self.assertEqual(self.goal()["reveals"], [])
+        self.assertEqual(self.goal()["status"], "open")
 
     @unittest.skipUnless(shutil.which("ssh-keygen"), "OpenSSH is required for the signed disclosure fixture")
     def test_reveal_is_explicit_frozen_and_separate_from_development(self):

@@ -4,6 +4,7 @@ import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { probeDaemon } from "@oh-my-pi/pi-coding-agent/daemon/client";
 import { isPidAlive } from "@oh-my-pi/pi-utils";
 import { dirname, join } from "node:path";
+import { launchWave } from "../assets/agent/research-ultra/control_center_wave";
 
 /** Test-only observer. The released control center never loads this file. */
 export default function controlCenterProbe(pi: ExtensionAPI) {
@@ -36,6 +37,11 @@ export default function controlCenterProbe(pi: ExtensionAPI) {
 	} });
 	pi.registerCommand("ru-test-identity", { async handler(_args, ctx) {
 		writeFileSync(`${target}.identity`, JSON.stringify({ session: ctx.sessionManager.getSessionId(), native: ctx.agent.id }));
+	} });
+	pi.registerCommand("ru-test-foreign-wave", { async handler(_args, ctx) {
+		const checkout = join(ctx.cwd, "nested-checkout");
+		const result = await launchWave({ ...ctx, cwd: checkout }, ["train"]);
+		writeFileSync(`${target}.foreign-wave`, JSON.stringify(result));
 	} });
 	pi.registerCommand("ru-test-advisor-delivery", { async handler() {
 		const note = "Keep the matched control.\n保留配对对照 Δ。";

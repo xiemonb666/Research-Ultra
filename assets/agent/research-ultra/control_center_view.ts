@@ -3,10 +3,10 @@ import { type KeyEvent, type PasteEvent, signal, UiNode } from "@oh-my-pi/pi-tui
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { replaceTabs, truncate, visibleWidth, wrap, wrapChars } from "@oh-my-pi/pi-tui/text/width";
 import { eventText, language, term, tr } from "./control_center_i18n";
-import { IMPACT_FIELDS, impactModuleQuery, type ObservatoryView } from "./control_center_observatory";
+import { IMPACT_FIELDS, impactModuleQuery, type NetworkSessionRow, type ObservatoryView, type ReadyNetworkSession } from "./control_center_observatory";
 import { DAY, EVENT_FACETS, filterEvents, HOUR, type Observation } from "./control_center_observation";
 import type { PanelBrowser, PanelItem } from "./control_center_panels";
-import type { QueueMove } from "./control_center_queue";
+import type { QueueChange, QueueFocus, QueueTaskTarget } from "./control_center_queue";
 
 import type { AssetPage } from "./control_center_assets";
 
@@ -20,6 +20,8 @@ export interface Frame {
 	sections: Section[];
 	events?: readonly Observation[];
 	browser?: PanelBrowser;
+	queue?: (focus?: QueueFocus) => PanelBrowser;
+	queueTask?: (focus: QueueFocus) => QueueTaskTarget | undefined;
 	coverage?: string;
 	/** The current project first, followed by explicitly authorized projects. */
 	scopes?: readonly { id: string; title: string }[];
@@ -84,11 +86,14 @@ function panelText(shortcut?: string) {
 		{ text: tr("← / → or Tab  Change tabs · 1–6  Jump to original tabs") },
 		{ text: tr("c Context · m Memory · h Harness · e Timeline · g Hardware · i Intelligence · a Communication") },
 		{ text: tr("n Network · f Impact") },
-		{ text: tr("u Workstation queue · [ / ] move · { / } first / last") },
+		{ text: language() === "zh-CN" ? "u 本机队列 · Enter 任务 · d 批次 · / 筛选 · b 返回 · [ ] { } 批次排名 · p 任务优先级 · x 撤回任务"
+			: "u Workstation queue · Enter task · d batch · / filter · b back · [ ] { } batch rank · p task priority · x withdraw task" },
 		{ text: tr("9 Research principles · 0 Research knowledge graph · z Manage assets") },
 		{ text: tr("b Research goals · w Research Governance · z Manage") },
 		{ text: tr("↑ / ↓  Scroll · PgUp / PgDn  Page · Home / End  First / last line") },
 		{ text: tr("7 / 8  Select a project task on Work") },
+		{ text: language() === "zh-CN" ? "Work 的 s 切换我的任务、本会话和整个计划 · Network 的 z 打开所选就绪会话"
+			: "Work: s switches Mine, This session and Whole plan · Network: z opens the selected ready session" },
 		{ text: language() === "zh-CN" ? "浏览树和对话：↑↓ 或 j/k 选择 · Enter 展开 · d 详情 · / 搜索 · t 任务 · l 时间线 · o Agent · p 对话"
 			: "Trees and conversations: ↑↓ or j/k select · Enter expand · d detail · / search · t task · l timeline · o agent · p conversation" },
 		{ text: tr("Timeline: / filter · s scope · w range · j/k select · Enter detail · l related · b back") },
@@ -130,8 +135,10 @@ interface PanelOptions {
 	close: () => void;
 	unavailable: () => void;
 	changeLanguage: () => void;
-	changeQueueRank: (id: string, move: QueueMove, expected: number) => Promise<void>;
+	changeQueue: (id: string, change: QueueChange, expected: number | QueueTaskTarget) => Promise<Row>;
 	openWorkbench: (page: AssetPage) => void;
+	changeTodoFocus?: () => Promise<void>;
+	openNetworkSession: (target: ReadyNetworkSession) => void;
 	editResearch?: (page: "Goal" | "Governance", selection?: string) => void;
 	read: (page: Page, selected?: string) => Frame;
 	refresh: (page: Page, force: boolean, selected?: string, view?: ObservatoryView) => void;
@@ -156,13 +163,22 @@ export function createPanel(host: ExtensionUiHost, options: PanelOptions) {
 	};
 	const timelinePage = PAGES.indexOf("Timeline");
 	const eventPage = () => page() === timelinePage;
-	const browserPage = () => content().browser !== undefined;
+	const queuePage = PAGES.indexOf("Queue");
+	const browserPage = () => content().browser !== undefined || content().queue !== undefined;
 	const browserChoice = signal<string | undefined>(options.initialTask ? `task:${options.initialTask}` : options.initialHistory ? "history" : undefined);
 	const browserQuery = signal(options.initialTask ? `task:${options.initialTask}` : "");
 	const browserDetail = signal(Boolean(options.initialTask));
 	const branchOverrides = signal<ReadonlyMap<string, boolean>>(new Map(options.initialHistory ? [[`${PAGES.indexOf("Work")}:history`, true]] : []));
 	let browserRows: { row: PanelItem; depth: number; children: boolean; open: boolean }[] = [];
 	let browserPosition = 0;
+	const queueFocus = signal<QueueFocus | undefined>(undefined);
+	const queueNotice = signal<Row | undefined>(undefined);
+	const queueEdit = signal<{ wave: string; target: QueueTaskTarget; action: "priority" | "withdraw"; input: string } | undefined>(undefined);
+	let queueUpdating = false;
+	let queueSelection: string | undefined;
+	let queueReturnQuery = "";
+	let queueReturnSelection: string | undefined;
+	let queueProjection: { frame: Frame; focus: QueueFocus | undefined; value: PanelBrowser } | undefined;
 	let returnPage: number | undefined;
 	let filtered: Observation[] = [];
 	const selection = signal<string | undefined>(undefined);
@@ -205,6 +221,11 @@ export function createPanel(host: ExtensionUiHost, options: PanelOptions) {
 	};
 	const selectPage = (index: number) => {
 		if (index !== page()) {
+			if (page() === queuePage) {
+				queueFocus.set(undefined);
+				queueEdit.set(undefined);
+				queueSelection = undefined;
+			}
 			if (PAGES[page()] === "Work") {
 				savedWork = { task: selected, choice: browserChoice(), query: browserQuery(), detail: browserDetail(), offset: offset() };
 			}
@@ -353,9 +374,26 @@ export function createPanel(host: ExtensionUiHost, options: PanelOptions) {
 			browserRows.push({ row, depth, children: nested !== undefined, open });
 			if (open && nested) for (let i = nested.length - 1; i >= 0; --i) pending.push({ row: nested[i]!, depth: depth + 1 });
 		}
-		browserPosition = Math.max(0, browserRows.findIndex(entry => entry.row.id === browserChoice()));
+		const queue = page() === queuePage;
+		const choice = browserChoice() ?? (queue ? queueSelection : undefined);
+		browserPosition = Math.max(0, browserRows.findIndex(entry => entry.row.id === choice));
 		const selectedRow = browserRows[browserPosition]?.row;
 		const heading: Section[] = [...browser.sections];
+		if (queue && selectedRow) queueSelection = selectedRow.id;
+		if (queue) {
+			const prompt = queueEdit();
+			const notice = queueNotice();
+			const zh = language() === "zh-CN";
+			const rows: Row[] = [];
+			if (notice) rows.push(notice);
+			if (prompt?.action === "withdraw") rows.push({ text: zh
+				? `撤回待派发任务 ${prompt.target.task}？任务定义保留。Enter 确认 · Esc 取消`
+				: `Withdraw pending task ${prompt.target.task}? Task definition is kept. Enter confirm · Esc cancel`, tone: "warning" });
+			if (prompt?.action === "priority") rows.push({ text: zh
+				? `${prompt.target.task} · 当前优先级 ${prompt.target.priority} · 新优先级（-100 至 100）${prompt.input}▏`
+				: `${prompt.target.task} · Current priority ${prompt.target.priority} · New priority (-100 to 100) ${prompt.input}▏`, tone: "accent" });
+			if (rows.length && heading[0]) heading[0] = { ...heading[0], rows: [...heading[0].rows, ...rows] };
+		}
 		const input = draft();
 		if (input !== undefined || displayedQuery && !impactChain) {
 			const rows: Row[] = [{ text: input === undefined ? displayedQuery : `${input}▏`, tone: "accent", raw: true }];
@@ -480,6 +518,69 @@ export function createPanel(host: ExtensionUiHost, options: PanelOptions) {
 		refresh();
 		return true;
 	}
+	async function applyQueue(wave: string, change: QueueChange, expected: number | QueueTaskTarget) {
+		queueUpdating = true;
+		const id = typeof expected === "number" ? wave : expected.task;
+		queueNotice.set({ text: language() === "zh-CN" ? `正在更新 ${id}…` : `Updating ${id}…`, tone: "dim" });
+		const result = await options.changeQueue(wave, change, expected);
+		queueUpdating = false;
+		if (options.signal.aborted) return;
+		queueNotice.set(result);
+		if (page() === queuePage && !paused()) refresh();
+	}
+
+	function queueKey(key: KeyEvent): boolean {
+		const chord = key.id;
+		const focus = queueFocus();
+		const item = browserRows[browserPosition]?.row;
+		if (focus && (chord === "b" || chord === "escape")) {
+			if (key.kind !== "press") return true;
+			queueFocus.set(focus.task === undefined ? undefined : { wave: focus.wave });
+			browserChoice.set(focus.task === undefined ? queueReturnSelection : `queue:${focus.wave}:${focus.task}`);
+			browserQuery.set(focus.task === undefined ? queueReturnQuery : "");
+			offset.set(0);
+			return true;
+		}
+		if (chord === "enter" || chord === "d" || chord === "t") {
+			if (key.kind !== "press" || !item?.queue || focus?.task !== undefined) return true;
+			if (!focus) {
+				queueReturnQuery = browserQuery();
+				queueReturnSelection = item.id;
+			}
+			queueFocus.set({ wave: item.queue.wave, task: !focus && chord === "d" ? undefined : item.queue.task });
+			browserChoice.set(undefined);
+			browserQuery.set("");
+			queueSelection = undefined;
+			offset.set(0);
+			return true;
+		}
+		const moveKey = chord === "shift+[" ? "{" : chord === "shift+]" ? "}" : key.text || chord;
+		const move = Object.hasOwn(queueMoves, moveKey) ? queueMoves[moveKey as keyof typeof queueMoves] : undefined;
+		if (!move && chord !== "p" && chord !== "x") return false;
+		if (key.kind !== "press" || queueUpdating) return true;
+		const zh = language() === "zh-CN";
+		if (paused()) {
+			queueNotice.set({ text: zh ? "请先恢复实时队列。" : "Resume the queue display first.", tone: "warning" });
+			return true;
+		}
+		if (move) {
+			const queue = item?.queue;
+			if (!focus && queue?.pending) void applyQueue(queue.wave, move, queue.pending.rank);
+			else queueNotice.set({ text: zh ? "请在队列总览选择有待派发任务的批次。" : "Select a batch with pending dispatch in the queue overview.", tone: "warning" });
+			return true;
+		}
+		const selectedTask = item?.queue?.task ? item.queue : focus;
+		const target = selectedTask && content().queueTask?.(selectedTask);
+		if (!selectedTask || !target) {
+			queueNotice.set({ text: zh ? "请选择实时队列中尚未准入的任务。" : "Select a pending task with a fresh queue sample.", tone: "warning" });
+			return true;
+		}
+		if (item) browserChoice.set(item.id);
+		queueNotice.set(undefined);
+		queueEdit.set({ wave: selectedTask.wave, target, action: chord === "x" ? "withdraw" : "priority", input: "" });
+		offset.set(0);
+		return true;
+	}
 
 	const node = new UiNode("col", {
 		onKey: (key: KeyEvent) => {
@@ -491,10 +592,30 @@ export function createPanel(host: ExtensionUiHost, options: PanelOptions) {
 					try {
 						options.changeLanguage();
 						chrome.set(panelText(options.shortcut));
-						content.set(options.read(PAGES[page()], selected));
+						const frame = content();
+						content.set(frame.queue && paused() ? { ...frame } : options.read(PAGES[page()], selected));
 					} catch {
 						options.unavailable();
 					}
+				}
+				return true;
+			}
+			const prompt = queueEdit();
+			if (prompt) {
+				if (chord === "escape" && key.kind === "press") {
+					queueEdit.set(undefined);
+					queueNotice.set(undefined);
+				} else if (chord === "enter" && key.kind === "press") {
+					const change = prompt.action === "withdraw" ? "withdraw" : Number(prompt.input);
+					if (change !== "withdraw" && (!/^[-+]?\d{1,3}$/.test(prompt.input) || Math.abs(change) > 100)) {
+						queueNotice.set({ text: language() === "zh-CN" ? "请输入 -100 至 100 的整数。" : "Enter an integer from -100 to 100.", tone: "warning" });
+						return true;
+					}
+					queueEdit.set(undefined);
+					void applyQueue(prompt.wave, change, prompt.target);
+				} else if (prompt.action === "priority") {
+					if (chord === "backspace" && prompt.input) queueEdit.set({ ...prompt, input: prompt.input.slice(0, -1) });
+					else if (key.text && /^[-+]?\d{0,3}$/.test(prompt.input + key.text)) queueEdit.set({ ...prompt, input: prompt.input + key.text });
 				}
 				return true;
 			}
@@ -502,6 +623,7 @@ export function createPanel(host: ExtensionUiHost, options: PanelOptions) {
 				if (chord === "escape") draft.set(undefined);
 				else if (chord === "enter") {
 					const route = PAGES[page()];
+					if (route === "Queue") queueSelection = undefined;
 					if (route === "Impact" && !impactEvents) impactModule = browserRows[browserPosition]?.row.id;
 					if (browserPage()) { browserQuery.set(input); browserChoice.set(undefined); browserDetail.set(false); }
 					else setQuery(input);
@@ -560,19 +682,24 @@ export function createPanel(host: ExtensionUiHost, options: PanelOptions) {
 				if (key.kind === "press") options.editResearch(route, browserRows[browserPosition]?.row.id);
 				return true;
 			}
-			if (!showingHelp() && PAGES[page()] === "Queue") {
-				const moveKey = chord === "shift+[" ? "{" : chord === "shift+]" ? "}" : key.text || chord;
-				const move = Object.hasOwn(queueMoves, moveKey) ? queueMoves[moveKey as keyof typeof queueMoves] : undefined;
-				const row = browserRows[browserPosition]?.row;
-				if (move) {
-					if (key.kind === "press" && row?.queueRank && row.id.startsWith("queue:") && !paused()) {
-						browserChoice.set(row.id);
-						void options.changeQueueRank(row.id.slice(6), move, row.queueRank).then(() => refresh());
-					}
-					return true;
-				}
+			if (!showingHelp() && chord === "z" && route === "Network") {
+				const selected = (browserRows[browserPosition]?.row as NetworkSessionRow | undefined)?.readySession;
+				if (key.kind === "press" && selected) options.openNetworkSession(selected);
+				return true;
 			}
-			if (!showingHelp() && browserPage() && browserKey(chord)) return true;
+			if (!showingHelp() && chord === "s" && route === "Work" && options.changeTodoFocus) {
+				if (key.kind === "press") void options.changeTodoFocus().then(() => {
+					if (options.signal.aborted || PAGES[page()] !== "Work") return;
+					selected = undefined;
+					browserChoice.set(undefined);
+					browserDetail.set(false);
+					offset.set(0);
+					refresh();
+				}).catch(options.unavailable);
+				return true;
+			}
+			if (!showingHelp() && route === "Queue" && queueKey(key)) return true;
+			if (!showingHelp() && browserPage() && !(route === "Queue" && queueFocus()?.task !== undefined) && browserKey(chord)) return true;
 			if (!showingHelp() && chord === "b" && returnPage !== undefined) {
 				const previous = returnPage;
 				returnPage = undefined;
@@ -626,6 +753,11 @@ export function createPanel(host: ExtensionUiHost, options: PanelOptions) {
 			return true;
 		},
 		onPaste: ({ text }: PasteEvent) => {
+			const prompt = queueEdit();
+			if (prompt?.action === "priority" && /^[-+]?\d{0,3}$/.test(prompt.input + text)) {
+				queueEdit.set({ ...prompt, input: prompt.input + text });
+				return true;
+			}
 			const input = draft();
 			if (input !== undefined) appendDraft(input, text);
 			return true;
@@ -634,16 +766,22 @@ export function createPanel(host: ExtensionUiHost, options: PanelOptions) {
 			const { columns, rows } = host.size();
 			const inset = columns >= 40 ? "  " : "";
 			const width = Math.max(1, columns - 2 * inset.length);
-			const editing = draft() !== undefined;
+			const editing = draft() !== undefined || queueEdit() !== undefined;
 			const labels = chrome();
 			if (rows <= 1) return [textNode(truncate(editing ? labels.cancel : labels.close, width), "accent")];
 			const frame = content();
 			const active = page();
 			const helpOpen = showingHelp();
+			let browser = frame.browser;
+			if (!helpOpen && frame.queue) {
+				const focus = queueFocus();
+				if (queueProjection?.frame !== frame || queueProjection.focus !== focus) queueProjection = { frame, focus, value: frame.queue(focus) };
+				browser = queueProjection.value;
+			}
 			const sections = helpOpen ? labels.helpSections : eventPage() ? eventSections(frame)
-				: frame.browser ? browserSections(frame.browser) : frame.sections;
+				: browser ? browserSections(browser) : frame.sections;
 			if (cachedBody?.sections !== sections || cachedBody.width !== width) {
-				cachedBody = { sections, width, rows: bodyRows(sections, width, !helpOpen && frame.browser?.stacked === true) };
+				cachedBody = { sections, width, rows: bodyRows(sections, width, !helpOpen && browser?.stacked === true) };
 			}
 			const body = cachedBody.rows;
 			const separators = rows >= 8;

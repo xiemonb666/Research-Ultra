@@ -1,7 +1,8 @@
 import { lstat, realpath } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type { Source } from "./control_center_data";
 import { alias, taskEvents, type EventSlice } from "./control_center_observation";
+import { inProject } from "./research_project_client";
 
 export interface ProjectScope {
 	root: string;
@@ -24,7 +25,7 @@ export async function projectScope(cwd: string, launcher?: string): Promise<Sour
 		const root = await realpath(cwd);
 		if (launcher && isAbsolute(launcher) && await realpath(launcher) === resolve(launcher)) {
 			const named = resolve(launcher), subdir = relative(named, root);
-			if (subdir === "" || !isAbsolute(subdir) && subdir !== ".." && !subdir.startsWith(`..${sep}`)) {
+			if (await inProject({ root: named, launchCwd: process.env.OMP_RU_PROJECT_CWD }, { cwd: root })) {
 				return { state: "ready", value: { root: named, id: alias("project", named), origin: subdir ? "checkout" : "launcher" } };
 			}
 			return { state: "unavailable" };

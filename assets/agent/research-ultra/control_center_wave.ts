@@ -1,16 +1,22 @@
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { createHash } from "node:crypto";
-import { isAbsolute } from "node:path";
+import { inProject, projectDriver } from "./research_project_client";
 
 /** Start a workflow using the native owner/delivery path. The scheduler checks approval before launching. */
-export function launchWave(ctx: ExtensionContext, targets: string[], advance?: string, notifyText: (source: string | TemplateStringsArray, ...slots: unknown[]) => string = (source, ...slots) =>
-	typeof source === "string" ? source : source.reduce((text, part, index) => text + (index ? String(slots[index - 1]) : "") + part, ""), project = ctx.cwd,
-	queue: { priority?: number; wait?: boolean } = {}) {
-	const python = process.env.OMP_RU_TASK_PYTHON;
-	const driver = process.env.OMP_RU_TASK_DRIVER;
+export async function launchWave(ctx: ExtensionContext, targets: string[], advance?: string, notifyText: (source: string | TemplateStringsArray, ...slots: unknown[]) => string = (source, ...slots) =>
+	typeof source === "string" ? source : source.reduce((text, part, index) => text + (index ? String(slots[index - 1]) : "") + part, ""),
+	queue: { priority?: number; wait?: boolean; signal?: AbortSignal; guard?: () => boolean } = {}) {
+	const binding = projectDriver(true);
+	const sessionId = ctx.sessionManager.getSessionId(), cwd = ctx.sessionManager.getCwd();
+	if (!binding || !await inProject(binding, ctx).catch(() => false) || queue.signal?.aborted ||
+		ctx.sessionManager.getSessionId() !== sessionId || ctx.sessionManager.getCwd() !== cwd) {
+		ctx.ui.notify(notifyText("Workflow project unavailable. Reopen Research Ultra with launch --project <directory>."), "warning");
+		return { state: "refused" } as const;
+	}
+	const { root: project, python, driver } = binding;
 	const manager = AsyncJobManager.instance();
-	if (!python || !driver || !isAbsolute(python) || !isAbsolute(driver) || !manager || !ctx.getAsyncJobSnapshot()) {
+	if (!manager || !ctx.getAsyncJobSnapshot()) {
 		ctx.ui.notify(notifyText("Local workflow execution is unavailable in this session; use the release's tasks CLI."), "warning");
 		return { state: "unavailable" } as const;
 	}
@@ -18,7 +24,6 @@ export function launchWave(ctx: ExtensionContext, targets: string[], advance?: s
 		ctx.ui.notify(notifyText("Use /research run [approved-task-id …]"), "warning");
 		return { state: "refused" } as const;
 	}
-	const sessionId = ctx.sessionManager.getSessionId();
 	const id = `ru-wave-${createHash("sha256").update(JSON.stringify([project, sessionId, [...targets].sort(), advance])).digest("hex").slice(0, 12)}`;
 	const existing = manager.getJob(id);
 	if (existing?.status === "running") {
@@ -27,6 +32,7 @@ export function launchWave(ctx: ExtensionContext, targets: string[], advance?: s
 	}
 	const ownerId = ctx.agent.id;
 	try {
+		if (queue.guard && !queue.guard()) return { state: "refused" } as const;
 		const name = manager.register("bash", "Research Ultra authorized workflow", async ({ signal, jobId }) => {
 			const argv = [python, "-B", driver, "run", ...(queue.priority === undefined ? [] : ["--priority", String(queue.priority)]),
 				...(queue.wait ? ["--queued"] : []), ...(advance === undefined ? targets.flatMap(t => ["--until", t]) : ["--advance", advance])];

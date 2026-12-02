@@ -14,6 +14,24 @@
 
 `0.3.2` 的 ConPTY 首屏计时在 `Alt+X` 后首次显示全屏概览及上下文预算时停止。`0.3.1` 本地回执中误标为 `fullscreen open` 的 143.8 ms 还包括截图、页面切换、英文偏好持久化与返回英文概览。这个数值记录的是这段交互序列。
 
+## 0.4.0-rc.11.3 重构发行
+
+使用 Windows 原生 OMP 19.2.0 和隔离安装。`tests/verify_goal_continuation.py --amend` 核对在途作业保留原目标修订、待审版禁止新派发，以及获批准的新修订产生一次可独立复核的派发和交付。普通追问、禁止启动与 Handoff 各有原生回环场景。
+
+`tests/verify_native_todo_gate.py` 核对内置 Todo 在原生会话中的清单，重开同一会话后将旧复选状态及来源导入 RU 私有清单。重复导入须保留已存在的私有清单，共享任务及独立验收保持原记录。
+
+从生产版本 `0.4.0-rc.9-resources.2` 的原样快照运行 `tests/verify_control_center.py --upgrade-from <快照目录>`。在同一 CPU 尝试运行时升级、回滚和重装。核对启动时间、派发事件、配置、原生 `doctor` 和终端交互。[实研采用证据](#实研采用证据) 使用另行登记的匹配任务和独立评审。
+
+## 0.4.0-rc.11.2 只读追问
+
+`tests/verify_goal_continuation.py` 在原生 OMP 会话验证「Can I see the current evidence?」的单次派发。`--prohibit` 使用同一工作负载验证「请报告进度，不要启动 B。」在纯文本答复后对 B 零准入、零启动。`--handoff` 验证组合取证问句经过压缩后仍可接续。
+
+## 0.4.0-rc.11.1 目标接续与接收器退出
+
+`tests/verify_goal_continuation.py` 的普通及 `--handoff` 场景使用相同的有界 CPU 对照与 Windows 原生 OMP 回环。原始 `run` 附带一次续步授权，追问首次响应即为纯文本。核对 A、B 的原生作业和 `spawned` 事件，要求 B 只启动一次且 A 仍在运行。`/research progress` 的新增请求数为零。
+
+`tests/test_research_network.py` 的离线续办契约使用隔离注册库。接收器仍有残余 runtime 时，已准备退出、租约已释放、末尾缺少确切退出记录的反例必须保留 runtime 且零预留、零派发。原生回环核对干净退出后的预算拒绝及一条精确回复。
+
 ## 0.4.0-rc.9 工作流重构
 
 `verify_research_assets.py` 核对原生目标策略分组、选中 Todo 的读取范围，以及登记了较新实验时的首轮子 Agent 作用域。对无关任务增加设置，子 Agent 首轮策略版本保持一致。原生策略验证使用 Windows OMP 19.2.0 的 Pixel `openai-responses` 本机回环，覆盖 Sol 和 Astra。跨 Provider 的一致性仍待验证。

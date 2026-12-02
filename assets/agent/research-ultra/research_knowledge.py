@@ -10,11 +10,13 @@ from uuid import uuid4
 
 from research_evidence import Evidence, label
 from task_protocol import (COLLAB_SCOPE, TaskError, bindings, bounded_int, fingerprint, gate_reason,
-                           ident, json_text, keys, require, wall)
+                           ident, json_text, keys, require, sqlite_busy, wall)
 from experiment_design import identifiers
 
 KINDS = ("finding", "theorem", "failure", "hypothesis", "mechanism", "diagnostic", "transfer", "literature",
          "open-question", "experiment", "evidence", "counterexample", "design-principle", "method", "opportunity")
+COLLECTION_BINDING = "ru_skb_collection"
+CATALOG_ERRORS = (OSError, ValueError, KeyError, TypeError, sqlite3.Error)
 SCHEMA = (
     "CREATE TABLE collection(id TEXT NOT NULL)",
     "CREATE TABLE projects(id TEXT PRIMARY KEY, scope TEXT NOT NULL UNIQUE, path TEXT NOT NULL UNIQUE)",
@@ -71,24 +73,69 @@ def source_snapshots(store, *, locked):
 def locked_bank(store):
     """Order local project writes after the shared authority. Only the project transaction writes."""
     path = store.knowledge_path
-    if path is None or not path.is_file() or store.setting(COLLAB_SCOPE) is None:
-        yield None
-        return
-    with closing(connection(path, write=True)) as db, source_snapshots(store, locked=True):
-        if not participant(db, store):
-            yield None
-            return
-        db.execute("BEGIN IMMEDIATE")
+    with ExitStack() as stack:
+        db = None
         try:
-            yield db
-        finally:
-            db.rollback()
+            if path is not None and path.is_file() and store.setting(COLLAB_SCOPE) is not None:
+                candidate = stack.enter_context(closing(connection(path, write=True)))
+                if participant(candidate, store):
+                    candidate.execute("BEGIN IMMEDIATE")
+                    if catalog_member(candidate, store, store.project)[1]:
+                        stack.enter_context(source_snapshots(store, locked=True))
+                        db = candidate
+        except CATALOG_ERRORS as error:
+            if sqlite_busy(error):
+                raise
+        if db is None:
+            # The project can still write unbound work. Bound tasks cannot obtain a permit.
+            stack.close()
+        yield db
 
 
 def participant(db, store):
     scope = store.setting(COLLAB_SCOPE)
     member = db.execute("SELECT id,path FROM projects WHERE scope=?", (scope,)).fetchone() if scope else None
     return member if member is not None and os.path.normcase(member["path"]) == os.path.normcase(str(store.project)) else None
+
+
+def collection_id(db):
+    require(db.execute("PRAGMA user_version").fetchone()[0] == 1, "unsupported RU-SKB bank")
+    row = db.execute("SELECT id FROM collection LIMIT 1").fetchone()
+    require(row is not None, "RU-SKB bank identity is unavailable")
+    return row[0]
+
+
+def retained_collection(store):
+    binding = store.setting(COLLECTION_BINDING)
+    if binding is not None or not store.collaboration:
+        return binding
+    # Older ledgers can prove an enrollment with a link alone, before any task binds it.
+    linked = store.db.execute("""SELECT DISTINCT json_extract(body,'$.shared[0]') FROM ru_evidence
+        WHERE json_type(body,'$.shared')='array' LIMIT 2""").fetchall()
+    require(len(linked) <= 1, "project evidence refers to multiple RU-SKB banks")
+    return linked[0][0] if linked else None
+
+
+def catalog_bound(store):
+    return store is not None and (retained_collection(store) is not None or
+                                  store.shared_tasks and store.db.execute("SELECT 1 FROM ru_skb_tasks LIMIT 1").fetchone() is not None)
+
+
+def missing_catalog(path, store):
+    return "unavailable" if path is None or catalog_bound(store) else "uninitialized"
+
+
+def catalog_member(db, store, project):
+    collection = collection_id(db)
+    member = participant(db, store) if store is not None else None
+    if member:
+        binding = retained_collection(store)
+        require(binding is None or binding == collection, "RU-SKB bank identity changed")
+    else:
+        expected = db.execute("SELECT 1 FROM projects WHERE path=? OR scope=?",
+                              (str(project), store.setting(COLLAB_SCOPE) if store is not None else None)).fetchone()
+        require(expected is None and not catalog_bound(store), "RU-SKB checkout binding is unavailable")
+    return collection, member
 
 
 def catalog_terms(query):
@@ -128,10 +175,13 @@ class Knowledge:
             require(not write, "publish knowledge through the operator CLI")
             yield self.store.knowledge_handle
             return
-        require(self.path is not None and self.path.is_file(), "no RU-SKB bank selected")
+        require(self.path is not None and self.path.is_file(), "RU-SKB bank is unavailable")
         with closing(connection(self.path, write=write)) as db, source_snapshots(self.store, locked=write):
-            require(db.execute("PRAGMA user_version").fetchone()[0] == 1, "unsupported RU-SKB bank")
-            db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            try:
+                db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+                collection_id(db)
+            except sqlite3.DatabaseError as error:
+                raise TaskError("RU-SKB bank is unavailable") from error
             try:
                 yield db
                 if write:
@@ -148,19 +198,26 @@ class Knowledge:
         stack, sources, locked = self.store.knowledge_sources
         if path not in sources:
             source = stack.enter_context(Store(Path(path), read_only=not locked))
+            source.knowledge_path = self.path
+            source.network_path = self.store.network_path
             require(local_scope(source) == scope, "source project identity changed")
             # Older drivers may write a source ledger without selecting the bank.
             source.db.execute("BEGIN IMMEDIATE" if locked else "BEGIN")
             sources[path] = source
         return sources[path]
 
-    def enroll(self, project_id):
+    def enroll(self, project_id, *, initialize=False):
         project_id = ident(project_id)
         scope = local_scope(self.store)
         require(self.path is not None and not self.path.is_relative_to(self.store.project),
                 "launch RU-SKB from an installation outside the research project")
-        if not self.path.exists():
-            with closing(sqlite3.connect(checked_path(self.path), timeout=4, isolation_level=None)) as db:
+        path = checked_path(self.path)
+        if not path.exists():
+            require(not catalog_bound(self.store), "the project's bound RU-SKB bank is missing")
+            require(initialize, "RU-SKB bank is missing; restore it or use --initialize only for a new bank")
+            require(not any(os.path.lexists(path.with_name(path.name + suffix)) for suffix in ("-wal", "-shm", "-journal")),
+                    "RU-SKB bank recovery is required while SQLite sidecars exist")
+            with closing(sqlite3.connect(path, timeout=4, isolation_level=None)) as db:
                 db.execute("PRAGMA journal_mode=WAL")
                 db.execute("BEGIN IMMEDIATE")
                 if db.execute("PRAGMA user_version").fetchone()[0] == 0:
@@ -170,20 +227,30 @@ class Knowledge:
                     db.execute("PRAGMA user_version=1")
                 db.commit()
         with self.bank(write=True) as db:
-            existing = db.execute("SELECT id,scope,path FROM projects WHERE id=? OR scope=?", (project_id, scope)).fetchall()
-            identity = (project_id, scope, str(self.store.project))
-            require(not existing or [tuple(row) for row in existing] == [identity], "project name or enrollment already bound")
-            if not existing:
-                db.execute("INSERT INTO projects VALUES(?,?,?)", identity)
-            return {"project": project_id, "collection": db.execute("SELECT id FROM collection").fetchone()[0]}
+            collection, member = catalog_member(db, self.store, self.store.project)
+            if member is None:
+                require(db.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone() is None,
+                        "project name or enrollment already bound")
+                db.execute("INSERT INTO projects VALUES(?,?,?)", (project_id, scope, str(self.store.project)))
+            else:
+                require(member["id"] == project_id, "project name or enrollment already bound")
+        if self.store.setting(COLLECTION_BINDING) is None:
+            with self.store.tx():
+                bank = self.store.knowledge_handle
+                require(bank is not None, "RU-SKB enrollment changed before recording its binding")
+                current, member = catalog_member(bank, self.store, self.store.project)
+                require(current == collection and member is not None and member["id"] == project_id,
+                        "RU-SKB enrollment changed before recording its binding")
+                self.store.set(COLLECTION_BINDING, collection)
+        return {"project": project_id, "collection": collection}
 
     @staticmethod
     def owner(db, store):
-        who = participant(db, store)
+        _, who = catalog_member(db, store, store.project)
         require(who is not None, "project is not enrolled in RU-SKB")
         return who["id"]
 
-    def source_proof(self, store, evidence_refs, task, gate, kind, *, verify, method_episode=None):
+    def source_proof(self, store, evidence_refs, task, gate, kind, *, verify, method_episode=None, rkg=None):
         evidence = Evidence(store)
         shared, entries = {}, {}
         from scientific_discovery import Discovery
@@ -255,6 +322,10 @@ class Knowledge:
                             require(review["state"] == "paired_reviewed" and review["statistics"]["first_crossing"] is not None,
                                     "a finding or transfer requires a crossed preregistered paired test")
                 result = [row["digest"], fingerprint(row["result"]), fingerprint(gates[(task, gate)])]
+                if rkg is not None:
+                    from research_assets import reviewed_release_proof
+
+                    result.append(reviewed_release_proof(store, rkg, task, gates[(task, gate)]["revision"]))
         require(entries or result, "release requires versioned project evidence or an independently reviewed task")
         return fingerprint([entries, result]), shared, method
 
@@ -281,7 +352,7 @@ class Knowledge:
         try:
             source = self.source_store(owner["path"], owner["scope"])
             proof, _, method = self.source_proof(source, pin["evidence"], pin["task"], pin["gate"], row["kind"],
-                                                  verify=verify, method_episode=pin["episode"])
+                                                  verify=verify, method_episode=pin["episode"], rkg=pin.get("rkg"))
             require(proof == pin["digest"] and method == body["method"], "source proof changed or was revoked")
         except (OSError, ValueError, sqlite3.Error, KeyError, TypeError) as error:
             if owner["path"] != str(self.store.project):
@@ -296,12 +367,15 @@ class Knowledge:
         card["method"] = {key: method[key] for key in ("cue", "context", "component")} if method is not None else None
         if "application" in body:
             card["application"] = body["application"]
+        if "rkg" in pin:
+            card["provenance"] = "reviewed_rkg"
         release = _Revision(row["digest"], card, method)
         found[item] = release
         return release
 
     def publish(self, raw):
-        keys(raw, "id expected kind title statement conditions falsifier citation evidence task episode audience requires application", "knowledge release")
+        keys(raw, "id expected kind title statement conditions falsifier citation evidence task episode audience requires application rkg",
+             "knowledge release")
         name, kind = ident(raw.get("id")), raw.get("kind")
         require(kind in KINDS, "unknown knowledge kind")
         expected = bounded_int(raw.get("expected"), 0, 2**31 - 2, "expected knowledge version")
@@ -341,6 +415,10 @@ class Knowledge:
                 "this knowledge kind requires an independently reviewed source task or method episode")
         require(episode is None or kind == "method" and task is None, "publish a method episode separately from a task finding")
         gate = "evidence" if kind == "failure" else "acceptance"
+        rkg = raw.get("rkg")
+        if "rkg" in raw:
+            require(isinstance(rkg, dict) and task is not None and gate == "acceptance",
+                    "an RKG release pin requires an independently accepted source task")
         with self.bank(write=True) as db:
             owner = self.owner(db, self.store)
             collection = db.execute("SELECT id FROM collection").fetchone()[0]
@@ -350,7 +428,7 @@ class Knowledge:
             require((last is None and expected == 0) or (last and last["owner"] == owner and last["version"] == expected),
                     "knowledge version or publication authority changed")
             source = self.source_store(str(self.store.project), local_scope(self.store))
-            proof, inherited, method = self.source_proof(source, refs, task, gate, kind, verify=True, method_episode=episode)
+            proof, inherited, method = self.source_proof(source, refs, task, gate, kind, verify=True, method_episode=episode, rkg=rkg)
             needs = []
             dependencies = {}
             for item, revision in references(raw.get("requires", [])):
@@ -366,6 +444,8 @@ class Knowledge:
             body = {"card": card, "requires": sorted(needs), "method": method, "audience": sorted(targets),
                     "prior": last["digest"] if last else None,
                     "source": {"task": task, "gate": gate, "episode": episode, "evidence": refs, "digest": proof}}
+            if rkg is not None:
+                body["source"]["rkg"] = rkg
             if application is not None:
                 body["application"] = application
             version = expected + 1
@@ -392,19 +472,29 @@ class Knowledge:
                        (item, version, digest, owner, "withdrawn", json_text(tombstone), "", wall()))
             return {"id": item, "version": version, "withdrawn": True}
 
+    def _query_catalog(self, gather=None):
+        status = "unavailable"
+        try:
+            if self.path is None or not checked_path(self.path).exists():
+                status = missing_catalog(self.path, self.store)
+            else:
+                with self.bank() as db:
+                    db.execute("SELECT a.item,r.version FROM audience a JOIN revisions r ON r.id=a.item LIMIT 0")
+                    collection, member = catalog_member(db, self.store, self.store.project)
+                    if member:
+                        return "catalog", gather(db, member["id"], collection) if gather is not None else None
+                    status = "unenrolled"
+        except CATALOG_ERRORS:
+            status = "unavailable"
+        return status, None
+
     def search(self, raw):
         keys(raw, "query kind", "shared knowledge search")
         terms = catalog_terms(raw.get("query"))
         kind = raw.get("kind")
         require(kind is None or kind in KINDS, "unknown knowledge kind")
-        if self.path is None or not self.path.is_file():
-            return {"status": "unavailable", "matches": []}
-        with self.bank() as db:
-            membership = participant(db, self.store)
-            if not membership:
-                return {"status": "unavailable", "matches": []}
-            audience = membership["id"]
-            collection = db.execute("SELECT id FROM collection").fetchone()[0]
+
+        def matches(db, audience, collection):
             predicates = " AND instr(r.search,?)>0" * len(terms)
             rows = db.execute(f"""SELECT r.id,r.version FROM audience a JOIN revisions r ON r.id=a.item AND r.version=a.version
                                WHERE a.project=? AND r.current=1 AND (? IS NULL OR r.kind=?){predicates}
@@ -415,20 +505,21 @@ class Knowledge:
                     card = self._current(db, audience, collection, *row, verify=False, found={}).card
                 except (OSError, ValueError, sqlite3.Error):
                     continue
-                matches.append({key: card[key] for key in ("id", "version", "digest", "title", "kind", "project")})
+                matches.append({key: card[key] for key in ("id", "version", "digest", "title", "kind", "project", "collection",
+                                                          "review", "provenance") if key in card})
                 if len(matches) == 8:
                     break
-            return {"status": "catalog", "matches": matches}
+            return matches
+
+        status, found = self._query_catalog(matches)
+        return {"status": status, "matches": found or []}
 
     def discover(self, scope):
-        if self.path is None or not self.path.is_file():
-            return []
-        with self.bank() as db:
-            membership = participant(db, self.store)
-            if not membership:
-                return []
-            audience = membership["id"]
-            collection = db.execute("SELECT id FROM collection").fetchone()[0]
+        if scope is None:
+            status, _ = self._query_catalog()
+            return {"status": status, "matches": []}
+
+        def matches(db, audience, collection):
             rows = db.execute("""SELECT r.id,r.version,r.kind,json_extract(r.body,'$.application') AS application
                 FROM audience a JOIN revisions r ON r.id=a.item AND r.version=a.version
                 WHERE a.project=? AND r.current=1 AND EXISTS (SELECT 1 FROM json_each(r.body,'$.application.topics')
@@ -450,12 +541,15 @@ class Knowledge:
                     card = self._current(db, audience, collection, name, version, verify=True, found={}).card
                 except (OSError, ValueError, sqlite3.Error):
                     continue
-                keys_ = ("id", "version", "digest", "kind", "title", "conditions", "falsifier", "review")
-                matches.append({**{key: card[key] for key in keys_}, "unconfirmed": missing, "excluded_by": conflicts,
+                public = ("id", "version", "digest", "kind", "title", "project", "collection", "conditions", "falsifier", "review", "provenance")
+                matches.append({**{key: card[key] for key in public if key in card}, "unconfirmed": missing, "excluded_by": conflicts,
                                 "has_design": "design" in card["application"]})
                 if len(matches) == 8:
                     break
             return matches
+
+        status, found = self._query_catalog(matches)
+        return {"status": status, "matches": found or []}
 
     def open(self, raw):
         keys(raw, "id version", "knowledge selection")
@@ -466,8 +560,9 @@ class Knowledge:
             return self._display(release, found)
 
     def _select(self, db, item, version, *, verify=True, pin=None):
-        audience = self.owner(db, self.store)
-        collection = db.execute("SELECT id FROM collection").fetchone()[0]
+        collection, member = catalog_member(db, self.store, self.store.project)
+        require(member is not None, "project is not enrolled in RU-SKB")
+        audience = member["id"]
         found = {}
         if pin is not None:
             require(pin[0] == collection, "shared knowledge identity changed")
@@ -522,12 +617,9 @@ class Knowledge:
         return {"task": name, "evidence": refs}
 
     def snapshot(self):
-        if self.path is None or not self.path.is_file():
-            return None
-        with self.bank() as db:
-            who = participant(db, self.store)
-            if not who:
-                return None
+        def summary(db, audience, _):
             offered = db.execute("""SELECT count(*) FROM audience a JOIN revisions r ON a.item=r.id AND a.version=r.version
-                                     WHERE a.project=? AND r.current=1""", (who["id"],)).fetchone()[0]
-            return {"project": who["id"], "offered": offered}
+                                     WHERE a.project=? AND r.current=1""", (audience,)).fetchone()[0]
+            return {"project": audience, "offered": offered}
+
+        return self._query_catalog(summary)[1]

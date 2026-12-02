@@ -18,19 +18,23 @@ Agent 新启动的本机实验默认进托管队列。单次 CPU 或 GPU 实验�
 
 ## 本机队列
 
-`/research queue` 或控制中心 `u` 查看同一 OS 用户在这台机器的托管作业。`/research run --priority 90 report` 设置批次优先级，范围 `-100..100`，未指定时沿用目标任务声明中的最高优先级。新批次插在第一个低优先级批次之前。`[` / `]` 按当前等待排名移动一位，`{` / `}` 置顶或移底。手动移位保留原优先级。命令行也可直接操作队列。
+`/research queue` 或控制中心 `u` 查看本机各会话的托管任务。队列按运行、就绪、受阻及需核对分组。Enter 查看任务，`d` 查看所属批次。`/research run --priority 90 report` 按指定优先级入队，范围为 `-100..100`，默认取目标任务声明的最高值。`[` / `]` 和 `{` / `}` 调整批次排名。`p` 和 `x` 分别调整或撤回所选待派发任务，同批次已运行的尝试保留其资源预约。
 
 ```powershell
 python -B $ru tasks queue
-python -B $ru tasks queue move <队列ID> top
+python -B $ru tasks queue move <队列ID> top --expected-rank 3
 python -B $ru tasks queue move <队列ID> down
-python -B $ru tasks queue priority <队列ID> 90
-python -B $ru tasks queue move <队列ID> withdraw
+python -B $ru tasks queue priority <队列ID> 90 --expected-rank 2
+python -B $ru tasks queue withdraw <队列ID> --expected-rank 2
+python -B $ru tasks queue priority <队列ID> 90 --task <任务ID> --expected-digest <任务摘要>
+python -B $ru tasks queue withdraw <队列ID> --task <任务ID> --expected-digest <任务摘要>
 ```
 
-队列编号可在作业详情和 CLI 中读取。排名用于下一次派发，也包含运行批次里的待派发任务。移动这类批次只调整后续任务的排名，正在运行的进程保留原资源。派发仍需依赖通过和资源满足。撤回适用于等待中的批次并保留原任务定义。GPU 遥测不可用时，该 GPU 作业等待，满足条件的 CPU 作业仍可执行。浏览和移位本身不提交任务。
+队列编号和任务摘要可在 CLI 的队列快照中读取。排名用于下一次派发，也包含运行批次里的待派发任务。派发仍需依赖通过和资源满足。批次撤回适用于仍在等待的批次。任务级撤回仅作用于选中的待派发任务，并保留原任务定义与审批。GPU 遥测不可用时，该 GPU 作业等待，满足条件的 CPU 作业仍可执行。浏览和移位本身不提交任务。
 
-同一项目可用不同会话提交互不冲突的目标。同一任务只被一个活跃批次认领。多个目标共享一个批次优先级，需要单独排位时分别提交任务。预约和进度在本机同一用户下可见，队列投影仅存任务标识、标题、资源量、状态及结构化指标。
+自动化可把上次读到的排名传给 `--expected-rank`。若其他会话调度后排名已变化，操作会拒绝并提示刷新。返回收据包含操作前后的排名和优先级。
+
+同一项目可用不同会话提交互不冲突的目标。同一任务只被一个活跃批次认领。批次优先级作为任务的排位基准，显式任务优先级作用于该批次的指定待派发项。预约和进度在本机同一用户下可见，队列投影仅存任务标识、标题、资源量、状态及结构化指标。
 
 ### 计划示例
 
@@ -73,6 +77,7 @@ python -B $ru tasks queue move <队列ID> withdraw
 ## 资源与调度决策
 
 - `cpu`（逻辑线程预约）、`ram_mib`、`io`、`transfer`、自定义资源、Agent/API 令牌等按整数合取预约。不同资源不足不造成无关任务的全局 FIFO 队头阻塞。可用内存按当前观测做保守门控。资源预约不是 CPU 亲和性／内存硬隔离，不会自行更改科学配置。
+- 同一物理 I/O 资源由操作者在 `~/.research-ultra-workstation/io-pools.json` 登记容量，例如 `{"io.nvme0":1}`。需要该设备的 CPU 与 GPU 任务都在各自计划声明 `io.nvme0`，按本机共享额度预约。普通 `io` 是项目内额度。CPU、RAM、设备和声明的 I/O 池均可相容时，CPU 与 GPU 作业可并行。
 - GPU 池按 `tasks resources` 返回的物理 UUID，例如 `"gpus":{"GPU-…":{"vram_mib":12000,"slots":1}}`。任务声明 `"gpu":{"count":1,"vram_mib":4000}`，可限定 `devices`。普通独占要求新鲜且一致的进程名单、足够可用显存和低负载。允许已验证的桌面图形及 WDDM 系统桌面上下文。未知身份、驱动仍报告的已退出进程及外部计算上下文等待下一次核实。明确 `shared:true` 且配置多个槽位才可共享，运行进程须用 PID、创建时间和本监督者的进程树匹配。多卡原子预约。
 - 严格基准任务声明 `"strict":true` 于 `gpu` 对象中，采用独占预约，要求完整的 GPU 进程名单为空且核心和显存利用率均为零。给已批准的旧任务收紧条件时，可在原目标波次使用 `tasks run --strict-gpu`，保留现有定义及审批。基准因桌面或其他环境条件等待时不预约普通训练的资源。托管互斥作用于同一系统用户的执行器，外部程序仍可能在观察后启动。严格测量的执行脚本负责校验完整测量窗口。
 - 默认 `critical`：率先处理科学优先级及下游估计路径长的就绪工作，有龄期提升。可行大任务暂缺自身管理的资源时，保留所需的可用部分，其他任务用剩余或不相交资源回填。不预测硬件何时释放、不抢占；可能在过保守的场景落后于首个可行。`--policy fifo` 是首个可行基线，`serial` 是一次只派发一个本机任务的基线。
@@ -91,7 +96,7 @@ RU_EVENT {"v":1,"phase":"checkpoint","level":"warning","code":"slow_storage"}
 
 没有总量时省略 `total`（或 `null`）；从正向实测进度推 ETA，阶段、总量、单位或进度回退会重置估计。当前阶段与最后 16 个采样值足以比较不同 seed/模型/数据集/组；这些标识写入 ID 或标题，保留科学语义。每任务最多 20 条动态指标，每次读取最后/增量 64 KiB、每行最多 4 KiB；过快日志的跳窗及非法事件记数。用本机 `tasks log` 显式查看末尾 16 KiB，分享前脱敏；默认面板不把日志喂给模型。检查点所在路径必须纳入 `artifacts`。
 
-在本机队列选中运行中的批次后按 `Enter`。列表显示阶段和总量已知时的进度条。详情显示任意具名指标、单位、短趋势、最近事件以及已实测的 ETA。数据准备可发 `records`，评估可发 `cases`，训练可发 `loss`、`learning_rate`、`throughput`。超过 15 秒未收到新事件隐藏 ETA 并标示样本年龄。
+在队列选中批次按 `Enter` 打开其任务列表，选中任务再按 `Enter` 查看资源、进程尝试、等待原因、最近事件和指标。`b` 回到上一层。运行中的任务显示活动标记和实测进度。详情按指标、数据划分和单位显示最新值、短曲线及采样窗口的最小值和最大值。训练可发 `loss`、`top1`、`learning_rate`、`throughput`。样本过期时标记年龄并隐藏 ETA。
 
 为已审批的训练程序选择 `"telemetry":"training"`。在现有日志回调调用随发行安装的 `training_telemetry.py`，单位填项目的真实口径。Queue 与 Work 用同一作业尝试标识匹配样本。显示最新观测值和样本年龄。进度停止更新时隐藏 ETA。
 
@@ -100,6 +105,7 @@ from training_telemetry import transformers_callback
 
 trainer.add_callback(transformers_callback(metrics={
     "loss": ("train", "loss", "nats/token"),
+    "eval_top1": ("validation", "top1", "ratio"),
     "eval_accuracy": ("validation", "accuracy", "ratio"),
 }))
 ```

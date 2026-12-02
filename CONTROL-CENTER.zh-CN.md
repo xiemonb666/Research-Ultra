@@ -21,9 +21,9 @@
 | `i` | 科研行为 `intelligence` | 科研机制树、证据阶段、观测范围和七日记录趋势 |
 | `a` | 通信 `communication` | 项目邮箱有向图、对话、逐条投递与确认记录 |
 | `g` | 硬件 `hardware` | CPU/RAM、GPU/显存、温度、功率、频率与短时曲线 |
-| `n` | 协作网络 `network` | 已授权跨会话通信图、消息、委托和团队 |
+| `n` | 协作网络 `network` | 已授权跨会话通信图、消息、委托和团队。选中就绪的跨项目会话，按 `z` 打开 |
 | `f` | 科研影响 `impact` | 观测覆盖、科研贡献等级及来源链。`/` 筛选，`l` 打开事件或溯源 |
-| `u` | 本机队列 `queue` | 各会话的托管作业、优先级、等待原因、进度和资源。`[` / `]` 上移下移，`{` / `}` 置顶移底，`Enter` 查看详情 |
+| `u` | 本机队列 `queue` | 跨会话托管作业。`Enter` 打开任务，`d` 打开批次，`b` 返回。`[` / `]` 移动批次，`{` / `}` 置顶或移底，`p` 调整所选待派发任务优先级，`x` 撤回该任务 |
 | `9` | RPG `rpg` | 当前科研原则与适用范围，`z` 打开原则管理工作台 |
 | `0` | RKG `rkg` | 知识索引与摘要，`z` 打开分类、图谱及衍生工作台 |
 | `b` | 科研目标 `goal` | 当前目标、开发集差距、候选验证与确证发布。`z` 管理目标，`d` 查看证据或候选。 |
@@ -33,35 +33,41 @@
 
 `👥` 是 OMP 状态栏的运行中子 Agent 计数。`Alt+A` 打开 Agent Hub 查看名单。`/research run --priority 90 report` 向本机队列提交已有授权的工作，`/research queue` 直接打开跨会话视图。已运行的作业继续执行，移位在下一次资源分配时生效。命令和资源语义见 [作业编排](TASKS.zh-CN.md#本机队列)。
 
-队列页的运行、待派发与待核对数字按托管批次统计。同页显示本机 NVIDIA GPU 计算进程数，按 PID 去重。采样不全时只显示已见进程数的下界，过期时标记样本状态。直接通过 `run.py` 执行的原生作业可到发起会话的 `/jobs` 查看。
+队列首屏按任务显示运行、派发中、就绪、受阻和需核对的条目。待派发任务同时显示可核对的前置条件或资源。开详情可查所属批次、尝试和实际指标。NVIDIA 硬件栏按 PID 去重，采样过期时标记使用上次观测值。
 
 通信图的箭头按已披露的发件人和收件人绘制，箭头上的数字是记录数。展开通信关系可以追查确切消息编号、确认、收件箱返回和明确回复。可见范围由当前项目邮箱或已授权的 Network 视图决定。对科研影响的证明在 `f` 查看。
 
 ## 正常对话中的共享 Todo
 
-统一任务树使用 OMP 原生 Todo 位置。模型的 `todo init`、`todo append` 和界面的 `/todo append` 直接登记共享任务。它们返回稳定的任务 ID。会话分支保留计划引用和历史本地清单。当前负责人、认领代次、交付、依赖及验收均从 SQLite 读取。`todo view`、`/todo export` 和 `/todo copy` 使用同一份当前计划。
+RU 交互启动启用共享 `todo` 工具和 `/todo` 界面命令，启动配置关闭 OMP 默认 Todo。模型的 `todo init`、`todo append` 和界面的 `/todo append` 直接登记共享任务，返回稳定的 ID。会话分支保存计划引用，负责人、认领代次、交付、依赖和独立验收来自项目 SQLite。`todo view`、`/todo export` 和 `/todo copy` 共读当前计划。
 
 共享任务树单独显示当前会话计划。历史本地清单在历史区按来源打开。可认领、已指派、已受阻、已停放、已交付和已验收有各自的状态。计算作业显示所属批次、资源准入和任务遥测。
 
-已加入项目的 Agent 可用 `research_lookup board {scope:"plan"}` 读取当前共享计划、根任务修订和同一份任务状态。无参数的 `board` 查看整个项目。
+从其他目录启动时，可用 `research_ultra.py launch --project <项目目录>` 明确绑定项目。绑定失效时 Todo 给出恢复入口。旧会话清单在历史记录中查看。
+
+已加入项目的 Agent 可用 `research_lookup board {scope:"plan"}` 读取当前计划、根任务修订和建议的下一步。`todo view` 沿用同一任务选择及其当前判据和获准证据定位。无参数的 `board` 查看整个项目。
 
 `/todo focus <共享任务ID>` 选择当前计划。`/todo focus auto` 恢复自动选择。历史本地清单可用 `/todo bind <共享任务ID> [阶段序号] [清单项序号]` 换成共享任务引用。序号从 1 开始。`/todo unbind <共享任务ID>` 可以移除分支引用。`/todo history` 打开历史和并行任务。`/todo expand` 和 `/todo collapse` 调节展开程度。
+
+Work 中按 `s`，或使用 `/todo show mine|session|whole`，切换我的任务、本会话或整个计划。`/todo order @<ID> <1–512|auto>` 修改当前权限范围内的同级排序。`/todo import --legacy` 导入旧清单并保留来源。有现存私有清单时，显式使用 `/todo import --legacy --replace` 才替换。`/todo publish [@plan]` 把当前私有清单登记为共享工作，独立验收沿用共享任务的正常门禁。
 
 模型用 `todo start` 按 `@ID` 认领，再用 `todo done` 提交同一 ID、`fence` 和 `result`。界面提供 `/todo start @<共享任务ID>`、`/todo release @<共享任务ID>`、`/todo finish @<共享任务ID> <交付>`。验收者按照项目已有流程签署独立验收。导出在同一条任务上显示交付或验收状态。`/research todo <共享任务ID>` 可查看原文、依赖和历史。
 
 ## 目标、治理和训练
 
-从项目主终端输入 `/research goal edit` 新建或修改目标。准确率目标需要冻结评估口径的 SHA-256 和阈值，例如 `90%`。同项目协作会话通过 `research_lookup goal` 读取摘要，通过 `goal_candidate`、`goal_note` 和 `goal_patch` 提交候选、证据记录和修订提案。实验以 `goal:{id,revision,candidate}` 绑定当期评估口径。明确发布的封存确证成绩单列，开发集差距按当前可读和已验收的制品更新。
+主 Agent 从实质科研任务中提取可独立验收的目标。`research_project goal_create` 接受 `id`、`key`、`title`、`nextAction` 和 `criterion`。准确率目标使用 `target` 和有依据的冻结 `protocol`，含评估集 SHA-256。`research_lookup goal` 读取多个目标及各自状态，`goal_focus {id,key,expected}` 选择当前 Agent 这一阶段要推进的版本。
 
-目标页按 Exploration、Investigation 和 Confirmation 展开候选。`d` 查看当期阻塞、下一步和验收凭据，`t` 打开关联任务。一个候选可有多种实验策略，目标总数按候选去重。
+`goal_link {id,key,expected,task,taskRevision}` 把现有 Todo 任务绑定到目标版本。已认领的任务可附 `assign:{to,fence}` 交给队友。目标页显示关联任务、负责人和验收状态。`d` 查看依据，`t` 打开关联任务。准确率候选按 Exploration、Investigation 和 Confirmation 分组，开发集成绩取经独立验收的制品。
 
-跨项目协作者通过现有授权邮箱提交补充结果。目标所属项目的接收 Agent 打开确切消息后，可用 `goal_note` 的 `fromNetwork` 字段接入。显示状态随消息与证据的当前授权更新。
+定性目标的独立评审 JSON 含 `goal`、`revision`、`task`、`taskRevision`、`criterion`、`passed:true`、`witness` 和 `reason`。见证为 `{kind:"deliverable"}` 或 `{kind:"artifact",path}`。操作者用 `tasks attest <任务> acceptance <评审.json>` 登记。已有冻结科学验收的任务用 `decision` 登记额外的目标评审。随后 Agent 用 `goal_complete {id,key,expected,task,taskRevision}` 完成该目标。跨会话可用 `research_network send` 或 `request` 的 `goal:{id,revision}` 传递目标。[跨会话协作](COLLABORATION-IMPACT.zh-CN.md#协作和科研依赖)
+
+操作者可用 `/research goal edit` 管理目标并批准或驳回待审修订。用户明确要求改变冻结判据时，`goal_patch` 的 `hold:true` 挂起相关工作直至审阅。`goal_candidate` 新建准确率候选，`goal_note` 记录证据和已读的跨会话 `fromNetwork` 消息。正式实验用 `goal:{id,revision,candidate?}` 绑定目标版本，准确率目标需要候选。`/research progress` 打开当前项目的目标和作业视图。
 
 从 `/research governance` 查看 RU-RBG。`z` 中的自动模式按当前证据给出科研建议。指定模式和暂停仅作用于所选范围。可通过 RPG 的 `effect:{key:"rbg-mode",value:"radical-exploration"}` 在更广的项目、阶段或会话范围批准治理策略。每次纠偏关联原始事件和具体下一步。记录反驳理由后，该建议进入历史。科研模式和实验策略字段的说明见[科学契约](SCIENTIFIC-DISCOVERY.zh-CN.md#实验策略)。
 
 原生协作与只读科研子 Agent 在创建时按父子会话链和子角色读取适用策略。首轮请求即可收到治理指导。访问共享任务、信箱和科研记录仍需各自的授权。
 
-队列和 Work 从当前作业尝试读取相同的训练进度和实测指标，支持已启用记录回调的项目。查看总步数、实际样本更新时间和暂停原因，见[训练遥测配置](TASKS.zh-CN.md#动态指标与数据通道)。
+队列和 Work 从同一作业尝试读取训练进度和指标。任务详情显示样本年龄、实测进度、按划分区分的曲线，以及窗口内最小值和最大值。[训练遥测配置](TASKS.zh-CN.md#动态指标与数据通道)
 
 ## 追踪和筛选
 

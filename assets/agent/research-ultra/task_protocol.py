@@ -626,7 +626,8 @@ def attest(store, name, kind, path):
             require(prior is not None, "nothing to revoke")
             discovery._preserve_reviews(name, kind, prior)
             store.db.execute("DELETE FROM gates WHERE task=? AND kind=?", (name, kind))
-            event = store.event(name, "gate_revoked", {"kind": kind, "sha256": prior["sha256"]})
+            event = store.event(name, "gate_revoked", {"kind": kind, "sha256": prior["sha256"],
+                                                       "completion": prior.get("completion")})
             record_notice(store, event, prior_gates=previous_gates)
         return
     rows, gates = store.tasks(), store.gates()

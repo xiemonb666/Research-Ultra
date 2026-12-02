@@ -128,3 +128,11 @@ test("Network graph follows granted message recipients and preserves the exact d
 	expect(networkBrowser({ coverage, requests, messages: [{ id: 9, sender, recipient_projects: ["hidden-project"] }] }).rows.some(row => row.id === "network:edges")).toBe(false);
 	expect(networkBrowser({ coverage }).rows).toHaveLength(0);
 });
+
+test("network shows a native session receipt under the registered target", () => {
+	const view = networkBrowser({ session_launches: [{ receipt: 42, operation: "start_session", state: "ready",
+		project: "project-id", target_project: "Peer laboratory", source_project: "Source laboratory", session: "target-session" }] });
+	const receipt = view.rows.find(row => row.id === "sessions:42");
+	expect(receipt?.label).toBe("Peer laboratory");
+	expect(receipt?.detail?.[0]?.rows.some(row => row.text.includes("target-session"))).toBe(true);
+});

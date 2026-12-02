@@ -171,15 +171,15 @@ class Install:
         assert proc.returncode == expected, (args, proc.returncode, proc.stderr[-600:], proc.stdout[-600:])
         return proc.stderr if expected else json.loads(proc.stdout)
 
-    def collab(self, origin, action, **data):
+    def collab(self, origin, action, /, **data):
         return self.command("tasks", "collaborate", request={"origin": origin, "action": action, "data": data})
 
     @contextmanager
-    def terminal(self, label, *, center=True, session=None, tools=None):
+    def terminal(self, label, *, center=True, session=None, tools=None, cwd=None, launch_project=None, knowledge=False):
         scratch = self.base / label
         scratch.mkdir()
         receipt = scratch / "fingerprints.jsonl"
-        env = {**self.env, "OMP_DAEMON_DIR": str(scratch / "broker"), "OMP_RU_TEST_RECEIPT": str(receipt)}
+        env = {**self.env, "OMP_DAEMON_DIR": str(scratch / "broker"), "OMP_RU_TEST_RECEIPT": str(receipt), "PI_OPENAI_STATEFUL": "0"}
         flags = ["--no-title", "--no-lsp", "--no-rules", "--no-context-files", "--no-skills", "--approval-mode=yolo",
                  "--model=pixel/gpt-6.2-sol", "--thinking=max", "-e", str(PROBE)]
         if tools:
@@ -189,14 +189,17 @@ class Install:
         if self.manager is None:
             argv = [str(self.native), "--profile", "default", "--config", str(self.settings), *flags]
         else:
-            argv = [*self.manager, "launch", "--no-knowledge", *([] if center else ["--no-control-center"]), "--", *flags]
-        term = Terminal(argv, self.work, env)
+            project_args = ["--project", str(launch_project)] if launch_project is not None else []
+            argv = [*self.manager, "launch", *project_args, *([] if knowledge else ["--no-knowledge"]),
+                    *([] if center else ["--no-control-center"]), "--", *flags]
+        term = Terminal(argv, cwd if cwd is not None else self.work, env)
         try:
             term.see("gpt-6.2-sol", timeout=22)
             if center and self.manager:
                 term.see(f"RU {self.release}", timeout=10)
             yield term, receipt
-            term.type("/quit\r")
+            if term.pty.isalive():
+                term.type("/quit\r")
         finally:
             term.close()
             broker = scratch / "broker"
@@ -673,9 +676,11 @@ def native_plan(term, export, journal, *, candidate):
     legacy = [f"# {PHASE}", *(f"- [ ] {content}" for content in (NATIVE_FIRST, NATIVE_ACTIVE, NATIVE_DONE))]
     source.write_text("\n".join(legacy) + "\n", encoding="utf-8")
     slash(term, f'/todo import "{source.name}"', "Imported 1 phase(s), 3 task(s)")
-    slash(term, f"/todo start {NATIVE_ACTIVE}", f"Started: {NATIVE_ACTIVE}")
-    slash(term, f"/todo done {NATIVE_DONE}", f"Marked completed: {NATIVE_DONE}")
-    saved = next(entry["data"]["phases"] for entry in reversed(records(journal)) if entry.get("customType") == "user_todo_edit")
+    private = " private" if candidate else ""
+    slash(term, f"/todo{private} start {NATIVE_ACTIVE}", f"Started: {NATIVE_ACTIVE}")
+    slash(term, f"/todo{private} done {NATIVE_DONE}", f"Marked completed: {NATIVE_DONE}")
+    edit_type = "research-ultra:todo-private:v1" if candidate else "user_todo_edit"
+    saved = next(entry["data"]["phases"] for entry in reversed(records(journal)) if entry.get("customType") == edit_type)
     assert saved == [{"name": PHASE, "tasks": [
         {"content": NATIVE_FIRST, "status": "pending"}, {"content": NATIVE_ACTIVE, "status": "in_progress"},
         {"content": NATIVE_DONE, "status": "completed"},
@@ -883,7 +888,7 @@ def capture_arm(installation, label, journal, directory, *, candidate, members, 
             assert len(bound_rows) == 1 and bound_rows[0].startswith(f"- [ ] @render-bind {NATIVE_FIRST}"), exported
             assert f"# {PHASE}" in rows and all(text not in exported for text in (NATIVE_ACTIVE, NATIVE_DONE)), exported
             assert db_rows(installation.work / LEDGER, "SELECT seq,name,data FROM events ORDER BY seq") == before_bind
-            bound = next(entry for entry in reversed(records(journal)) if entry.get("customType") == "user_todo_edit")
+            bound = next(entry for entry in reversed(records(journal)) if entry.get("customType") == "research-ultra:todo-private:v1")
             assert {"task": "render-bind", "phase": PHASE} in bound["data"]["researchPlan"]["placements"], bound
             assert bound["data"]["phases"] == [{"name": PHASE, "tasks": [
                 {"content": NATIVE_ACTIVE, "status": "in_progress"}, {"content": NATIVE_DONE, "status": "completed"},
@@ -891,7 +896,7 @@ def capture_arm(installation, label, journal, directory, *, candidate, members, 
             panel_open(term, "/todo history")
             frames += walk_panel(term, directory, "candidate-history", ("History and parallel work",))
             select_browser_item(term, NATIVE_ACTIVE, NATIVE_ACTIVE)
-            term.see("Legacy local checklist (this branch only)")
+            term.see("Private checklist (this branch only)")
             select_browser_item(term, NATIVE_DONE, NATIVE_DONE)
             select_browser_item(term, "render-archive-55", "Historical decoy 55")
             term.type("d")
@@ -906,7 +911,8 @@ def capture_arm(installation, label, journal, directory, *, candidate, members, 
             before_duplicate = db_rows(installation.work / LEDGER, "SELECT seq,name,data FROM events ORDER BY seq")
             slash(term, "/todo start render-bind", "This ID also names a local checklist item")
             assert db_rows(installation.work / LEDGER, "SELECT seq,name,data FROM events ORDER BY seq") == before_duplicate
-            local = next(entry["data"]["phases"] for entry in reversed(records(journal)) if entry.get("customType") == "user_todo_edit")
+            local = next(entry["data"]["phases"] for entry in reversed(records(journal))
+                         if entry.get("customType") == "research-ultra:todo-private:v1")
             assert local == [{"name": "Duplicate", "tasks": [{"content": "render-bind", "status": "pending"}]}], local
             [appended] = db_rows(installation.work / LEDGER, "SELECT data FROM events WHERE name='native_todo_created' ORDER BY seq DESC LIMIT 1")
             appended = json.loads(appended["data"])

@@ -1,5 +1,40 @@
 # Research Ultra releases
 
+## 0.4.0-rc.11.3
+
+- Preserve a run's single continuation across more ordinary progress questions in Chinese and English. Mixed requests still invalidate it.
+- Add a native acceptance case for amending a goal while a worker is running, dispatching against the approved revision, and completing the goal through independent review.
+- Enforce project membership on plan reads and delegated scope on the actual destination of Todo and incoming delegation writes.
+- Publish private checklists with their source, preserve sibling ordering, and offer Mine, This session, and Whole plan views. Share the same evidence-bound next action between Todo and the plan board.
+- Record the exact leaves and resource bounds of a cross-project delegation. Surface the receiving review on its source task and open a verified ready session from the Network page.
+- Apply Queue priority and withdrawal to the selected pending task. Keep the task's GPU admission observation consistent across Queue, Work, and CLI.
+- Explain empty discovery results in their project scope, require explicit first creation of a missing RU-SKB catalog, and keep the reviewed RKG revision in release provenance.
+
+## 0.4.0-rc.11.2
+
+- Match complete read-only follow-ups before using a run's automatic continuation. Recognize polite evidence questions and reject requests that also direct or prohibit work.
+
+## 0.4.0-rc.11.1
+
+- Allow the initial goal run to authorize one bounded local science step after a read-only follow-up, including a text-only answer after native Handoff.
+- Require the saved branch's native exit record before recovering a receiver whose runtime is still recorded.
+
+## 0.4.0-rc.11
+
+- Check the session's bound checkout before registering any native workstation job.
+- Use the scientific selector for rapid-validation advice. Show current goal progress alongside the authoritatively scoped work list.
+- Make the RU Todo the single interactive checklist. Add scoped subtree assignment with revision and fence enforcement across main sessions.
+- Select formal experiments inside the active goal revision. Preserve scoped continuation after a user interruption, and hold affected work pending approval of material goal edits.
+- Report RU-SKB readiness separately from query matches. Expose exact private drafts for RKG maintenance.
+- Add authorized native session creation, resume and durable receipts. Require explicit cross-project communication approval and preserve Goal sharing across mixed versions.
+- Show task-level scheduler states and resource blockers. Reserve configured shared I/O pools and keep CPU work eligible while independent GPU work waits for fresh telemetry.
+
+## 0.4.0-rc.10-workflow.1
+
+- Keep shared Todo operations on their selected branch when other tools from the same response run alongside them. Show a checkout mismatch and support `launch --project` to open the intended project explicitly.
+- Let agents register and focus multiple versioned research goals, link Todo work, and close deliverable goals after a criterion review. Share and delegate a goal revision through the collaboration inbox.
+- Add queue rank, priority, and withdrawal controls to the terminal, plus batch and task details with live progress and per-metric trends and window extrema.
+
 ## 0.4.0-rc.9-resources.2
 
 - Report a missing collaboration registry as unavailable when the installation still has its research asset catalog. Preserve that catalog during launch and enrollment from any checkout.

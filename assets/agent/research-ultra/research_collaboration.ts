@@ -22,7 +22,7 @@ const TOOL = "research_project";
 const INBOX_TIP = "research-ultra:inbox-tip:v1";
 const WRITE = ["join", "define", "revise", "reopen", "assign", "claim", "finish", "release", "cancel", "transfer", "send", "subscribe", "unsubscribe", "ack", "checkpoint", "park",
 	"offload", "run", "advance", "science_question", "science_experiment", "harness_enroll", "harness_stage", "harness_transfer",
-	"goal_patch", "goal_candidate", "goal_note", "goal_score", "behavior_respond"] as const;
+	"goal_create", "goal_focus", "goal_continue", "goal_link", "goal_complete", "goal_patch", "goal_candidate", "goal_note", "goal_score", "behavior_respond"] as const;
 const READ = ["board", "inbox", "wait", "deliverable", "packet", "restore", "knowledge", "discovery", "harness_inspect", "goal", "behavior"] as const;
 
 interface MailTarget {
@@ -224,7 +224,14 @@ export default function projectTools(pi: ExtensionAPI) {
 	const { root, knowledge } = project;
 	installNetwork(pi, project, actor);
 	const govern = installAssets(pi, project, actor);
-	installBehavior(pi, project, behaviorIdentity);
+	const goalRuntime = installBehavior(pi, project, behaviorIdentity, {
+		owner: ctx => {
+			const ref = AgentRegistry.global().get(ctx.agent.id);
+			return ref?.kind === "main" && ref.session && isLocalAgentSession(ref.session) && ref.session.sessionManager === ctx.sessionManager
+				? ref.session : undefined;
+		},
+		launch: launchWave,
+	});
 	const projectionEnabled = process.env.OMP_RU_CONTEXT_OFFLOAD === "1";
 	const waiting = new Set<string>();
 	const reply = (body: unknown, failed = false) => ({ content: [{ type: "text" as const, text: JSON.stringify(body) }], isError: failed });
@@ -275,6 +282,10 @@ export default function projectTools(pi: ExtensionAPI) {
 				return reply(await readTodoBoard(project, ctx, origin, callId, signal));
 			}
 			await govern?.(ctx, origin, action, data, callId, signal);
+			if (action === "goal_continue") {
+				const result = await goalRuntime.continueGoal(ctx, data);
+				return reply(result, "error" in result);
+			}
 			if (action === "wait") {
 				const { seconds = 60, ...query } = data;
 				if (typeof seconds !== "number" || !Number.isSafeInteger(seconds) || seconds < 0 || seconds > 86400) {
@@ -297,7 +308,12 @@ export default function projectTools(pi: ExtensionAPI) {
 				const targets = data.targets;
 				if (origin.role !== "main" || !Array.isArray(targets) || !targets.length ||
 					!targets.every(id => typeof id === "string")) return reply({ error: "Select approved workflow targets from the main Agent." }, true);
-				const result = launchWave(ctx, targets, undefined, undefined, root, { wait: true });
+				const continuation = Object.hasOwn(data, "continuation") ? goalRuntime.prepareRunContinuation(ctx, data.continuation) : undefined;
+				if (continuation && "error" in continuation) return reply({ error: continuation.error }, true);
+				const result = await launchWave(ctx, targets, undefined, undefined, { wait: true, signal, guard: continuation?.guard });
+				if (continuation && result.state === "registered") {
+					return reply({ ...result, continuation: continuation.bind(result.job) ? "armed" : "scope_changed" });
+				}
 				return reply(result, result.state === "unavailable" || result.state === "refused");
 			}
 			if (action === "advance") {
@@ -306,7 +322,7 @@ export default function projectTools(pi: ExtensionAPI) {
 				if (origin.role !== "main" || (kind !== "harness" && kind !== "science") || Buffer.byteLength(request) > 8192) {
 					return reply({ error: "Select a bounded local research step from the main Agent." }, true);
 				}
-				const result = launchWave(ctx, [], request, undefined, root);
+				const result = await launchWave(ctx, [], request, undefined, { signal });
 				return reply(result, result.state === "unavailable" || result.state === "refused");
 			}
 			if (action === "offload") {
@@ -398,6 +414,7 @@ export default function projectTools(pi: ExtensionAPI) {
 				return reply({ ...receipt, live: wake === "injected" || wake === "woken", wake });
 			}
 			const result = await call(origin, action, data, signal);
+			if (action === "goal_focus" || action === "goal_patch") await goalRuntime.goalAction(ctx, action, data, result);
 			if (action === "knowledge_link") return { ...reply(result), details: { status: "ready", operation: action } };
 			if (["checkpoint", "park", "release", "transfer", "finish", "cancel", "revise", "reopen"].includes(action)) {
 				return { ...reply(result), details: { contextBoundary: true } };
@@ -413,8 +430,11 @@ export default function projectTools(pi: ExtensionAPI) {
 		description: [
 			"Use join for a shared project. Define work with data.tasks:[{id,work,...}] (1–12). work is the full assignment even when spec.goal is present. parent groups work; deps:[{task,require}] and evidence:[[id,version]] set gates separately. group:true creates a nonclaimable group.",
 			"claim {task,expected?,reserve?,carry?} returns a fence. finish {task,fence,result} records delivery. assign {task,expected,fence,to}; revise {task,expected,changes,reason,fence?}; park saves a checkpoint and releases a slot.",
-			"Run approved local tasks via run {targets} as project main. Use science_experiment to freeze mode (exploration, investigation or confirmation) and optional goal:{id,revision,candidate}. advance selects one approved local step with an optional mode filter. Read skill://research-ultra/MANUAL.zh-CN.md and skill://research-ultra/TASKS.zh-CN.md for schemas and approval boundaries.",
-			"For shared goals use goal_candidate {id,key,candidate,title?,owner?,nextAction?,baseline?}, goal_note {id,key,text,candidate?,sources?,fromNetwork?}, or goal_patch {id,key,expected,changes,reason?} to propose changes. goal_score {id,key,experiment} checks the accepted task's metric artifact.",
+			"Run approved tasks via run {targets} as project main. science_experiment freezes its mode and optional goal:{id,revision,candidate?}; use candidate for an accuracy goal. advance selects one approved step inside the focused goal; its science data accepts question, mode?, goal?:{id,revision}, and remaining. Read skill://research-ultra/SCIENTIFIC-DISCOVERY.zh-CN.md.",
+			"For substantive user research, check research_lookup goal and reuse relevant goals. Register each independent outcome with goal_create {id,key,title,nextAction,criterion} or replace criterion with target and a justified {metric:'accuracy',cohort,artifact?,total?} protocol. goal_focus {id,key,expected} selects the exact goal revision for this Agent.",
+			"Link existing work with goal_link {id,key,expected,task,taskRevision,assign?:{to,fence}}. A qualitative goal is ready when its exact linked result has an independent operator acceptance of its criterion. The review JSON is {goal,revision,task,taskRevision,criterion,passed:true,witness:{kind:'deliverable'}|{kind:'artifact',path},reason}. Use the task acceptance gate (and the decision gate for a scientific task with its own acceptance). Record completion with goal_complete {id,key,expected,task,taskRevision}, then confirm the goal view.",
+			"Use goal_patch {id,key,expected,changes,reason?,hold?} for operator review. Use hold:true for an explicit user-directed change to the active criterion or evaluation protocol; suspend affected work until review. Use goal_note {id,key,text,candidate?,sources?,fromNetwork?} for progress and goal_candidate or goal_score for accuracy. A development score reports progress; completion depends on the released sealed evaluation.",
+			"When the user authorizes the next bounded local science step as part of the initial execution, attach continuation:{id,revision,question,remaining,mode?} to the original run. It is used once after an ordinary read-only follow-up. Use goal_continue {id,revision,pause:true} for pause or stop and keep browsing separate from changing goal focus.",
 			"Use behavior_respond {action:'reject'|'dismiss',id,expected,reason,evidence?} to record evidence against an inapplicable intervention.",
 			"Send with a stable key and exact actor, task, evidence or replyTo as applicable. Use priority:2 only for one urgent new same-root action. Acknowledge processed IDs. fromNetwork cites an exact message read by this actor.",
 		].join("\n") +
@@ -435,7 +455,7 @@ export default function projectTools(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "research_lookup", label: "Research project lookup", approval: "read", loadMode: "essential", strict: false,
 		description: [
-			"board {task?,revision?} reads project work and dependencies. board {scope:'plan'} reads the current Todo selection. goal {id?,after?,revision?,detail?} reads compact development progress; use detail:true for evidence and candidates.",
+			"board {task?,revision?} reads project work and dependencies. board {scope:'plan'} reads the current Todo selection. goal {id?,after?,revision?,detail?} reads statuses, current focus and linked work; use detail:true for evidence and candidates. goal {id,revision,share:true} returns only a current goal's shareable title and criterion.",
 			"behavior {question?,focus?} reads the current scoped mode and evidence-backed recommendations.",
 			"inbox {task?,mode:'summary'?,replyTo?}, inbox {message:id} or {notice:id} opens addressed mail. wait {task,kind?,replyTo?,after?,seconds?} waits for committed IDs.",
 			"deliverable {task} reads the result and review. packet {evidence:[[id,version]],task?,reserve:tokens} opens authorized evidence. restore {task,reserve?,carry?} reloads a checkpoint.",

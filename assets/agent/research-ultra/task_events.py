@@ -69,16 +69,25 @@ class Events:
             for key, item in islice(metrics.items(), METRIC_LIMIT):
                 if not METRIC.fullmatch(key):
                     continue
-                name = f"{split}/{key}" if self.training else key
-                if name not in self.metrics and len(self.metrics) >= METRIC_LIMIT:
+                val = item.get("value") if isinstance(item, dict) else item
+                if not number(val):
                     continue
-                val, unit = (item.get("value"), clean_label(item.get("unit"), 24)) if isinstance(item, dict) else (item, "")
-                if number(val):
+                if self.training:
+                    unit = item["unit"]
+                else:
+                    unit = clean_label(item.get("unit"), 24) if isinstance(item, dict) else ""
+                name = f"{split}/{key}" if self.training else key
+                prior = self.metrics.get(name)
+                if prior is not None and prior["unit"] != unit:
+                    # The base metric key cannot contain a bracket.
+                    name = f"{name} [{unit}]"
                     prior = self.metrics.get(name)
-                    if prior is None or prior["unit"] != unit:
-                        fields = {"name": key, "split": split} if self.training else {}
-                        prior = self.metrics[name] = {"unit": unit, "trend": deque(maxlen=16), **fields}
-                    prior["trend"].append(val)
+                if prior is None:
+                    if len(self.metrics) >= METRIC_LIMIT:
+                        continue
+                    fields = {"name": key, "split": split} if self.training else {"name": key} if name != key else {}
+                    prior = self.metrics[name] = {"unit": unit, "trend": deque(maxlen=16), **fields}
+                prior["trend"].append(val)
         if value.get("level") in ("warning", "error"):
             # Codes are safe to project; arbitrary process text stays in the local logs.
             code = value.get("code")

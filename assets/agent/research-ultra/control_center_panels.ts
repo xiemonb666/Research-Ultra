@@ -12,7 +12,7 @@ export interface PanelItem {
 	agent?: string;
 	timeline?: string;
 	replyTo?: string;
-	queueRank?: number;
+	queue?: { wave: string; task?: string; pending?: { rank: number; priority: number; canWithdraw: boolean } };
 	tone?: Tone;
 	wrapLabel?: boolean;
 	initialOpen?: boolean;

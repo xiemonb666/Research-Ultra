@@ -31,7 +31,7 @@ from task_protocol import (ATTESTATIONS, COLLAB_KIND, COLLAB_SCOPE, SCHEMA, Stor
                            clean_label, gate_reason, ident, input_error, json_text, keys, project_file, receipt_seal, require,
                            retry_sqlite_busy, safe_env, sqlite_busy, wall)
 from task_schedule import Supply, measured_profiles, order, paths
-from workstation_queue import Workstation, change_queue, external_reservation, queue_recover, queue_status, transaction
+from workstation_queue import Workstation, change_queue, change_task_queue, external_reservation, queue_recover, queue_status, transaction
 
 RUN_TICK = .6
 FINISHED = {"succeeded", "failed", "timeout", "interrupted", "uncertain", "invalid_evidence", "launch_failed"}
@@ -111,6 +111,17 @@ def select_step(store, request, *, reserved=None):
     if kind == "harness":
         return Trials(store).next_work(data, reserved=reserved)
     require(kind == "science", "select a Harness or scientific step")
+    owner = os.environ.get("OMP_RU_WAVE_OWNER")
+    if owner and Project(store).has_table("ru_goal_focus"):
+        focus = store.db.execute("""SELECT f.goal AS id,f.revision FROM ru_goal_focus f
+            JOIN ru_participants p ON p.id=f.actor
+            WHERE p.session=? AND p.root=p.session AND p.role='main'""", (owner,)).fetchone()
+        if focus is not None:
+            require(isinstance(data, dict), "expected a scientific step request")
+            goal = dict(focus)
+            if "goal" in data and data["goal"] != goal:
+                return {"state": "goal_scope_mismatch", "goal": goal}
+            data = {**data, "goal": goal}
     return Discovery(store).status(data, reserved=reserved, choose=True)
 
 
@@ -162,8 +173,9 @@ class Attempt:
                                 source == "stdout", training=source == "training")
                 env = safe_env()
                 gpu = self.allocation["gpus"]
+                attempt_id = f'{self.allocation.get("workstation_job", "local")}:{self.name}'
                 env.update(CUDA_VISIBLE_DEVICES=",".join("GPU-" + g[4:] for g in gpu), RU_TASK_ID=self.name,
-                           RU_TASK_EVENTS=str(folder / "events.jsonl"), PYTHONIOENCODING="utf-8")
+                           RU_TASK_ATTEMPT=attempt_id, RU_TASK_EVENTS=str(folder / "events.jsonl"), PYTHONIOENCODING="utf-8")
                 if source == "training":
                     env["PYTHONPATH"] = str(Path(__file__).resolve().parent)
                 frame = None
@@ -183,9 +195,17 @@ class Attempt:
                         return "interrupted", "approval withdrawn before dispatch", result
                     if changed or fresh != recorded:
                         return "invalid_evidence", changed or "dependency version changed during admission", result
+                    from research_goals import GOAL_HELD, Goals
+
+                    if blocker := Goals(store).task_hold(self.name):
+                        state = "research_step_deferred" if self.advance is not None else "ledger_deferred"
+                        return state, blocker, result
                     if self.allocation.get("science_protocol"):
                         _, blocker = Discovery(store).admission(reservation, verify_governance=True)
                         if blocker:
+                            if blocker == GOAL_HELD:
+                                state = "research_step_deferred" if self.advance is not None else "ledger_deferred"
+                                return state, blocker, result
                             return "invalid_evidence", blocker, result
                     if self.stopping.is_set():
                         return "interrupted", "stopped before launch", result
@@ -207,7 +227,8 @@ class Attempt:
                     self.started = wall()
                     self.spawn_mono = time.monotonic()
                     store.db.execute("UPDATE tasks SET started=? WHERE id=?", (self.started, self.name))
-                    store.event(self.name, "spawned", {**self.allocation, **({"gpu_sample": frame["id"]} if frame is not None else {})})
+                    store.event(self.name, "spawned", {**self.allocation, "attempt": attempt_id,
+                                                           **({"gpu_sample": frame["id"]} if frame is not None else {})})
             with self.lock:
                 self.child = child
             operation = "supervising the owned process"
@@ -280,6 +301,9 @@ class Attempt:
 
 
 def view(store, *, host=None, gpu_frame=None, attempts=None, chain=None, now=None, include_harness=False, complete_members=False):
+    from task_schedule import task_admission
+
+    admissions = store.setting("task_admissions") or {}
     rows, gates = store.tasks(), store.gates()
     project = Project(store) if store.setting(COLLAB_SCOPE) is not None else None
     metadata, protocols = (project.task_metadata(), project.protocols()) if project else ({}, {})
@@ -311,6 +335,9 @@ def view(store, *, host=None, gpu_frame=None, attempts=None, chain=None, now=Non
         awaiting = "available for a project Agent claim" if spec["kind"] == COLLAB_KIND else "awaiting task approval" if not row["approved"] else None
         reason = (blocked or awaiting or row["reason"] or
                   ("awaiting native/external handoff" if not spec["argv"] else "ready; start the scheduler")) if row["state"] == "queued" else row["reason"]
+        if spec["argv"] is not None:
+            extra["admission"] = task_admission({**row, "reason": reason}, admissions.get(name))
+            extra["digest"] = row["digest"]
         job_rows.append({"id": name, "title": spec["title"], "kind": spec["kind"], "parent": spec["parent"], "state": row["state"],
                          "approved": bool(row["approved"]), "deps": spec["deps"], "reason": reason,
                          "created": row["created"], "ready": row["ready"], "started": row["started"], "stopped": row["stopped"],
@@ -446,6 +473,10 @@ class Scheduler:
             atomic(self.marker, {"project": str(store.project), "pid": os.getpid(), "at": wall()}, durable=True)
             self.armed = True
         with store.tx():
+            from research_goals import Goals
+
+            if blocker := Goals(store).task_hold(name):
+                return blocker
             agent_slots = allocation["resources"].get("agent", 0)
             if agent_slots and store.agent_slots_in_use() + agent_slots > self.caps["limits"]["agent"]:
                 return "project Agent slots were reserved before dispatch"
@@ -530,6 +561,8 @@ class Scheduler:
             self.settled[name] = state
             if reason:
                 self.reasons[name] = reason
+            else:
+                self.reasons.pop(name, None)
             self.active.pop(name)
             if state == "uncertain":
                 self.stop.set()
@@ -557,128 +590,190 @@ class Scheduler:
                 todo.extend(d["task"] for d in rows[name]["spec"]["deps"])
         return selected
 
+    def _eligibility(self, row, rows, gates, goals, discovery):
+        from task_schedule import Blocker
+
+        name, spec = row["id"], row["spec"]
+        if spec["argv"] is not None and (hold := goals.task_hold(name)):
+            return Blocker("goal", hold)
+        if not row["approved"]:
+            return Blocker("approval", "awaiting task approval")
+        _, dependency = bindings(self.store, row, rows, gates, authorize=False)
+        if dependency:
+            for edge in spec["deps"]:
+                if dependency == gate_reason(self.store.project, rows[edge["task"]], edge, gates):
+                    return Blocker("dependency", dependency, task=edge["task"], require=edge["require"])
+            return Blocker("dependency", dependency)
+        if discovery is not None and (blocker := discovery.admission(row)[1]):
+            return Blocker("science", blocker)
+        if spec["argv"] is None:
+            return Blocker("handoff", "awaiting native/external handoff")
+        return None
+
+    def _workstation_priority(self, spec, allocation, ahead, capacity, used, supply, protect):
+        from task_schedule import Blocker, priority_conflicts
+
+        avoid = set()
+        for project, ticket, offers in ahead:
+            if offers is None:  # Older writers supplied no demand before their first admission pass.
+                return None, Blocker("priority", "higher-ranked workstation job is planning its reservation", wave=ticket)
+            local = supply if project == self.station.project else None
+            for offer in offers:
+                conflicts = tuple(priority_conflicts(spec["resources"], offer["resources"], capacity, used, local))
+                if not conflicts:
+                    devices = allocation["gpus"].keys() & set(offer["gpus"])
+                    if not devices:
+                        continue
+                    avoid.update(offer["gpus"])
+                    replacement, _ = supply.evaluate(spec, protect=protect, avoid=avoid)
+                    if replacement is not None:
+                        allocation = replacement
+                        continue
+                    conflicts = tuple(sorted(devices))
+                task = offer["task"]
+                return None, Blocker("priority", f"workstation resources reserved for higher-ranked task {task}", conflicts, task=task, wave=ticket)
+        return allocation, None
+
+
     def admit(self, rows, pool):
+        from research_goals import Goals
+        from task_schedule import Blocker, shared_io, wait_decision, workstation_wait
+        from workstation_queue import io_capacity
+
         tick = time.monotonic()
-        store = self.store
-        selected, gates = self.priority_scope(rows), store.gates()
-        profiles = measured_profiles(rows)
-        scores, chains, known = paths(rows, profiles)
         now = wall()
-        discovery = Discovery(store)
-        has_science = discovery.ready()
-        ready, reasons = [], {}
-        for name, row in rows.items():
-            if row["state"] != "queued" or self.station and name not in selected:
-                continue
-            spec = row["spec"]
-            if spec["kind"] == COLLAB_KIND:
-                continue
-            _, dependency = bindings(store, row, rows, gates)
-            science_blocker = discovery.admission(row)[1] if has_science else None
-            reason = ("awaiting task approval" if not row["approved"] else dependency or science_blocker or
-                      ("awaiting native/external handoff" if spec["argv"] is None else None) or
-                      ("outside selected native wake wave" if name not in selected else None))
-            if reason:
-                reasons[name] = (None, reason)
-                continue
-            ready.append({**row, "ready": row["ready"] or now})
-        ready.sort(key=lambda row: order(row, now, scores, chains, policy=self.policy))
-        active = [r["allocation"] for r in rows.values() if r["state"] in ("running", "external", "claimed") and r["allocation"]]
+        store = self.store
         foreign, ahead, fenced, present = self.station.competition() if self.station else ([], [], False, True)
         self.station_fenced = fenced
         if not present:
             self.stop.set()
-            return None, reasons
+            return None, {}
+        priorities = self.station.data["task_priorities"] if self.station else {}
+        selected, gates = self.priority_scope(rows), store.gates()
+        scores, chains, known = paths(rows, measured_profiles(rows))
+        goals = Goals(store)
+        discovery = Discovery(store)
+        if not discovery.ready():
+            discovery = None
+        ready, reasons, decisions = [], {}, {}
+        self.admission_decisions = decisions
+        previous = self.admission_before = store.setting("task_admissions") or {}
+        observation = {"at": now}
+
+        def defer(row, blocker, *, eligible=False, observed=observation):
+            name = row["id"]
+            ready_at = row["ready"] if eligible else None
+            reasons[name] = (ready_at, blocker.message)
+            decision = wait_decision(row, blocker, observed, previous=previous.get(name))
+            decision["ready"] = ready_at
+            decisions[name] = decision
+
+        for name, row in rows.items():
+            if row["state"] != "queued" or (self.station and name not in selected) or row["spec"]["kind"] == COLLAB_KIND:
+                continue
+            blocker = self._eligibility(row, rows, gates, goals, discovery)
+            if blocker is None and name not in selected:
+                blocker = Blocker("scope", "outside selected native wake wave")
+            if blocker:
+                defer(row, blocker)
+            else:
+                ready.append({**row, "ready": row["ready"] or now})
+        ready.sort(key=lambda row: order(row, now, scores, chains, policy=self.policy, priority=priorities.get(row["id"])))
+        active = [r["allocation"] for r in rows.values() if r["state"] in ("running", "external", "claimed") and r["allocation"]]
         foreign_gpus = {uuid for allocation in foreign for uuid in allocation["gpus"]}
         released = self.foreign_gpus - foreign_gpus
         self.foreign_gpus = foreign_gpus
         if released and any(row["spec"]["gpu"] and released.intersection(row["spec"]["gpu"]["devices"]) for row in ready):
             self.refresh_gpu(released)
-        gpus = admission_devices(self.gpu_frame, monotonic=tick)
+        frame = self.gpu_frame
+        gpu_observation = {"at": now, "gpu_sample": frame["id"] if frame else None,
+                           "gpu_state": "stale" if frame and gpu_age(frame, now=now, monotonic=tick) >= MAX_AGE_S else "unknown"}
+        gpus = admission_devices(frame, now=now, monotonic=tick)
         measured = {uuid for uuid, device in gpus.items() if all(a.spawn_mono is not None and a.spawn_mono < device["sample_started"]
                     for a, _ in self.active.values() if uuid in a.allocation["gpus"])}
-        # Keep the existing rank during the post-release query. Strict jobs still need environmental proof.
-        supply = Supply(self.caps, self.host, gpus, active, self.owner_pid, measured, foreign_gpus | self.gpu_refresh)
+        supply = Supply(self.caps, self.host, gpus, active, self.owner_pid, measured, foreign_gpus)
         machine_used = Counter()
-        for reservation in active + foreign:
-            machine_used.update(reservation["resources"])
-        machine_caps = {"cpu": self.host["cpu"], "ram_mib": self.host["ram_available_mib"]}
-        offers = []
-        owned = [attempt.allocation for attempt, _ in self.active.values()]
-        protect = None
-        started = 0
+        machine_caps = {"cpu": self.host["cpu"], "ram_mib": self.host["ram_available_mib"]} if self.station else {}
+        io_unavailable = False
+        if self.station and any(shared_io(key) for row in ready for key in row["spec"]["resources"]):
+            try:
+                machine_caps.update(io_capacity(self.station.root))
+            except (OSError, ValueError):
+                io_unavailable = True
+        if self.station:
+            for reservation in active + foreign:
+                machine_used.update(reservation["resources"])
+        attempts = {name: attempt for name, (attempt, _) in self.active.items()}
+        protect, offer = None, None
+        admitted = {}
+        ledger_busy = False
         for row in ready:
             spec, name = row["spec"], row["id"]
             if self.strict_gpu and spec["gpu"]:
                 spec = {**spec, "gpu": {**spec["gpu"], "strict": True, "shared": False}}
-            if self.stop.is_set() or (self.policy == "serial" and (self.active or started)):
-                reasons[name] = (row["ready"], "serial policy" if not self.stop.is_set() else "supervisor stopping")
+            if self.stop.is_set():
+                defer(row, Blocker("stopping", "supervisor stopping"), eligible=True)
                 continue
             if fenced:
-                reasons[name] = (row["ready"], "workstation process ownership needs reconciliation")
+                defer(row, Blocker("reconcile", "workstation process ownership needs reconciliation"), eligible=True)
                 continue
-            allocation, reason, internal = supply.choose(spec, protect=protect)
-            if self.station:
-                eligible_gpu = {uuid for uuid, _ in supply.options(spec, static=True)}
-                requested = spec["resources"]
-                if allocation or internal:
-                    offers.append({"task": name, "resources": requested, "gpus": sorted(eligible_gpu)})
-                if allocation:
-                    for key, available in machine_caps.items():
-                        units = requested.get(key, 0)
-                        if units and available is not None and units > max(0, available - machine_used[key]):
-                            reason = f"workstation {key}: {units} requested, {max(0, available - machine_used[key])} unreserved"
-                            allocation, internal = None, bool(machine_used[key])
-                            break
-                if allocation:
-                    for project, prior_offers in ahead:
-                        if prior_offers is None:
-                            allocation, reason = None, "higher-ranked workstation job is planning its reservation"
-                            break
-                        for prior_offer in prior_offers:
-                            free = {key: max(0, cap - machine_used[key]) for key, cap in machine_caps.items() if cap is not None}
-                            if project == self.station.project:
-                                free = {key: min(supply.free(key), free.get(key, self.caps["limits"][key])) for key in requested}
-                            conflict = any(units > max(0, free[key] - prior_offer["resources"].get(key, 0))
-                                           for key, units in requested.items() if key in free and prior_offer["resources"].get(key, 0))
-                            if conflict or allocation["gpus"].keys() & set(prior_offer["gpus"]):
-                                allocation = None
-                                reason = f"workstation resources reserved for higher-ranked task {prior_offer['task']}"
-                                break
-                        if allocation is None:
-                            break
-            if allocation:
+            if ledger_busy:
+                defer(row, Blocker("ledger_busy", "project ledger busy before admission"), eligible=True)
+                continue
+            if io_unavailable and (pools := tuple(key for key in spec["resources"] if shared_io(key))):
+                defer(row, Blocker("pool_configuration", "workstation I/O pool configuration is unreadable or invalid", pools), eligible=True)
+                continue
+            allocation, blocker = supply.evaluate(spec, protect=protect)
+            if allocation is not None:
+                blocker = workstation_wait(spec["resources"], machine_caps, machine_used)
+                if blocker:
+                    allocation = None
+            serial = self.policy == "serial" and (attempts or admitted)
+            if allocation is not None and serial:
+                defer(row, Blocker("serial", "serial policy"), eligible=True)
+                continue
+            candidate = None
+            if self.station and offer is None and not serial and (allocation is not None or blocker.internal):
+                if allocation is not None:
+                    candidate = {"task": name, "resources": spec["resources"], "gpus": sorted(allocation["gpus"])}
+                else:
+                    # Preserve rank on the pools that are busy now. Reconsider the full vector once they drain.
+                    candidate = {"task": name, "resources": {key: units for key, units in spec["resources"].items() if key in blocker.pools},
+                                 "gpus": [uuid for uuid in (spec["gpu"]["devices"] if spec["gpu"] else ()) if uuid in blocker.pools]}
+            if allocation is not None and ahead:
+                allocation, blocker = self._workstation_priority(spec, allocation, ahead, machine_caps, machine_used, supply, protect)
+            if allocation is not None:
                 try:
                     reason = self.claim(row, spec, allocation, pool, active)
                 except sqlite3.OperationalError as error:
                     if not sqlite_busy(error):
                         raise
                     self._note_busy("project admission", error)
-                    # Keep earlier committed reservations and stop admitting from this ledger for this pass.
-                    reasons[name] = (row["ready"], "project ledger busy before admission")
-                    break
+                    # Keep any earlier committed reservations, and do not attempt more from this ledger this pass.
+                    ledger_busy = True
+                    defer(row, Blocker("ledger_busy", "project ledger busy before admission"), eligible=True)
+                    continue
                 if reason is None:
                     supply.add(allocation)
                     active.append(allocation)
+                    admitted[name] = allocation
                     if self.station:
                         machine_used.update(allocation["resources"])
-                        owned.append(allocation)
-                        if offers and offers[-1]["task"] == name:
-                            offers.pop()
-                    started += 1
                     continue
-                if self.station and offers and offers[-1]["task"] == name:
-                    offers.pop()
-            reasons[name] = (row["ready"], reason)
-            if self.policy == "critical" and internal and protect is None:
-                resource, gpus = supply.protected(spec)
-                protect = (resource, gpus, name)
+                candidate = None
+                blocker = Blocker("reservation_changed", reason)
+            if candidate is not None:
+                offer = candidate
+            observed = observation
+            if spec["gpu"] and blocker.code != "capacity" and any(uuid in blocker.pools for uuid in spec["gpu"]["devices"]):
+                observed = gpu_observation if blocker.code == "gpu_telemetry" else {**gpu_observation, "gpu_state": "verified"}
+            defer(row, blocker, eligible=True, observed=observed)
+            if self.policy == "critical" and blocker.internal and protect is None:
+                protect = (*supply.protected(spec), name)
         if self.station:
-            if offers:
-                next_task = offers[0]["task"]
-            else:
-                next_task = next((row["id"] for row in ready if row["id"] in reasons), next(iter(reasons), None))
-            self.station.reserve(offers[:1], owned, next_task)
+            next_task = offer["task"] if offer else next((row["id"] for row in ready if row["id"] in reasons), next(iter(reasons), None))
+            self.station.reserve([offer] if offer else [], [a.allocation for a in attempts.values()] + list(admitted.values()), next_task,
+                                 rows=rows, attempts=attempts, decisions=decisions, admitted=admitted)
         candidates = [name for name in scores if name in selected]
         longest = max(candidates, key=lambda n: (scores[n], len(chains[n]), n), default=None)
         chain = {"tasks": chains[longest], "estimated_s": scores[longest] if known[longest] else None,
@@ -688,18 +783,37 @@ class Scheduler:
         return chain, reasons
 
     def _record_reasons(self, rows, reasons):
-        changes = [(name, ready_at, reason) for name, (ready_at, reason) in reasons.items()
-                   if rows[name]["reason"] != reason or rows[name]["ready"] != ready_at]
-        if not changes:
+        if not reasons:
             return
         store = self.store
+        decisions = self.admission_decisions
+        previous = self.admission_before
+        changes = []
+        for name, (ready_at, reason) in reasons.items():
+            if reason and name in self.targets:
+                self.reasons[name] = reason
+            row = rows[name]
+            if row["reason"] != reason or row["ready"] != ready_at or previous.get(name) != decisions[name]:
+                changes.append((name, ready_at, reason))
+        if not changes:
+            return
         with store.tx():
+            current = store.setting("task_admissions") or {}
+            dirty = False
             for name, ready_at, reason in changes:
+                if current.get(name) != previous.get(name):
+                    continue  # A newer decision can already belong to a different wave for this task.
                 row = rows[name]
                 changed = store.db.execute("UPDATE tasks SET ready=?,reason=? WHERE id=? AND state='queued' AND digest=? "
-                                           "AND ready IS ? AND reason IS ?", (ready_at, reason, name, row["digest"], row["ready"], row["reason"]))
-                if changed.rowcount and row["reason"] != reason:
-                    store.event(name, "blocked", {"reason": reason})
+                                           "AND approved=? AND ready IS ? AND reason IS ?",
+                                           (ready_at, reason, name, row["digest"], row["approved"], row["ready"], row["reason"]))
+                if changed.rowcount:
+                    current[name] = decisions[name]
+                    dirty = True
+                    if row["reason"] != reason:
+                        store.event(name, "blocked", {"reason": reason, "admission": decisions[name]})
+            if dirty:
+                store.set("task_admissions", current)
 
     def _note_busy(self, phase, error):
         counts = self.audit.setdefault("sqlite_contention", {})
@@ -720,11 +834,7 @@ class Scheduler:
 
     def run(self):
         store = self.store
-        if self.station is None:
-            require(not self.marker.exists(), "previous owner unconfirmed; verify its processes, then recover the recorded project")
         initial = store.tasks()
-        if self.station is None:
-            require(not any(r["state"] in ("running", "uncertain") for r in initial.values()), "project needs process reconciliation")
         if self.advance is not None:
             if self.selection is None:
                 with read_snapshot(store):
@@ -734,6 +844,9 @@ class Scheduler:
                 return {"state": "quiescent", "counts": dict(Counter(row["state"] for row in initial.values())),
                         "targets": {}, "states": {}, **self.audit}
             self.targets = [self.selection["task"]]
+        if self.station is None:
+            require(not self.marker.exists(), "previous owner unconfirmed; verify its processes, then recover the recorded project")
+            require(not any(r["state"] in ("running", "uncertain") for r in initial.values()), "project needs process reconciliation")
         runs = store.base / "runs"
         require(runs.resolve() == runs, "attempt directory is redirected")
         runs.mkdir(exist_ok=True)
@@ -794,7 +907,8 @@ class Scheduler:
                             if self.station and "uncertain" not in self.settled.values():
                                 phase = "publishing the live workstation view"
                                 rows = store.tasks()
-                                self.station.publish(rows, self.priority_scope(rows), attempts)
+                                self.station.publish(rows, attempts)
+                                selected = self.priority_scope(rows)
                             self.audit["view_s"] += time.monotonic() - tick
                             if self.active:
                                 quiet_since = time.monotonic()
@@ -829,8 +943,8 @@ class Scheduler:
             snapshot = retry_sqlite_busy("publishing the final project view", publish, store)
             if self.station:
                 rows = retry_sqlite_busy("reading the final task ledger", store.tasks)
-                retry_sqlite_busy("publishing the final workstation view", self.station.publish, rows,
-                                  self.priority_scope(rows), {}, settled=True, fenced=uncertain, outcome=status)
+                retry_sqlite_busy("publishing the final workstation view", self.station.publish, rows, {},
+                                  settled=True, fenced=uncertain, outcome=status)
             for _, lease in self.leases.values():
                 lease.__exit__(None, None, None)
         self.harness_wave = (snapshot, review_scope, start_seq, stop_seq) if status == "quiescent" else None
@@ -925,15 +1039,24 @@ def cli():
     priority = queue_commands.add_parser("priority")
     priority.add_argument("job")
     priority.add_argument("value", type=int)
+    priority.add_argument("--expected-rank", type=int)
+    withdraw = queue_commands.add_parser("withdraw")
+    withdraw.add_argument("job")
+    withdraw.add_argument("--expected-rank", type=int)
+    for control in (priority, withdraw):
+        control.add_argument("--task", type=ident, help="change only this pending task in the job")
+        control.add_argument("--expected-digest", help="require this task definition digest for task controls")
     sub.add_parser("todo", help="read the current project ledger and full participant roster")
     sub.add_parser("collaborate", help="invoke the normal project tool bridge over stdin")
     goal = sub.add_parser("goal", help="view or update the project's shared research goals")
-    goal.add_argument("operation", choices=("view", "create", "patch", "candidate", "note", "score", "reveal"))
+    goal.add_argument("operation", choices=("view", "create", "patch", "link", "complete", "candidate", "note", "score", "reveal"))
     goal.add_argument("specification", nargs="?", type=Path, help="JSON request (defaults to stdin)")
     behavior = sub.add_parser("behavior", help="inspect or manage the project's research behavior policy")
     behavior.add_argument("operation", choices=("view", "observe", "auto", "override", "pause", "accept", "reject", "dismiss"))
     behavior.add_argument("specification", nargs="?", type=Path, help="JSON request (defaults to stdin)")
-    sub.add_parser("knowledge-enroll").add_argument("id", type=ident)
+    knowledge_enroll = sub.add_parser("knowledge-enroll")
+    knowledge_enroll.add_argument("id", type=ident)
+    knowledge_enroll.add_argument("--initialize", action="store_true", help="explicitly create a new knowledge catalog")
     for name in ("knowledge-publish", "knowledge-search", "knowledge-open", "knowledge-link", "knowledge-bind"):
         sub.add_parser(name).add_argument("specification", type=Path)
     knowledge_withdraw = sub.add_parser("knowledge-withdraw")
@@ -995,11 +1118,18 @@ def main(argv=None):
             print(json_text(result))
             return 0
         if args.cmd == "queue":
-            if args.queue_cmd == "move":
+            if args.queue_cmd in ("priority", "withdraw") and (args.task is not None or args.expected_digest is not None):
+                require(args.task is not None and args.expected_digest is not None and args.expected_rank is None,
+                        "task controls require --task and --expected-digest without --expected-rank")
+                output = change_task_queue(args.job, args.task, args.expected_digest,
+                                           priority=args.value if args.queue_cmd == "priority" else None)
+            elif args.queue_cmd == "move":
                 output = change_queue(args.job, move=args.position, expected=args.expected_rank)
             elif args.queue_cmd == "priority":
                 require(-100 <= args.value <= 100, "priority must be -100..100")
-                output = change_queue(args.job, priority=args.value)
+                output = change_queue(args.job, priority=args.value, expected=args.expected_rank)
+            elif args.queue_cmd == "withdraw":
+                output = change_queue(args.job, move="withdraw", expected=args.expected_rank)
             else:
                 output = queue_status()
             print(json_text(output))
@@ -1019,6 +1149,9 @@ def main(argv=None):
                 operator_data = json.loads(raw_operator or b"{}")
             if operator_read and not (args.project / ".ru-tasks" / "state.sqlite").is_file():
                 if args.cmd == "goal":
+                    keys(operator_data, "id after revision detail share", "goal view")
+                    require(type(operator_data.get("share", False)) is bool, "goal share must be Boolean")
+                    require(not operator_data.get("share"), "share requires the current goal revision")
                     empty = {"goals": []}
                 else:
                     keys(operator_data, "session question focus brief context", "behavior view")
@@ -1043,7 +1176,7 @@ def main(argv=None):
                     keys(data, "", "join")
                     create = lead
                 else:
-                    native_request, native_plan, initial, phases = todo_create_args(data)
+                    native_request, native_plan, initial, phases, source, expected = todo_create_args(data)
                     create = lead and native_plan is None
         with Store(args.project, create=create, read_only=args.cmd == "todo" or collaboration_read or operator_read) as store:
             if args.cmd in ("goal", "behavior"):
@@ -1088,8 +1221,10 @@ def main(argv=None):
                 if advance is not None:
                     with read_snapshot(store):
                         scheduler.selection = select_step(store, advance)
-                    if scheduler.selection["state"] == "selected":
-                        scheduler.targets = [scheduler.selection["task"]]
+                    if scheduler.selection["state"] != "selected":
+                        print(json_text(scheduler.run()))
+                        return 0
+                    scheduler.targets = [scheduler.selection["task"]]
                 scope = {name for name in scheduler.priority_scope(rows) if rows[name]["spec"]["argv"] is not None and rows[name]["state"] not in FINISHED}
                 owner = clean_label(os.environ.get("OMP_RU_WAVE_OWNER")) or None
                 with Workstation.join(store, scheduler.targets, scope, priority, scheduler.native, owner, atomic) as station, ExitStack() as handlers:
@@ -1104,8 +1239,6 @@ def main(argv=None):
                     output = scheduler.run()
                     if scheduler.harness_wave is not None:
                         settle_wave(store, *scheduler.harness_wave)
-                    if scheduler.selection is not None and scheduler.selection["state"] != "selected":
-                        station.publish(rows, set(), {}, settled=True, outcome="quiescent")
                     output["workstation_job"] = station.ticket
                 print(json_text(output))
                 return int(output["state"] != "quiescent" or any(s != "succeeded" for s in output["states"].values())
@@ -1115,7 +1248,7 @@ def main(argv=None):
                 if args.cmd == "knowledge-enroll":
                     with store.tx():
                         Project(store, setup=True)
-                    output = knowledge.enroll(args.id)
+                    output = knowledge.enroll(args.id, initialize=args.initialize)
                 elif args.cmd == "knowledge-withdraw":
                     output = knowledge.withdraw(args.id, args.version, args.reason)
                     store.signal_network()
@@ -1135,6 +1268,11 @@ def main(argv=None):
                 print(json_text(output))
                 return 0
             if args.cmd == "collaborate":
+                if action == "goal":
+                    from research_goals import read_goal
+
+                    print(json_text(read_goal(store, request["origin"], data)))
+                    return 0
                 if action == "behavior_startup":
                     from research_behavior import Behavior
 
@@ -1151,15 +1289,15 @@ def main(argv=None):
                     require(project.ready, "join the project first")
                     actor, main_agent = project.participant(request["origin"], join=action in ("join", "todo_create"))
                     if action == "todo_create":
-                        result = project.todo_create(actor, native_request, native_plan, initial, phases)
+                        result = project.todo_create(actor, native_request, native_plan, initial, phases, source, expected)
                     elif action == "todo_board":
                         keys(data, "", "todo board")
-                        result = view(store, complete_members=True)
-                    elif action == "goal" or action in ("goal_patch", "goal_candidate", "goal_note", "goal_score"):
+                        result = project.todo_board(actor, view(store, complete_members=True))
+                    elif action in ("goal_create", "goal_patch", "goal_focus", "goal_link", "goal_complete",
+                                    "goal_candidate", "goal_note", "goal_score"):
                         from research_goals import Goals
 
-                        goals = Goals(store)
-                        result = goals.view(data, compact=True) if action == "goal" else goals.change(actor, False, action, data)
+                        result = Goals(store).change(actor, False, action, data)
                     elif action in ("behavior", "behavior_observe", "behavior_respond"):
                         from research_behavior import Behavior
 
@@ -1175,7 +1313,8 @@ def main(argv=None):
                             result = behavior.change(actor, False, data["action"], {k: v for k, v in data.items() if k != "action"}, origin=origin)
                     else:
                         result = project.execute(actor, main_agent, action, data, origin=request["origin"])
-                if not collaboration_read and not action.startswith(("goal_", "behavior_")):
+                if not collaboration_read and (not action.startswith(("goal_", "behavior_")) or
+                                               action == "goal_link" and "assignment" in result):
                     degraded = store.event_signal_failed
                     try:
                         publish(store)

@@ -18,7 +18,9 @@ RU-SKB 将跨项目发布的知识保存在安装根的 `knowledge.sqlite` 中�
 
 ## 操作示例
 
-从已登记任务账本的来源和接收项目分别运行 `tasks knowledge-enroll <项目别名>`，使用同一安装根。`knowledge-enroll` 确立项目身份。发布者确认精确文本、来源和受众后，从来源项目运行 `tasks knowledge-publish release.json`。以下文件中的 `observations@1` 是来源项目已发布的本地证据。`expected` 指知识库内该条目的当前最高版本。
+来源和接收项目使用同一安装根。首次创建知识库时使用 `tasks knowledge-enroll <项目别名> --initialize`。库已存在时使用 `tasks knowledge-enroll <项目别名>`。升级后可用旧别名重跑一次登记，把现有知识库身份固定到项目账本。若已绑定的库丢失，请恢复备份。
+
+发布者确认精确文本、来源和受众后，从来源项目运行 `tasks knowledge-publish release.json`。以下文件中的 `observations@1` 是来源项目已发布的本地证据。`expected` 指知识库内该条目的当前最高版本。
 
 ```json
 {
@@ -48,6 +50,8 @@ RU-SKB 将跨项目发布的知识保存在安装根的 `knowledge.sqlite` 中�
 | 修订或撤回 | 更新 `expected` 后发布新版本，或 `tasks knowledge-withdraw <id> <version> <reason>`。撤回写入下一版本号的记录。用新版本显式更新本地引用并另登记受影响任务。 |
 
 发布方可提供 `application`，字段为主题 `topics`、必需条件 `requires`、排除条件 `excludes` 和可选的 `design`。设计冻结 `intervention`、正负 `controls`、`outcomes` 和按竞争假设 ID 索引的 `predictions`。问题用 `knowledgeScope:{topics,facts}` 登记当前声明的适用范围，`discovery` 自动返回候选定位、未确认条件和排除命中。精确打开并核实事实后，先本地链接，再将 `design` 引用绑定到未审批任务。撤回会影响当前实验验收和解释集合。
+
+检索和发现视图分别报告知识库的可用性、项目登记及可见匹配。已登记且有可用目录时，正常零命中仍报告目录就绪。`discovery` 的知识状态与实验可见性独立。已绑定的来源无法核实时，受影响的实验显示当前派发或验收阻塞。
 
 `rc.7` 的公开方法转用通过 [开发对照程序](studies/core-mechanisms/transfer_study.py) 记录两个暴露的实际模型提案和派发操作。新任务使用独立采集，先核验指定受众、来源方法代次和适用条件。实际使用的任务在审批前绑定知识。撤回后验证绑定任务失去来源支持、未绑定对照仍可重核。知识效果按首个实际操作和独立结果衡量。
 

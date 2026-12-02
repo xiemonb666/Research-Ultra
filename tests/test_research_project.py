@@ -27,6 +27,8 @@ from tasks import Scheduler, external, view
 
 class ProjectContract(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(os.environ, {key: "" for key in (KNOWLEDGE_ENV, "OMP_RU_NETWORK_DB",
+                                                                      "OMP_RU_ASSETS_DB", "OMP_RU_ASSETS_NETWORK")}))
         temporary = tempfile.TemporaryDirectory(prefix="ru-project-")
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
@@ -142,6 +144,35 @@ class ProjectContract(unittest.TestCase):
         with Store(self.project, read_only=True) as store:
             self.assertEqual(tuple(store.db.iterdump()), ledger_before)
 
+    def test_authenticated_todo_uses_only_current_acceptance_criterion_and_evidence(self):
+        source = self.project / "todo-proof.txt"
+        source.write_text("193 mm\n", encoding="utf-8")
+        refs = [["todo-proof", 1]]
+        with Store(self.project) as store, store.tx():
+            Project(store).evidence.publish({"id": "todo-proof", "expected": 0, "subject": "independent control",
+                "acquisition": "test measurement", "category": "observation", "unit": "mm",
+                "path": source.name, "sha256": sha256(source), "lines": [1, 1]})
+        self.op(0, "define", tasks=[{"id": "proof", "work": "Measure the reference", "evidence": refs,
+                                     "spec": {"acceptance": "older criterion"}}])
+        self.op(0, "revise", task="proof", expected=1, changes={"spec": {"acceptance": "current criterion"}}, reason="Update review")
+        self.assertNotIn("todo", next(item for item in self.todo()["tasks"] if item["id"] == "proof"))
+
+        def plan_item():
+            with Store(self.project, read_only=True) as store:
+                project = Project(store)
+                snapshot = project.todo_board(self.members[1], view(store, complete_members=True))
+                self.assertEqual(snapshot["collaboration"]["actor"], self.members[1])
+                return next(item for item in snapshot["tasks"] if item["id"] == "proof")
+
+        current = plan_item()
+        self.assertEqual(current["revision"], 2)
+        self.assertEqual(current["todo"], {"criterion": "current criterion", "evidence": refs, "role": "project agent"})
+        with Store(self.project) as store, store.tx():
+            Project(store).evidence.withdraw("todo-proof", 1, "an obsolete acquisition")
+        invalid = plan_item()
+        self.assertEqual((invalid["revision"], invalid["blocked"], invalid["todo"]["evidence"]),
+                         (2, "evidence retired: todo-proof@1", None))
+
     def test_default_team_uses_one_todo_before_process_registration(self):
         fresh = self.root / "fresh"
         fresh.mkdir()
@@ -246,6 +277,70 @@ class ProjectContract(unittest.TestCase):
                 [group] = self.op(0, "board", task=task["parent"])["tasks"]
                 self.assertEqual((task["work"], group["parent"], group["state"]), (phases[0]["items"][0], parent, "group"))
 
+    def test_native_todo_checks_the_real_phase_scope_and_exact_revision(self):
+        self.origins.append({"session": "other", "root": "other", "native": "Main", "role": "main", "depth": 0})
+        receiver = self.op(3, "join")["actor"]
+        original = self.op(0, "todo_create", request="native-root", initial=True,
+                           phases=[{"name": "Delegated phase", "items": ["Record the first control"]}])
+        plan, first = original["plan"], original["tasks"][0]
+        phase = self.op(0, "board", task=first)["tasks"][0]["parent"]
+        self.op(0, "assign", task=phase, expected=1, fence=0, to=receiver)
+        self.op(0, "revise", task=plan, expected=1, reason="Name the plan", changes={"title": "Exact plan"})
+        request = {"request": "another-control", "plan": plan, "expected": 2,
+                   "phases": [{"name": "Delegated phase", "items": ["Record the second control"]}]}
+        with Store(self.project, read_only=True) as store:
+            before = tuple(store.db.iterdump())
+        for actor in (0, 1):
+            with self.assertRaisesRegex(TaskError, "outside your Todo scope"):
+                self.op(actor, "todo_create", **request)
+        with self.assertRaisesRegex(TaskError, "outside your Todo scope"):
+            self.op(3, "todo_create", **{**request, "phases": [*request["phases"], {"name": "Foreign sibling", "items": ["Do not create"]}]})
+        with self.assertRaisesRegex(TaskError, "revision changed"):
+            self.op(3, "todo_create", **{**request, "expected": 1})
+        with Store(self.project, read_only=True) as store:
+            self.assertEqual(tuple(store.db.iterdump()), before)
+        appended = self.op(3, "todo_create", **request)["tasks"][0]
+        self.assertEqual(self.op(3, "board", task=appended)["tasks"][0]["parent"], phase)
+
+        with self.assertRaisesRegex(TaskError, "outside your Todo scope"):
+            self.op(0, "todo_order", task=appended, expected=1, position=1)
+        with self.assertRaisesRegex(TaskError, "revision changed"):
+            self.op(3, "todo_order", task=appended, expected=2, position=1)
+        self.assertEqual(self.op(3, "todo_order", task=appended, expected=1, position=1),
+                         {"task": appended, "revision": 1, "position": 1})
+        projected = {item["id"]: item for item in self.todo()["tasks"]}
+        self.assertEqual(projected[appended]["position"], 1)
+        self.assertNotIn("position", projected[first])
+        self.assertEqual(projected[appended]["revision"], 1)
+        [order] = [event for event in self.op(3, "board", task=appended)["tasks"][0]["history"] if event["name"] == "research_task_ordered"]
+        self.assertEqual(order["data"], {"actor": receiver, "revision": 1, "position": 1})
+
+    def test_private_todo_publication_binds_source_and_does_not_inherit_acceptance(self):
+        plan = self.op(0, "todo_create", request="publish-target", initial=True, phases=[])["plan"]
+        source = {"session": "root", "entry": "private-branch-entry",
+                  "origin": {"kind": "legacy", "session": "root", "entry": "omp-legacy-entry"}}
+        request = {"request": "publish-private", "plan": plan, "expected": 1, "source": source,
+                   "phases": [{"name": "Verification", "items": ["Record duplicate legacy work", "Record duplicate legacy work"]}]}
+        with self.assertRaisesRegex(TaskError, "source belongs to another session"):
+            self.op(1, "todo_create", **request)
+        result = self.op(0, "todo_create", **request)
+        self.assertEqual((result["plan"], len(set(result["tasks"]))), (plan, 2))
+        with Store(self.project, read_only=True) as store:
+            before = tuple(store.db.iterdump())
+        self.assertEqual(self.op(0, "todo_create", **request), result)
+        with self.assertRaisesRegex(TaskError, "binds different content"):
+            self.op(0, "todo_create", **{**request, "source": {**source, "entry": "another-snapshot"}})
+        with Store(self.project, read_only=True) as store:
+            self.assertEqual(tuple(store.db.iterdump()), before)
+        for task in result["tasks"]:
+            [work] = self.op(0, "board", task=task, revision=1)["tasks"]
+            self.assertEqual((work["selected_revision"]["todo_source"], work["state"], work.get("review")),
+                             (source, "queued", None))
+        leaf = result["tasks"][0]
+        self.op(0, "finish", **self.op(0, "claim", task=leaf, expected=1), result="Rechecked imported work")
+        self.assertEqual(self.op(0, "deliverable", task=leaf),
+                         {"result": "Rechecked imported work", "independently_accepted": False})
+
     def test_native_todo_bridge_bootstraps_and_joins_only_approved_family(self):
         fresh = self.root / "fresh-todo"
         fresh.mkdir()
@@ -264,6 +359,10 @@ class ProjectContract(unittest.TestCase):
         self.assertFalse((fresh / ".ru-tasks").exists())
         created = call(main, "main", ["Gather observations"])
         self.assertIn("parent has not joined", call(nested, "early-nested", ["Child work"], expected=2))
+        auth_read = subprocess.run(driver, input=json_text({"origin": peer, "action": "todo_board", "data": {}}),
+                                   capture_output=True, encoding="utf-8", timeout=8)
+        self.assertEqual((auth_read.returncode, auth_read.stdout), (2, ""))
+        self.assertIn("join the project first", auth_read.stderr)
         self.assertIn("outside the collaboration role", call({**peer, "role": "research-falsifier"}, "blind", ["Denied"], expected=2))
         appended = call(peer, "peer", ["Check a counterexample"])
         self.assertEqual(appended["plan"], created["plan"])
@@ -365,7 +464,7 @@ class ProjectContract(unittest.TestCase):
         self.assertTrue(summary["work_truncated"])
         self.assertEqual(summary["work_locator"], {"task": "rank"})
         self.assertNotIn("spec", summary)
-        with self.assertRaisesRegex(TaskError, "only the creator"):
+        with self.assertRaisesRegex(TaskError, "outside your Todo scope"):
             self.op(2, "revise", task="rank", expected=1, reason="Unauthorized", changes={"title": "Other"})
         barrier = Barrier(2)
 
@@ -894,7 +993,7 @@ class ProjectContract(unittest.TestCase):
         grade("legacy", 1, ("invariant", "domain"))
         with patch.dict(os.environ, {KNOWLEDGE_ENV: str(self.root / "legacy.sqlite")}), Store(self.project) as source:
             bank = Knowledge(source)
-            bank.enroll("legacy-donor")
+            bank.enroll("legacy-donor", initialize=True)
             with self.assertRaisesRegex(TaskError, "qualified probe dependencies"):
                 bank.publish({"id": "old-method", "expected": 0, "kind": "method", "title": "Legacy composition",
                     "statement": "Binary arithmetic", "conditions": "Exact integer sums", "falsifier": "Recompute from source",
@@ -982,9 +1081,8 @@ class ProjectContract(unittest.TestCase):
         self.assertEqual(self.op(0, "harness_inspect", episode="manual")["transfer"], "matching_operation_without_transfer")
         recipient = self.root / "recipient"
         (recipient / "fresh").mkdir(parents=True)
-        with patch.dict(os.environ, {KNOWLEDGE_ENV: str(self.root / "methods.sqlite")}):
+        with patch.dict(os.environ, {KNOWLEDGE_ENV: str(self.root / "legacy.sqlite")}):
             with Store(self.project) as donor:
-                Knowledge(donor).enroll("reviewed-source")
                 specs = [row["spec"] for name, row in donor.tasks().items() if name.removeprefix("fresh-") in definitions]
             for name in {path for spec in specs for path in spec["inputs"]}:
                 shutil.copyfile(self.project / name, recipient / name)
@@ -1081,7 +1179,7 @@ class ProjectContract(unittest.TestCase):
                     bank_evidence.publish({"id": "support", "expected": 0, "category": "negative", "subject": "block diagnostic",
                         "acquisition": "distinct-source", "unit": "group", "path": raw.name, "sha256": sha256(raw), "lines": [1, 1]})
                 bank = Knowledge(source)
-                bank.enroll("diagnostics")
+                bank.enroll("diagnostics", initialize=True)
             with Store(self.project) as receiver:
                 Knowledge(receiver).enroll("algebra")
             self.op(0, "science_question", **question)
@@ -1171,7 +1269,7 @@ class ProjectContract(unittest.TestCase):
                 with Store(path, create=True) as store:
                     with store.tx():
                         Project(store, setup=True)
-                    Knowledge(store).enroll(name)
+                    Knowledge(store).enroll(name, initialize=name == "source")
             source = donor / "private-note.txt"
             source.write_text("PUBLISHER PRIVATE MARKER\n", encoding="ascii")
             with Store(donor) as store:
@@ -1357,7 +1455,7 @@ class ProjectContract(unittest.TestCase):
     def test_accepted_paired_null_is_not_a_positive_shared_finding(self):
         with patch.dict(os.environ, {KNOWLEDGE_ENV: str(self.root / "knowledge.sqlite")}):
             with Store(self.project) as store:
-                Knowledge(store).enroll("source")
+                Knowledge(store).enroll("source", initialize=True)
             self.op(0, "define", tasks=[{"id": "pair", "work": "compare fresh paired controls"}])
             self.op(0, "science_question", id="paired", question="Does the change improve results?", scope="two deterministic pairs",
                     hypotheses=[{"id": "gain", "mechanism": "larger score", "conditions": "matched rows", "falsifier": "no gain"},
@@ -1463,6 +1561,13 @@ class ProjectContract(unittest.TestCase):
             return subprocess.run([sys.executable, "-B", str(TOOLS / "tasks.py"), "--project", str(self.project), "collaborate"],
                 input=json_text({"origin": self.origins[1], "action": action, "data": data}),
                 capture_output=True, encoding="utf-8", timeout=8)
+
+        plan = collaborate("todo_board")
+        self.assertEqual(plan.returncode, 0, plan.stderr)
+        ids = {item["id"] for item in json.loads(plan.stdout)["tasks"]}
+        self.assertTrue({"measure", "reused"}.isdisjoint(ids), ids)
+        self.assertNotIn(sealed_ref[0], plan.stdout)
+        self.assertTrue({"measure", "reused"} <= {item["id"] for item in self.todo()["tasks"]})
 
         def assert_public():
             reply = collaborate("packet", evidence=[public_ref], bytes=4096)
@@ -1570,7 +1675,7 @@ class ProjectContract(unittest.TestCase):
         assert_public()
         with patch.dict(os.environ, {KNOWLEDGE_ENV: str(self.root / "sealed-bank.sqlite")}), Store(self.project) as source_store:
             bank = Knowledge(source_store)
-            bank.enroll("sealed-fixture")
+            bank.enroll("sealed-fixture", initialize=True)
             with self.assertRaisesRegex(TaskError, "sealed evaluation materials"):
                 bank.publish({"id": "alias", "expected": 0, "kind": "evidence", "title": "Duplicated fixture",
                     "statement": "Exact integers", "conditions": "Frozen input", "falsifier": "Read fixture", "audience": ["sealed-fixture"],

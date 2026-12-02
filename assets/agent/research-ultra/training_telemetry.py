@@ -101,7 +101,11 @@ def transformers_callback(*, metrics):
             by_split = {}
             for key, split, name, unit in configured:
                 if number(value := logs.get(key)):
-                    by_split.setdefault(split, {})[name] = (value, unit)
+                    observed = by_split.setdefault(split, {})
+                    if (name in observed and observed[name][1] != unit) or len(observed) >= METRIC_LIMIT:
+                        self.observe(state, split=split, metrics=observed)
+                        observed.clear()
+                    observed[name] = (value, unit)
             for split, observed in by_split.items():
                 self.observe(state, split=split, metrics=observed)
 

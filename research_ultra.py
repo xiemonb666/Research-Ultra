@@ -75,6 +75,7 @@ PUBLIC_EXTRAS += ("RPG-RKG.zh-CN.md", "tests/test_research_assets.py", "tests/te
                   "tests/verify_research_assets.py", "tests/verify_research_assets_live.py", "tests/measure_research_assets.py")
 PUBLIC_EXTRAS += ("tests/test_experiment_modes.py", "tests/test_research_goals.py", "tests/test_research_behavior.py")
 PUBLIC_EXTRAS += ("tests/test_control_center_training.ts", "tests/test_research_assets_policy.ts", "tests/test_behavior_runtime.ts")
+PUBLIC_EXTRAS += ("tests/verify_goal_continuation.py",)
 
 
 class ReleaseError(Exception):
@@ -530,7 +531,7 @@ def service_preflight(root, runtime, ident, project, scopes, *, prepare):
 
 
 def invocation(root, state, args, clm_manifest=None, *, carry_plan=None, control_center=True, project_tools=True,
-               context_offload=False, knowledge=True, network=True, observatory=True, snapshot=None):
+               context_offload=False, knowledge=True, network=True, observatory=True, snapshot=None, cwd=None):
     ident = state["active"]
     if ident is None:
         raise ReleaseError("No active release; run install first")
@@ -547,13 +548,16 @@ def invocation(root, state, args, clm_manifest=None, *, carry_plan=None, control
     for key in ("OMP_RU_TASK_DRIVER", "OMP_RU_TASK_PYTHON", "OMP_RU_NATIVE_JOB", "OMP_RU_WAVE_OWNER", "OMP_RU_PROJECT_ROOT",
                 "OMP_RU_PROJECT_CWD", "OMP_RU_CENTER_ROOT", "OMP_RU_CONTEXT_OFFLOAD", "OMP_RU_NETWORK_DB", "OMP_RU_NETWORK_STATUS",
                 "OMP_RU_IMPACT_DB", "OMP_RU_ASSETS_DB", "OMP_RU_ASSETS_NETWORK", "OMP_RU_KNOWLEDGE_DB", "OMP_RU_HEALTH_LOG",
-                "OMP_RU_SERVICE_HEALTH", "OMP_RU_GUIDE_ROOT", "OMP_RU_GUIDES"):
+                "OMP_RU_SERVICE_HEALTH", "OMP_RU_GUIDE_ROOT", "OMP_RU_GUIDES", "OMP_RU_EXCLUSIVE_TODO",
+                "OMP_RU_NATIVE_OMP", "OMP_RU_SESSION_TOKEN", "OMP_RU_CONTINUATION_RUN", "OMP_RU_TODO_ONLY"):
         env.pop(key, None)
     assets = base / "assets" / "agent" / "research-ultra"
     center = "research-ultra/control_center.ts"
     native_extensions_only = any(a in {"--no-tools", "--no-extensions", "--trusted-extension", "-p", "--print", "--mode"}
                                  or a.startswith(("--trusted-extension=", "--mode=")) for a in args)
-    cwd = Path.cwd().resolve()
+    cwd = (cwd if cwd is not None else Path.cwd()).resolve(strict=True)
+    if not cwd.is_dir():
+        raise ReleaseError("Launch directory must be a directory")
     project = project_root(cwd) if not native_extensions_only else cwd
     inventory = metadata["assets"]
     if not native_extensions_only:
@@ -577,7 +581,10 @@ def invocation(root, state, args, clm_manifest=None, *, carry_plan=None, control
                 print(f"Research Ultra: unavailable local services: {', '.join(unavailable)}. Check doctor before dependent work.", file=sys.stderr)
     else:
         services = {}
-    if control_center and not native_extensions_only and center in inventory:
+    todo_enabled = project_tools and RUNNER + "ru_todo.yml" in inventory
+    if (control_center or todo_enabled) and not native_extensions_only and center in inventory:
+        if not control_center:
+            env["OMP_RU_TODO_ONLY"] = "1"
         env["OMP_RU_RELEASE"] = ident
         env["OMP_RU_CENTER_ROOT"] = str(project)
         call += ["-e", str(assets / "control_center.ts"), "--ru-shared-todo-dock"]
@@ -586,6 +593,8 @@ def invocation(root, state, args, clm_manifest=None, *, carry_plan=None, control
             env.update(OMP_RU_TASK_PYTHON=sys.executable, OMP_RU_TASK_DRIVER=str(assets / "tasks.py"))
     cooperation = "research-ultra/research_collaboration.ts"
     if project_tools and not native_extensions_only and cooperation in inventory:
+        if RUNNER + "ru_todo.yml" in inventory:
+            env["OMP_RU_EXCLUSIVE_TODO"] = "1"
         if knowledge and (assets / "research_knowledge.py").is_file():
             env["OMP_RU_KNOWLEDGE_DB"] = str(regular(root, "knowledge.sqlite"))
         call += ["-e", str(base / "assets" / "agent" / cooperation)]
@@ -594,6 +603,7 @@ def invocation(root, state, args, clm_manifest=None, *, carry_plan=None, control
         if network and services:
             if services["network"] == "ready":
                 env["OMP_RU_NETWORK_DB"] = str(root / "collaboration.sqlite")
+                env["OMP_RU_NATIVE_OMP"] = str(Path(call[0]).resolve())
             else:
                 env["OMP_RU_NETWORK_STATUS"] = "unavailable"
             # Keep the authority selection even if degraded. Governed operations fail closed.
@@ -640,6 +650,9 @@ def invocation(root, state, args, clm_manifest=None, *, carry_plan=None, control
             raise ReleaseError("The active release does not provide explicit evidence carry")
         env["OMP_RESEARCH_CARRY_PLAN"] = str(carry_plan.resolve())
         call += ["-e", str(base / AGENT_PREFIX / candidate)]
+    if "OMP_RU_EXCLUSIVE_TODO" in env:
+        end = args.index("--") if "--" in args else len(args)
+        args = [*args[:end], "--config", str(assets / "ru_todo.yml"), *args[end:]]
     return [*call, *args], env
 
 
@@ -688,6 +701,7 @@ def main(argv=None):
         sub.add_parser(name)
     sub.add_parser("status").add_argument("--paths", action="store_true", help="show verified active launcher and Skill paths")
     launch = sub.add_parser("launch")
+    launch.add_argument("--project", type=Path, help="start in this project directory, including when launched from elsewhere")
     launch.add_argument("--clm-manifest", type=Path)
     launch.add_argument("--carry-plan", type=Path, help="enable /research-carry with an evaluator-authorized plan")
     launch.add_argument("--no-control-center", action="store_true", help="launch without the native research dashboard")
@@ -828,11 +842,12 @@ def main(argv=None):
                 selected = state["active"]
                 if args.action == "launch":
                     forwarded = args.omp_args[1:] if args.omp_args[:1] == ["--"] else args.omp_args
+                    cwd = args.project.expanduser().resolve(strict=True) if args.project is not None else None
                     call, env = invocation(root, state, forwarded, args.clm_manifest, carry_plan=args.carry_plan,
                                            control_center=not args.no_control_center, project_tools=not args.no_project_tools,
                                            context_offload=args.context_offload, knowledge=not args.no_knowledge,
-                                           network=not args.no_network, observatory=args.observatory)
-                    return subprocess.call(call, env=env)
+                                           network=not args.no_network, observatory=args.observatory, cwd=cwd)
+                    return subprocess.call(call, env=env, cwd=cwd)
                 result = doctor(root, state)
         print(json.dumps(result, ensure_ascii=True))
         return 2 if result.get("ok") is False else 0
