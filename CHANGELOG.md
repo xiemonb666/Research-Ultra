@@ -1,5 +1,9 @@
 # Research Ultra releases
 
+## 0.4.0-rc.11.6
+
+- Update the GitHub and installed README with the current research workflow, download instructions, and large-project verification through rc.11.5.
+
 ## 0.4.0-rc.11.5
 
 - Apply the shared Todo's sealed-research exclusions before paginating the task index. Page entries and cursors contain only visible task IDs.

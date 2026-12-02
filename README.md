@@ -6,33 +6,33 @@
 
 Research teams, shared work, and verifiable results in native OMP.
 
-[![Release](https://img.shields.io/github/v/release/xiemonb666/Research-Ultra?label=Release)](https://github.com/xiemonb666/Research-Ultra/releases/latest)
+[![Preview 0.4.0-rc.11.6](https://img.shields.io/badge/Preview-0.4.0--rc.11.6-blue)](https://github.com/xiemonb666/Research-Ultra/releases/tag/v0.4.0-rc.11.6)
 [![OMP 19.2.0](https://img.shields.io/badge/OMP-19.2.0-2563eb)](https://github.com/can1357/oh-my-pi/releases/tag/v19.2.0)
 [![License MIT](https://img.shields.io/badge/License-MIT-blue)](LICENSE)
 
-[下载发行版](https://github.com/xiemonb666/Research-Ultra/releases/latest) · [快速开始](#快速开始) · [操作手册](MANUAL.zh-CN.md) · [发行验证](RELEASE-VALIDATION.zh-CN.md#v034)
+[下载当前预发行版](https://github.com/xiemonb666/Research-Ultra/releases/tag/v0.4.0-rc.11.6) · [快速开始](#快速开始) · [Agent 操作索引](MANUAL.zh-CN.md#agent-操作索引) · [发行核验](RELEASE-VALIDATION.zh-CN.md#040-rc115-大型项目与封存索引)
 
 </div>
 
 > 找 LVCN 的 Agent 帮我复核这个对照，请它把复算结果和证据版本发回来。
 
-在一个项目里说出另一个项目的名字，Agent 就可以定位对方的 OMP 会话、申请缺少的权限并投递问题。回复、后续委托和独立验收都能沿记录回查。Research Ultra 将这些操作接入原生 OMP 的会话、Todo、子 Agent 和作业。 [跨项目协作手册](COLLABORATION-IMPACT.zh-CN.md)
+Research Ultra 把版本化科研目标、共享 Todo、本机作业和跨项目协作接入原生 OMP。Agent 按当前目标的判据组织证据和实验，并在授权范围内回查接收方的回复、交付与独立验收。 [跨项目协作手册](COLLABORATION-IMPACT.zh-CN.md)
 
 ![Windows 原生 OMP 控制中心的协作网络页，显示已授权的跨项目消息和收件会话](assets/docs/control-center-network.png)
 
 <sub>Windows ConPTY 回环中的协作网络页面，使用公开统计样例。</sub>
 
-## 核心能力
+## 0.4.0 研究工作流
 
 | 能力 | 在一次研究里怎么用 |
 | --- | --- |
-| **按项目名联系 Agent** | 输入项目名或唯一简称，Agent 自行查找会话并申请所需权限。消息、回复和委托可在会话重开后回查。 [协作网络](COLLABORATION-IMPACT.zh-CN.md) |
-| **共享 Todo 与作业** | 输入框上方的任务树显示当前负责人、依赖、修订和验收。Agent 按任务 ID 认领，获准的 CPU／GPU 作业沿同一账本派发和回收。 [任务编排](TASKS.zh-CN.md) |
-| **版本化证据与独立验收** | 让协作者推导机制，让挑战者找反例。用确切证据版本约束实验，核对运行收据、产物和独立评审，证据撤回后重新核验下游。 [科学发现](SCIENTIFIC-DISCOVERY.zh-CN.md) |
-| **科研影响观测** | 回查一条消息或工具结果怎样进入任务，再追到独立验收与配对对照。影响等级 E1–E4 分别记录行为、下游采用、独立验收和签名对照。 [贡献观测](COLLABORATION-IMPACT.zh-CN.md#贡献记录) |
-| **有来源的知识复用** | 通过 RU-SKB 将获权的知识版本及其适用条件绑定到本地任务。恢复长程任务时可按版本取回原件和待完成的义务。 [RU-SKB](RU-SKB.zh-CN.md) |
-| **科研原则与知识图谱** | 控制中心按 `9` 查看 RPG 原则治理，按 `0` 查看 RKG 知识与关系，按 `z` 进入管理工作台。 [RPG 与 RKG 手册](RPG-RKG.zh-CN.md) |
-| **科研目标、实验策略与训练进度** | 在 `/research goal` 按策略查看开发分数、候选、卡点和证据。在 Queue 和 Work 查看当前作业尝试的进度、loss、NLL 和准确率。 [控制中心](CONTROL-CENTER.zh-CN.md#目标治理和训练) |
+| **版本化目标与实验** | Agent 为可独立验收的结果登记目标，绑定确切的目标修订和 Todo 版本。实验按 Exploration、Investigation、Confirmation 冻结设计。批准后的新判据用于后续派发，在途尝试仍绑定原修订。 [科学设计](SCIENTIFIC-DISCOVERY.zh-CN.md#实验策略) |
+| **共享 Todo** | 在输入框上方查看当前计划、负责人和验收。按我的任务、本会话或整个计划筛选，按子树分工。私有清单可显式发布并保留来源。账本、共享 Todo 和控制中心已解除 512 项限制。Agent 用 `board {scope:"ids"}` 分页查找当前计划之外的任务，索引沿用封存过滤。 [共享 Todo](CONTROL-CENTER.zh-CN.md#正常对话中的共享-todo) · [任务索引](MANUAL.zh-CN.md#找回共享任务) |
+| **本机 CPU／GPU 队列** | 主 Agent 派发已批准的实验。按任务查看依赖和资源阻塞，调整待派发任务优先级或撤回。Queue 和 Work 读取同一尝试的训练步数、指标和样本时间。 [本机队列](TASKS.zh-CN.md#本机队列) · [训练遥测](TASKS.zh-CN.md#动态指标与数据通道) |
+| **会话接续与独立验收** | 通过检查点恢复待完成的工作，按版本回取现行证据。原始执行包含一次有界续步授权时，符合条件的只读追问可触发该次续步。收据、产物和独立评审可分别回查。 [科学契约与操作](SCIENTIFIC-DISCOVERY.zh-CN.md#操作入口) · [恢复指南](MANUAL.zh-CN.md#3-长任务记忆缓存与恢复) |
+| **跨项目协作** | 按项目名联系 Agent。经目标端授权可新建会话或恢复确切分支。委托绑定来源任务修订、执行叶任务和资源上限，获权的来源计划可回查接收方验收。 [协作网络](COLLABORATION-IMPACT.zh-CN.md#协作和科研依赖) |
+| **科研治理与知识复用** | 用 RPG 核对当前生效原则，用 RKG 查看知识版本与来源关系。RU-SKB 将获权的知识版本及其适用条件绑定到本地任务。 [RPG 与 RKG](RPG-RKG.zh-CN.md) · [RU-SKB](RU-SKB.zh-CN.md) |
+| **科研影响与运行健康** | 按消息、任务与独立验收回查实际贡献。控制中心展示观测覆盖和运行状态，区分 E1–E4 的不同证据要求。 [贡献记录](COLLABORATION-IMPACT.zh-CN.md#贡献记录) |
 
 ## 快速开始
 
@@ -40,12 +40,10 @@ Research teams, shared work, and verifiable results in native OMP.
 
 ### 下载、校验和安装
 
-从所选发行的 Assets 下载 ZIP 和对应的 `.sha256` 文件，放在同一目录。下面用 `0.3.4` 演示。 [发行列表](https://github.com/xiemonb666/Research-Ultra/releases)
-
-包含 Skill 资源修复的工程预发行见 [v0.4.0-rc.9-resources.2](https://github.com/xiemonb666/Research-Ultra/releases/tag/v0.4.0-rc.9-resources.2)。研究工作流的验收和采用判据见[发行验证](RELEASE-VALIDATION.zh-CN.md#040-rc9-工作流重构)。
+从当前预发行版的 Assets 下载 ZIP 和对应的 `.sha256` 到同一目录。下面使用 `0.4.0-rc.11.6`。 [下载预发行版](https://github.com/xiemonb666/Research-Ultra/releases/tag/v0.4.0-rc.11.6) · [发行历史](https://github.com/xiemonb666/Research-Ultra/releases)
 
 ```powershell
-$releaseId = '0.3.4' # 改为下载的发行 ID
+$releaseId = '0.4.0-rc.11.6'
 $bundleDir = "Research-Ultra-$releaseId"
 $zip = "$bundleDir.zip"
 $expected = (Get-Content -LiteralPath "$zip.sha256" -Raw).Trim().Split(' ')[0]
@@ -62,16 +60,15 @@ python -B $ru doctor
 
 ### 从你的科研项目启动
 
-使用默认 Pixel 路由时，通过自己的凭据管理方式为终端提供 `PIXEL_API_KEY`。然后切到可信的项目目录启动。
+使用默认 Pixel 路由时，通过自己的凭据管理方式为终端提供 `PIXEL_API_KEY`。启动时可显式绑定可信的科研项目目录。
 
 ```powershell
-Set-Location 'C:\path\to\your-project'
-python -B $ru launch
+python -B $ru launch --project 'C:\path\to\your-project'
 ```
 
 按 `Alt+X` 或输入 `/research` 打开控制中心，按 `Esc` 回到草稿。在控制中心按 `v` 切换简体中文和 English。
 
-主 Agent 与子 Agent 可通过原生 `read` 打开 `skill://research-ultra`，再选取对应模块手册。
+主 Agent 与子 Agent 可用原生 `read` 打开 `skill://research-ultra`，按当前角色查找已安装的操作说明和工具入口。 [Agent 操作索引](MANUAL.zh-CN.md#agent-操作索引)
 
 ## 控制中心
 
@@ -80,17 +77,18 @@ python -B $ru launch
 | `/research network` | 已授权会话、原始消息、精确回复和跨项目委托 |
 | `/research impact` | 科研影响、观测覆盖和证据链。按 `/` 可按模块、项目或证据等级筛选 |
 | `/research work` | 共享 Todo、任务履历、本机作业和资源占用 |
+| `/research queue` | 跨会话本机队列、所选任务的派发状态、资源阻塞和训练指标 |
 | `/research goal` | 共享目标、开发集差距、候选进度及已发布确证，按 `z` 管理 |
 | `/research governance` | 当前科研模式、行为证据和可审阅的建议，按 `z` 管理 |
 | `/research timeline` | 按任务、会话、工具或事件定位原始记录 |
 
-跨项目协作使用同一工作站、同一 OS 用户下的安装根。目标项目需有可联系的 OMP 主会话。权限不足时，接收端弹窗列出申请范围，按 `Y` 或 `N` 决定。弹窗显示满 30 秒未选择时默认同意。通过 `launch --no-network` 可关闭本次会话的协作网络。 [权限与撤回](COLLABORATION-IMPACT.zh-CN.md#启用与授权)
+跨项目协作使用同一工作站、同一 OS 用户下的安装根。接收端弹窗列出申请范围，按 `Y` 或 Enter 同意，按 `N` 或 Esc 拒绝。无人操作时请求保持待审。`launch --no-network` 可关闭本次会话的协作网络。 [权限与撤回](COLLABORATION-IMPACT.zh-CN.md#启用与授权)
 
 ## 发布与验证
 
 新版从可信 Release 解压后执行 `install` 和 `doctor`。`python -B $ru status` 核对当前安装，`python -B $ru rollback` 切回上一个版本快照。 [升级与回滚](MANUAL.zh-CN.md)
 
-Windows 原生双终端验证覆盖项目名定位、弹窗同意和拒绝、精确投递、回复、续接和回滚。科研影响各等级以对应的原始记录、评审或配对收据为依据。 [验证命令与结果](RELEASE-VALIDATION.zh-CN.md#v034) · [更新记录](CHANGELOG.md)
+Windows 原生 OMP 19.2.0 的隔离核验覆盖目标修订、作业接续、共享 Todo 与跨项目委托。大型计划验收显示并导出 513 项任务，从分页索引读回当前计划之外的任务，并用签名封存夹具核对索引的可见范围。 [发行核验](RELEASE-VALIDATION.zh-CN.md#040-rc115-大型项目与封存索引) · [更新记录](CHANGELOG.md)
 
 ## 文档与贡献
 
