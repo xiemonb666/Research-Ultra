@@ -21,7 +21,7 @@ from research_knowledge import Knowledge
 from harness_trials import Trials
 from research_project import Project
 from scientific_discovery import AXES, REVIEW_NAMESPACE, Discovery, paired_evidence
-from task_protocol import KNOWLEDGE_ENV, MAX_TASKS, Store, TaskError, attest, fingerprint, json_text, sha256
+from task_protocol import KNOWLEDGE_ENV, Store, TaskError, attest, fingerprint, json_text, sha256
 from tasks import Scheduler, external, view
 
 
@@ -80,9 +80,9 @@ class ProjectContract(unittest.TestCase):
         before = next(row for row in self.todo()["tasks"] if row["id"] == "proof")
         self.assertEqual((before["owner"], before["owner_root"]), (self.members[1], "root"))
         self.op(1, "transfer", **claim, to=other)
+        large = self.op(0, "todo_create", request="large-plan", initial=True,
+                        phases=[{"name": "Verification", "items": [f"Verify case {i}" for i in range(513)]}])
         with Store(self.project) as store:
-            missing = MAX_TASKS - len(store.tasks())
-            store.submit(self.plan(*({"id": f"job-{i}"} for i in range(missing))))
             with store.tx():
                 project = Project(store)
                 recent = []
@@ -96,7 +96,26 @@ class ProjectContract(unittest.TestCase):
         snapshot = self.todo()
         self.assertEqual(snapshot["schema"], 1)
         tasks = {row["id"]: row for row in snapshot["tasks"]}
-        self.assertEqual(len(tasks), MAX_TASKS)
+        final = large["tasks"][-1]
+        self.assertEqual(tasks[final]["title"], "Verify case 512")
+        self.assertEqual(set(tasks), {"existing", "outline", "recorded", "proof", "replica", large["plan"],
+                                     tasks[final]["parent"], *large["tasks"]})
+        overview = self.op(1, "board")
+        self.assertTrue(overview["limited"])
+        self.assertNotIn(final, [item["id"] for item in overview["tasks"]])
+        inventory, after = [], None
+        while True:
+            page = self.op(1, "board", scope="ids", **({"after": after} if after else {}))
+            inventory.extend(page["tasks"])
+            cursor = page["next_after"]
+            if cursor is None:
+                break
+            self.assertGreater(cursor, after or "")
+            after = cursor
+        self.assertEqual([item["id"] for item in inventory], sorted(tasks))
+        [match] = [item for item in inventory if item["title"] == "Verify case 512"]
+        self.assertEqual(match["parent"], tasks[final]["parent"])
+        self.assertEqual(self.op(1, "board", task=match["id"])["tasks"][0]["work"], "Verify case 512")
         self.assertEqual(tasks["outline"]["phase"], "理论")
         proof = tasks["proof"]
         self.assertEqual(proof, {**before, "owner": other, "owner_root": "other"})
@@ -193,6 +212,7 @@ class ProjectContract(unittest.TestCase):
         assignment = "  Derive the Δ-rank bound.\nKeep  both controls.  "
         call(main, "define", tasks=[{"id": "derive", "work": assignment}])
         self.assertIn("join the project first", call(peer, "board", expected=2, task="derive"))
+        self.assertIn("join the project first", call(peer, "board", expected=2, scope="ids"))
         challenge = call(peer, "join")
         self.assertEqual(challenge["tasks"][0]["work"], assignment)
         self.assertEqual(call(peer, "board", task="derive")["tasks"][0]["work"], assignment)
@@ -306,14 +326,19 @@ class ProjectContract(unittest.TestCase):
             self.op(0, "todo_order", task=appended, expected=1, position=1)
         with self.assertRaisesRegex(TaskError, "revision changed"):
             self.op(3, "todo_order", task=appended, expected=2, position=1)
-        self.assertEqual(self.op(3, "todo_order", task=appended, expected=1, position=1),
-                         {"task": appended, "revision": 1, "position": 1})
+        with Store(self.project) as store, store.tx():
+            store.db.execute("""CREATE TABLE ru_todo_order(task TEXT PRIMARY KEY REFERENCES ru_assignments(task),
+                position INTEGER NOT NULL CHECK(position BETWEEN 1 AND 512)) WITHOUT ROWID""")
+            store.db.execute("INSERT INTO ru_todo_order VALUES(?,?)", (phase, 2))
+        self.assertEqual(self.op(3, "todo_order", task=appended, expected=1, position=1025),
+                         {"task": appended, "revision": 1, "position": 1025})
         projected = {item["id"]: item for item in self.todo()["tasks"]}
-        self.assertEqual(projected[appended]["position"], 1)
+        self.assertEqual(projected[appended]["position"], 1025)
+        self.assertEqual(projected[phase]["position"], 2)
         self.assertNotIn("position", projected[first])
         self.assertEqual(projected[appended]["revision"], 1)
         [order] = [event for event in self.op(3, "board", task=appended)["tasks"][0]["history"] if event["name"] == "research_task_ordered"]
-        self.assertEqual(order["data"], {"actor": receiver, "revision": 1, "position": 1})
+        self.assertEqual(order["data"], {"actor": receiver, "revision": 1, "position": 1025})
 
     def test_private_todo_publication_binds_source_and_does_not_inherit_acceptance(self):
         plan = self.op(0, "todo_create", request="publish-target", initial=True, phases=[])["plan"]

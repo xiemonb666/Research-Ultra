@@ -6,7 +6,7 @@ import sqlite3
 from contextlib import contextmanager
 
 from task_protocol import (
-    COLLAB_KIND, COLLAB_SCOPE, MAX_TASKS, TaskError, artifact_inventory, bindings, bounded_int, clean_label,
+    COLLAB_KIND, COLLAB_SCOPE, TaskError, artifact_inventory, bindings, bounded_int, clean_label,
     checkout_digest, fingerprint, gate_reason, ident, input_error, json_text, keys, normalize, receipt_seal, require, topology, wall,
 )
 from harness_trials import Trials
@@ -182,8 +182,7 @@ def todo_create_args(args):
                         re.fullmatch(r"[a-f0-9]{64}", digest), "invalid Todo file source")
         require(not plan or expected is not None, "supply the expected revision of the publication destination")
     phases = args.get("phases")
-    require(isinstance(phases, list) and len(phases) < MAX_TASKS and (initial or phases), "invalid Todo phases")
-    remaining = MAX_TASKS - 1 - len(phases)
+    require(isinstance(phases, list) and (initial or phases), "invalid Todo phases")
     phase_names, labels = set(), set()
     for phase in phases:
         keys(phase, "name items", "Todo phase")
@@ -193,8 +192,6 @@ def todo_create_args(args):
         phase_names.add(name)
         items = phase.get("items")
         require(isinstance(items, list) and (initial or items), "invalid or empty Todo phase items")
-        require(len(items) <= remaining, "Todo plan exceeds the project task limit")
-        remaining -= len(items)
         for item in items:
             text(item, WORK_LIMIT, "original work")
             if source is None:
@@ -542,13 +539,26 @@ class Project:
             event["data"] = json.loads(event["data"])
         return events[:32], events[31]["seq"] if len(events) > 32 else None
 
+    def board_index(self, args):
+        keys(args, "scope after", "board task index")
+        after = ident(args["after"]) if "after" in args else ""
+        limit = 64
+        tasks = [dict(row) for row in self.db.execute("""SELECT id,json_extract(spec,'$.title') AS title,
+            json_extract(spec,'$.parent') AS parent FROM tasks WHERE id>? ORDER BY id LIMIT ?""", (after, limit + 1))]
+        next_after = None
+        if len(tasks) > limit:
+            tasks.pop()
+            next_after = tasks[-1]["id"]
+        return {"tasks": tasks, "next_after": next_after}
+
     def board(self, actor, task=None, *, revision=None, before=2**53 - 1):
         snapshot = self.snapshot(actor)
         snapshot["actor"] = actor
         rows, gates = self.store.tasks(), self.store.gates()
         metadata, protocols = self.task_metadata(), self.protocols()
         if task is not None:
-            require(task in rows, "unknown task")
+            require(task in rows, 'unknown task in this project. Call research_lookup with {"operation":"board","data":{"scope":"ids"}}. '
+                    "Pass next_after as data.after to continue. Use the matching tasks[].id in data.task.")
             names = [task]
         else:
             order = {"claimed": 0, "running": 0, "external": 0, "queued": 1, "group": 1}
@@ -590,7 +600,8 @@ class Project:
                                                      else json.loads(archived[0]))
                     if revision is not None:
                         historical = self.revision_row(name, revision) if revision != item["revision"] else None
-                        require(revision == item["revision"] or historical is not None, "unknown task revision")
+                        require(revision == item["revision"] or historical is not None,
+                                "unknown task revision. Call research_lookup board with only data.task to see the current revision and history.")
                         item["selected_revision"] = {"revision": revision, **(json.loads(historical["body"]) if historical else document)}
                         after = self.revision_row(name, revision + 1)
                         if after and after["prior_outcome"]:
@@ -863,17 +874,24 @@ class Project:
         require("position" in args, "supply a sibling position or null for automatic order")
         position = args["position"]
         if position is not None:
-            position = bounded_int(position, 1, MAX_TASKS, "Todo position")
+            position = bounded_int(position, 1, 2**53 - 1, "Todo position")
         rows, scopes = self.store.tasks(), self.todo_scopes()
         require(self.assignment(name) is not None and self.todo_access(actor, name, rows, scopes, manage=True), "outside your Todo scope")
         require(expected == self.revision(name), "task revision changed")
         require(rows[name]["state"] in ("queued", "group"), "only unclaimed Todo work can be reordered")
         require(not self.protected_thread(name, rows), "protected research cannot be reordered through Todo")
-        if not self.has_table("ru_todo_order"):
-            if position is None:
-                return {"task": name, "revision": expected, "position": None}
-            self.db.execute(f"""CREATE TABLE ru_todo_order(task TEXT PRIMARY KEY REFERENCES ru_assignments(task),
-                position INTEGER NOT NULL CHECK(position BETWEEN 1 AND {MAX_TASKS})) WITHOUT ROWID""")
+        table = self.db.execute("SELECT sql FROM sqlite_schema WHERE type='table' AND name='ru_todo_order'").fetchone()
+        if table is None and position is None:
+            return {"task": name, "revision": expected, "position": None}
+        legacy = table is not None and position is not None and position > 512 and "BETWEEN 1 AND 512" in table[0]
+        if legacy:
+            self.db.execute("ALTER TABLE ru_todo_order RENAME TO ru_todo_order_legacy")
+        if table is None or legacy:
+            self.db.execute("""CREATE TABLE ru_todo_order(task TEXT PRIMARY KEY REFERENCES ru_assignments(task),
+                position INTEGER NOT NULL CHECK(position > 0)) WITHOUT ROWID""")
+        if legacy:
+            self.db.execute("INSERT INTO ru_todo_order SELECT task,position FROM ru_todo_order_legacy")
+            self.db.execute("DROP TABLE ru_todo_order_legacy")
         previous = self.db.execute("SELECT position FROM ru_todo_order WHERE task=?", (name,)).fetchone()
         if position != (previous[0] if previous else None):
             if position is None:
@@ -1265,6 +1283,8 @@ class Project:
             keys(args, "", action)
             return self.board(actor)
         if action == "board":
+            if args.get("scope") == "ids":
+                return self.board_index(args)
             keys(args, "task revision before", action)
             task = ident(args["task"]) if "task" in args else None
             require(task is not None or not args, "select a task to read revision history")

@@ -19,7 +19,6 @@ from run import RUNTIME_ENV, RUN_ID, RunError, local_file, sha256, verify_receip
 SCHEMA = 1
 STATE_DIR = ".ru-tasks"
 EVENT_SIGNAL = "events.signal"
-MAX_TASKS = 512
 KEY = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,39}\Z")
 DIGEST = re.compile(r"[a-f0-9]{64}\Z")
 ATTESTATIONS = ("acceptance", "decision", "evidence", "authorization")
@@ -142,7 +141,7 @@ def manifest(raw):
         }
     require(len(normalized) == len(gpus), "duplicate GPU UUID")
     spec = raw.get("tasks")
-    require(isinstance(spec, list) and 0 < len(spec) <= MAX_TASKS, "expected a non-empty tasks list")
+    require(isinstance(spec, list) and spec, "expected a non-empty tasks list")
     return {"limits": limits, "gpus": normalized}, spec
 
 
@@ -458,7 +457,6 @@ class Store:
             name = spec["id"]
             require(name not in specs or spec == specs[name], f"{name} already identifies different work; choose a new ID")
             specs[name] = spec
-        require(len(specs) <= MAX_TASKS, "project ledger exceeds 512 task versions")
         topology(specs, groups={name for name, row in current.items() if row["state"] == "group"})
         if hold is None and caps is not None:
             slots = caps["limits"].get("agent")
@@ -561,8 +559,7 @@ def bindings(store, row, rows, gates, *, verify=False, check_evidence=True, auth
 
     def check(item):
         name = item["id"]
-        if name in visited:
-            return visited[name]
+        visited[name] = None
         if evidence and (error := evidence.task_error(name, verify=verify)):
             return None, error, False
         local = (store.db.execute("SELECT revision,request FROM ru_network_tasks WHERE task=?", (name,)).fetchone()
@@ -586,9 +583,15 @@ def bindings(store, row, rows, gates, *, verify=False, check_evidence=True, auth
                 checks[key] = gate_reason(store.project, target, dep, gates, verify=verify)
             if checks[key]:
                 return None, checks[key], False
-            prior, error, upstream = check(target)
-            if error or prior != target["result"]["bindings"]:
-                return None, error or f"dependency lineage changed: {target['id']}", False
+            target_name = target["id"]
+            if target_name not in visited:
+                yield target
+            prior_binding = visited[target_name]
+            if prior_binding is None:
+                return None, "dependency cycle in project ledger", False
+            prior, upstream = prior_binding
+            if prior != target["result"]["bindings"]:
+                return None, f"dependency lineage changed: {target_name}", False
             inherited |= upstream
             mark = gates.get(key[:2])
             value[json_text(key)] = fingerprint([target["digest"], target["result"], mark])
@@ -604,10 +607,22 @@ def bindings(store, row, rows, gates, *, verify=False, check_evidence=True, auth
             if error or stamp is None:
                 return None, error or "cross-session dependency is unavailable", True
             value["network"] = stamp
-        visited[name] = (value, None, local is not None or inherited)
-        return visited[name]
+        upstream = local is not None or inherited
+        visited[name] = value, upstream
+        return value, None, upstream
 
-    result, error, upstream = check(row)
+    # Drive the depth-first check without tying a valid DAG's depth to Python's call stack.
+    stack = [check(row)]
+    while stack:
+        try:
+            target = next(stack[-1])
+        except StopIteration as completed:
+            result, error, upstream = completed.value
+            if error:
+                break
+            stack.pop()
+        else:
+            stack.append(check(target))
     if authorize and not error and upstream and not store.read_only and store.db.in_transaction and "network" in result:
         store.db.execute("INSERT OR IGNORE INTO ru_network_permits SELECT task FROM ru_network_tasks WHERE task=?", (row["id"],))
     if authorize and not error and check_evidence and store.shared_tasks and store.knowledge_handle is not None:

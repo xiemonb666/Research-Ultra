@@ -20,7 +20,7 @@ export function parseBranchPlan(data: unknown): BranchPlan | undefined {
 	if (root !== undefined && (typeof root !== "string" || !SHARED_TASK_ID.test(root))) return;
 	if (checkout !== undefined && (typeof checkout !== "string" || !/^[a-f0-9]{64}$/u.test(checkout))) return;
 	if (focus !== undefined && focus !== "mine" && focus !== "session" && focus !== "whole") return;
-	if (!Array.isArray(placements) || placements.length > 512) return;
+	if (!Array.isArray(placements)) return;
 	const ids = new Set<string>();
 	for (const row of placements) {
 		if (!row || typeof row.task !== "string" || !SHARED_TASK_ID.test(row.task) ||

@@ -428,6 +428,7 @@ export default function projectTools(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: TOOL, label: "Shared research Todo and team", approval: "write", loadMode: "essential", strict: false,
 		description: [
+			"Read skill://research-ultra for the capability and guide index. It links the model-facing operation map in MANUAL.zh-CN.md.",
 			"Use join for a shared project. Define work with data.tasks:[{id,work,...}] (1–12). work is the full assignment even when spec.goal is present. parent groups work; deps:[{task,require}] and evidence:[[id,version]] set gates separately. group:true creates a nonclaimable group.",
 			"claim {task,expected?,reserve?,carry?} returns a fence. finish {task,fence,result} records delivery. assign {task,expected,fence,to}; revise {task,expected,changes,reason,fence?}; park saves a checkpoint and releases a slot.",
 			"Run approved tasks via run {targets} as project main. science_experiment freezes its mode and optional goal:{id,revision,candidate?}; use candidate for an accuracy goal. advance selects one approved step inside the focused goal; its science data accepts question, mode?, goal?:{id,revision}, and remaining. Read skill://research-ultra/SCIENTIFIC-DISCOVERY.zh-CN.md.",
@@ -455,10 +456,13 @@ export default function projectTools(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "research_lookup", label: "Research project lookup", approval: "read", loadMode: "essential", strict: false,
 		description: [
-			"board {task?,revision?} reads project work and dependencies. board {scope:'plan'} reads the current Todo selection. goal {id?,after?,revision?,detail?} reads statuses, current focus and linked work; use detail:true for evidence and candidates. goal {id,revision,share:true} returns only a current goal's shareable title and criterion.",
+			'For an unknown task or an incomplete overview (limited:true), call {"operation":"board","data":{"scope":"ids"}}. It lists IDs, titles and parents across the joined project. Pass next_after as data.after with scope:"ids" until null. Use the matching tasks[].id in {"operation":"board","data":{"task":"exact-id"}}.',
+			"board {} gives a bounded overview. board {scope:'plan'} reads only the selected shared Todo. board {task,revision} opens an exact shared revision. Use before with history_before to read older events for that task.",
+			"goal {id?,after?,revision?,detail?} reads statuses, current focus and linked work. Use detail:true for evidence and candidates. goal {id,revision,share:true} returns only a current goal's shareable title and criterion.",
 			"behavior {question?,focus?} reads the current scoped mode and evidence-backed recommendations.",
 			"inbox {task?,mode:'summary'?,replyTo?}, inbox {message:id} or {notice:id} opens addressed mail. wait {task,kind?,replyTo?,after?,seconds?} waits for committed IDs.",
 			"deliverable {task} reads the result and review. packet {evidence:[[id,version]],task?,reserve:tokens} opens authorized evidence. restore {task,reserve?,carry?} reloads a checkpoint.",
+			"Read skill://research-ultra for the operation map and guides for the rest of Research Ultra.",
 		].join(" ") + (knowledge ? " Search released cross-project knowledge with knowledge_search {query, kind?}; open an exact revision with knowledge_open {id, version, reserve}. Read skill://research-ultra/RU-SKB.zh-CN.md." : ""),
 		parameters: pi.zod.object({ operation: pi.zod.enum(knowledge ? [...READ, "knowledge_search", "knowledge_open"] as const : READ),
 			data: pi.zod.record(pi.zod.string(), pi.zod.unknown()).optional() }),

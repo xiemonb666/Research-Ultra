@@ -25,7 +25,7 @@ from gpu_telemetry import admission_devices, collect_gpu, new_frame
 from harness_operations import KEY as HARNESS_KEY
 from task_events import Events
 from task_schedule import GPU_BENCHMARK, GPU_LOAD, GPU_RESERVED, GPU_STALE, GPU_TELEMETRY, Supply, gpu_blocker
-from task_protocol import EVENT_SIGNAL, Store, TaskError, sha256
+from task_protocol import EVENT_SIGNAL, Store, TaskError, bindings, fingerprint, json_text, sha256
 from tasks import Attempt, Scheduler, atomic, external, publish
 from training_telemetry import TrainingRecorder
 
@@ -293,6 +293,40 @@ class Workflow(unittest.TestCase):
         self.assertEqual(self.call("run", "--until", "b")["states"], {"a": "succeeded", "b": "succeeded"})
         self.assertEqual((self.project / "b.out").read_text(), "[]")
         self.assertIn("different work", self.record({**b, "priority": 7}, code=2))
+
+    def test_large_plan_and_cross_batch_dependency(self):
+        tasks = [{"id": f"stage-{i:03d}"} for i in range(512)]
+        tasks.append(self.task("stage-512", "env", deps=[{"task": "stage-000", "require": "execution"}]))
+        self.assertEqual(self.record(*tasks), {"registered": [task["id"] for task in tasks]})
+
+        followup = self.task("followup", "env",
+                             deps=[{"task": "stage-512", "require": "artifact", "path": "stage-512.out"}])
+        self.assertEqual(self.record(followup), {"registered": ["followup"]})
+        self.assertIn("undeclared artifact", self.record(
+            {"id": "uncommitted"},
+            {"id": "invalid", "deps": [{"task": "stage-512", "require": "artifact", "path": "missing.out"}]}, code=2))
+
+        expected = {task["id"]: task.get("deps", []) for task in [*tasks, followup]}
+        rows = self.call("status")["tasks"]
+        self.assertEqual(len(rows), len(expected))
+        self.assertEqual({row["id"]: row["deps"] for row in rows}, expected)
+
+    def test_deep_completed_chain_keeps_lineage_checks(self):
+        declarations = [{"id": "step-0"}, *(
+            {"id": f"step-{i}", "deps": [{"task": f"step-{i - 1}", "require": "execution"}]}
+            for i in range(1, 1101))]
+        with Store(self.project, create=True) as store:
+            store.submit({"schema": 1, "limits": self.caps, "tasks": declarations})
+            rows = store.tasks()
+            stamp = {}
+            for i in range(1100):
+                row = rows[f"step-{i}"]
+                row.update(state="succeeded", result={"bindings": stamp})
+                stamp = {json_text((row["id"], "execution", None)): fingerprint([row["digest"], row["result"], None])}
+            leaf = rows["step-1100"]
+            self.assertEqual(bindings(store, leaf, rows, {}), (stamp, None))
+            rows["step-0"]["result"]["usage"] = {"adjusted": True}
+            self.assertEqual(bindings(store, leaf, rows, {}), (None, "dependency lineage changed: step-1"))
 
     def test_external_evidence_and_checkpoint_failure_are_distinct(self):
         peer = {"id": "peer", "kind": "literature-review", "resources": {"agent": 1}, "artifacts": ["citations.txt"]}

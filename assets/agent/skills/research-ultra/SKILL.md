@@ -1,26 +1,17 @@
 ---
 name: research-ultra
-description: Run evidence-first AI research in OMP: blind mechanism and falsification, preregister and reproduce experiments, retain durable evidence, and resume a long-running project without relying on chat memory.
+description: Use Research Ultra (RU) in OMP for shared Todo and project board lookup, missing task recovery, Agent collaboration, approved workflows, scientific goals, evidence, knowledge, governance, observability, and session recovery.
 ---
 
 # Research Ultra
 
-## Installed guides
+## Find the operation
 
-Use `read` on the matching URI from the main Agent or a child. Select the guide for the current task.
+Open `skill://research-ultra/MANUAL.zh-CN.md` with `read` and find **Agent 操作索引**. It maps RU capabilities to native tools, authorized release workflows, and the exact installed guides. Follow the schema available to your role in the bound project. Hand main-only actions to the project's main Agent and operator decisions to the operator.
 
-| Topic | Guide |
-| --- | --- |
-| Installation, toolchain and rollback | `skill://research-ultra/README.md` |
-| Shared Todo, evidence and recovery | `skill://research-ultra/MANUAL.zh-CN.md` |
-| Scheduler, experiment receipts and training progress | `skill://research-ultra/TASKS.zh-CN.md` · `skill://research-ultra/GPU-TELEMETRY.zh-CN.md` |
-| Publishing or linking RU-SKB knowledge | `skill://research-ultra/RU-SKB.zh-CN.md` |
-| Principles, governance and the knowledge graph | `skill://research-ultra/RPG-RKG.zh-CN.md` |
-| Scientific questions, controls and experiments | `skill://research-ultra/SCIENTIFIC-DISCOVERY.zh-CN.md` |
-| Network permissions, communication and impact | `skill://research-ultra/COLLABORATION-IMPACT.zh-CN.md` |
-| Control Center, Advisor and observability | `skill://research-ultra/CONTROL-CENTER.zh-CN.md` |
-| Harness² methods | `skill://research-harness` |
-| Optional CLM and context accounting | `skill://research-ultra/CLM-STUDY.md` · `skill://research-ultra/CONTEXT-BUDGET.md` |
+For a missing shared task, call `research_lookup board` with `data:{scope:"ids"}`. Follow `next_after` as `data.after` until it is null. Read the matching `tasks[].id` with `board {task:"<exact ID>"}`. `board {}` shows a bounded overview, and `board {scope:"plan"}` shows the selected shared plan. Read a private checklist with `todo {op:"view",local:true}`. The manual's **找回共享任务** section gives full examples.
+
+For installations and rollback read `skill://research-ultra/README.md`. For scientific design and independent review read `skill://research-ultra/SCIENTIFIC-DISCOVERY.zh-CN.md`. For methods comparisons read `skill://research-harness`.
 
 ## Establish what is being tested
 
@@ -40,7 +31,7 @@ Use `read` on the matching URI from the main Agent or a child. Select the guide 
 - Use the release's workstation queue for new local CPU or GPU experiments. Check `tasks status`, `tasks queue`, `tasks resources` and `/jobs`. Freeze the trusted command, seed, input hashes, typed dependencies, artifacts, limits and a finite timeout. Prefer a cheap oracle or negative control when it can resolve the question.
 - The main Agent submits with `research_ultra.py tasks submit <plan.json>` and records existing operator authorization with `tasks approve <id>`. Dispatch approved IDs through `research_project run` or `/research run <id>`, or select one approved bounded science step with `research_project advance`. Subagents send plans or approved IDs to the main Agent. Wait for native completion and verify artifacts and independent acceptance before dependent work.
 - Keep the active `goal:{id,revision}` across progress updates, new evidence, and compaction. When the user authorizes one bounded local science step in the original assignment, attach `continuation:{id,revision,question,remaining,mode?}` to that run. An ordinary read-only follow-up can consume it once. Use `goal_continue` for a separately authorized follow-up, and record a pause or an operator-reviewed hold for user-directed changes. Recheck the exact goal, protocol, evidence, approvals, and in-flight attempt before acting.
-- For authorized standalone execution, sealed receipts or bounded autoresearch loops, consult the release's task and workflow guidance. Use `run.py verify <receipt-dir>` for declared receipts. Keep the execution horizon and approved resources explicit.
+- For standalone execution or bounded local research steps, select the authorized workflow in the manual. Use `run.py verify <receipt-dir>` to check a declared receipt and keep the execution horizon and approved resources explicit.
 - Use one shared Todo for complex independent work. Join, define evidence-bound items, and delegate distinct IDs through native `task`. Keep a current claim fence, park before a child needs your slot, recover exact Carry or `packet` sources, and record a result and counterexample in `finish`.
 
 ## Spend requests on better science, not repeated transfer

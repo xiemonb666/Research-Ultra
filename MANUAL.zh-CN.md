@@ -1,5 +1,70 @@
 # Research Ultra 中文操作手册
 
+## Agent 操作索引
+
+主 Agent 和子 Agent 都可用 `read` 打开 `skill://research-ultra` 和发行手册。共享项目工具面向当前 checkout 的主 Agent 与获准的 `research-collaborator`、`research-challenger` 子 Agent。可用工具取决于启动选项、角色和项目授权。独立只读角色按自己的工具清单工作。工具或操作不可用时，向负责的主 Agent 或操作者交接，由有权的一方执行。
+
+以当前会话的工具参数说明为准。`research_project`、`research_lookup`、`research_network` 接收 `{"operation":"…","data":{…}}`。`research_graph` 和 `research_principles` 另外接受顶层 `key`，用 `help` 查看操作参数，为写入提供稳定键。`todo` 直接使用 `op` 和该操作的字段。需要发行 CLI 时用 `status --paths` 定位当前 `research_ultra.py`，在绑定项目内按子命令的 `--help` 和对应指南操作。审批、发布、派发和验收分别遵循各自的权限及门禁。
+
+| 要完成的动作 | Agent 入口 | 详细指南 |
+| --- | --- | --- |
+| 找计划和任务，核对交付 | `research_lookup board` 可按项目、任务索引、所选计划或确切版本读取。`deliverable` 打开提交及审核状态，`todo view` 查看当前共享计划。 | [找回共享任务](#找回共享任务) · [控制中心](CONTROL-CENTER.zh-CN.md) |
+| 加入项目、拆分和认领共享工作 | `research_project join` 加入，`define` 登记，`revise`、`reopen` 更新版本，`assign`、`claim`、`finish`、`release`、`cancel`、`transfer` 按当前修订和认领代次操作。拆分后通过原生 `task` 委派，使用各自的任务 ID。 | [共享研究项目](#共享研究项目) |
+| 管理原生 Todo 或私有清单 | `todo` 的 `init`、`append`、`view` 管理计划，`start`、`done`、`drop`、`release`、`assign`、`order` 操作共享任务。私有清单用 `local:true`，此模式支持 `rm` 和 `import`。确需共享时显式 `publish`，新任务照常验收。 | [共享 Todo](CONTROL-CENTER.zh-CN.md#正常对话中的共享-todo) |
+| 跟踪目标、候选和验收 | `research_lookup goal` 查状态、当前焦点和关联工作。`research_project goal_create`、`goal_focus`、`goal_link` 对齐现有任务，`goal_patch` 提交待审修订，`goal_candidate`、`goal_note`、`goal_score` 记录候选与依据，`goal_complete` 核对独立验收后完成。操作者用 `tasks goal` 管理修订与确证发布。 | [目标和治理](CONTROL-CENTER.zh-CN.md#目标治理和训练) |
+| 登记科学问题、对照和有界续步 | `research_project science_question`、`science_experiment` 冻结范围和预测，`research_lookup discovery` 查看实验前沿。主 Agent 用 `advance` 的 `kind:"science"` 选择一步。原始授权内的一次续步随 `run` 提交 `continuation`，`goal_continue` 按当前目标版本及用户授权续办或暂停。CLI 对应 `tasks science-question`、`science-experiment`、`science-status`。 | [科学发现](SCIENTIFIC-DISCOVERY.zh-CN.md) |
+| 核对科研行为和治理建议 | `research_lookup behavior` 查当前模式及建议，`research_project behavior_respond` 以证据反驳或关闭不适用的建议。模式启停及覆盖交给操作者使用 `tasks behavior` 或治理页。 | [目标和治理](CONTROL-CENTER.zh-CN.md#目标治理和训练) |
+| 登记、审批和派发本机作业 | `tasks submit` 登记计划，`approve` 和 `unapprove` 管理授权，`attest` 和 `revoke` 管理独立门禁。主 Agent 用 `research_project run` 或获准的 `/research run` 派发既有目标，子 Agent 提供计划或已审批 ID。获准的 CLI 工作流使用 `tasks run`。 | [通用编排](TASKS.zh-CN.md) |
+| 查队列、资源、尝试和收据 | `tasks status`、`inspect`、`queue`、`resources`、`log`、`audit` 和原生 `/jobs` 各从相应来源读取。经授权的队列调整走 `tasks queue`，外部节点使用 `tasks adopt`、`finish-external`，确证进程已停止后的恢复使用 `tasks recover`。独立运行和现有收据用 `run.py`，其中 `run.py verify` 核对归档完整性。 | [通用编排](TASKS.zh-CN.md) · [GPU 遥测](GPU-TELEMETRY.zh-CN.md) · [实验与收据](#2-沿科学问题工作而非增加推理次数) |
+| 回取项目证据和恢复工作态 | `research_lookup knowledge` 查项目内已发布证据元数据，`packet` 以确切版本取证。`research_project checkpoint` 保存工作态，`park` 保存并释放认领，`research_lookup restore` 按现行证据恢复。用 `tasks evidence-publish`、`evidence-withdraw` 处理正式发布或撤回。 | [共享研究项目](#共享研究项目) |
+| 检索和固定跨项目 RU-SKB | 已启用知识工具时，用 `research_lookup knowledge_search` 查定位、`knowledge_open` 取确切版本，`research_project knowledge_link` 固定为本地证据。`tasks knowledge-*` 供获准的登记、发布、链接、绑定及撤回。 | [RU-SKB](RU-SKB.zh-CN.md) |
+| 查图谱、版本和原始执行证据 | `research_graph search`、`get` 定位授权记录，`graph`、`edge` 查谱系和关系，`evidence:open` 以来源证据 ID 和版本回查。用 `help` 查看草案、修订和证据操作。交接时按需查 `common:maintenance`、`common:updates`，用确切来源处理维护记录。 | [RPG 与 RKG](RPG-RKG.zh-CN.md) |
+| 核对生效原则并记录决策 | `research_principles effective`、`conflicts`、`get` 读取当前适用规则，`help` 查 `propose`、`revise` 等操作。`common:decision` 记录理由与知识版本。批准、例外及维护可交由操作者通过 `assets` CLI 或对应管理工作台执行。 | [RPG 与 RKG](RPG-RKG.zh-CN.md) |
+| 联络项目内成员 | `research_project send`、`subscribe`、`unsubscribe`、`ack` 处理任务通信。`research_lookup inbox` 查摘要或打开确切消息／通知，`research_lookup wait` 有界等待项目账本提交。 | [共享研究项目](#共享研究项目) |
+| 跨会话联系、组队与交付 | 用 `research_network contact` 按项目名联系并申请缺少的权限，`discover`、`profile`、`match`、`subscribe`、`team` 处理获准的发现和组队。`send`、`inbox`、`wait`、`ack` 处理投递和回复，`request`、`respond`、`bind`、`deliver`、`reopen` 管理委托及后继。 | [协作与科研影响](COLLABORATION-IMPACT.zh-CN.md) |
+| 核对跨项目权限及接续收据 | `research_network access_request`、`access_status` 处理操作授权，`start_session`、`resume_session` 按明确授权发起原生会话操作，`session_status` 核对已发出的请求。操作者用 `network` CLI 检查、授予或撤回权限，核对原收据或接续委托。 | [协作与科研影响](COLLABORATION-IMPACT.zh-CN.md) |
+| 查界面状态、来源链和发行健康 | Agent 查对应的工具结果与收据。`/research` 的 Work、Timeline、Governance 等页面供操作者查看，`impact report`、`query`、`chain`、`export` 和 `health` 提供获准的观测；`doctor`、`status --paths` 查发行状态。索引缺失时按原件核对。 | [控制中心](CONTROL-CENTER.zh-CN.md) · [协作与科研影响](COLLABORATION-IMPACT.zh-CN.md) |
+| 接续上下文、记忆和用量 | 优先按 `read` 的范围精确回取，检查 `claim`／`restore` 的 Carry 状态。显式启用后按相应清单使用 `clm_packet` 或 `research_view`、`/research-carry` 和主 Agent 的 `research_project offload`。用 `retain`、`recall` 管理已核验的项目记忆指针。`budget` 和 `audit` 分别估价和读取观测。 | [长任务与恢复](#3-长任务记忆缓存与恢复) · [CLM](CLM-STUDY.md) · [上下文预算](CONTEXT-BUDGET.md) |
+| 独立审查和方法开发 | 用原生 `task` 召集独立角色，关键证据按需请 Advisor 核对。封存首判走获准的 `tasks blind-*`。项目 Harness² 用 `research_project harness_enroll`、`harness_stage`、`harness_transfer`，`research_lookup harness_inspect` 查制品及验收，主 Agent 用 `advance` 的 `kind:"harness"` 派发一步。项目 CLI 对应 `tasks harness-*`。专项 Lab 用 `lab.py stage` 冻结候选、`probe` 做配对对照、`show` 回查，操作者按独立验收决定晋升。 | [科学发现](SCIENTIFIC-DISCOVERY.zh-CN.md) · `skill://research-harness` |
+| 安装、启动和回滚 | 发布管理交给操作者。发行管理器提供 `install`、`doctor`、`status`、`launch`、`rollback`、`uninstall`、`pack`，Agent 按已启用的工具工作。 | [安装与启动](#1-选择发行包验证启动) · [发行核验](RELEASE-VALIDATION.zh-CN.md) |
+
+### 找回共享任务
+
+在已加入且绑定正确 checkout 的会话中，按意图向 `research_lookup` 传入以下任一 JSON。示例 ID `spectral-check` 和修订 `3` 需换成现有记录给出的值。`scope:"plan"` 单独使用。
+
+```json
+{"operation":"board","data":{}}
+```
+
+项目概览最多返回 48 项，`limited:true` 表示还有条目。`tasks[].id` 是后端 ID，工作原文、依赖和证据在概览中可能只显示预览。查询概览或当前计划之外的任务时，用下列入口遍历有权读取的项目任务。
+
+```json
+{"operation":"board","data":{"scope":"ids"}}
+{"operation":"board","data":{"scope":"ids","after":"<上一页的 next_after>"}}
+```
+
+任务索引按 ID 排序，每页返回最多 64 个 `tasks[]` 条目，包含 `id`、`title` 和 `parent`。将返回的 `next_after` 原样填入下一页的 `data.after`，直到其为 `null`。该入口与项目概览使用相同的项目成员权限。
+
+```json
+{"operation":"board","data":{"scope":"plan"}}
+```
+
+读取当前分支所选的共享计划，返回根 `plan`、`revision`、`todo` 和 `nextAction`。获准子 Agent 在自己未选择计划时可沿用父分支选择。`todo` 文本中的 `@` 是显示标记。若建议的下一步正是要找的任务，可直接用 `nextAction.source.data` 作定点读取。查找其他计划中的任务时，用 `scope:"ids"`。
+
+```json
+{"operation":"board","data":{"task":"spectral-check"}}
+```
+
+```json
+{"operation":"board","data":{"task":"spectral-check","revision":3}}
+```
+
+将账本 `tasks[].id` 原样填入 `data.task`。从共享计划的 `@id` 文本取得 ID 时去掉显示前缀 `@`。按精确读取得到工作原文、依赖、当前修订和有界历史，查询旧修订时加 `revision`。若返回 `history_before`，用 `data.before` 续读该任务历史。
+
+1. 遇到 `unknown task`，先核对原工具调用的实际参数及当前 schema。`data={1 keys}` 只显示字段个数，键名及取值以实际调用为准。确认会话绑定的项目和要查的范围。私有清单用 `todo` 的 `{"op":"view","local":true}` 查当前分支，私有条目使用清单原文。
+2. 已知确切 ID 时直接定点查询。只知道显示标题或清单位置时，可先看所选计划。概览不完整或所选计划未列出任务时，用 `scope:"ids"` 分页核对标题和父任务。找到唯一匹配后用原样 ID 定点读取，核对返回的修订与调用意图，再决定是否继续原操作。仍有多项匹配时报告歧义和候选。
+3. 正确项目的定点查询对确切 ID 返回 `unknown task`，或者从索引首页查到 `next_after:null` 并确认无匹配时，报告在该项目查无该任务，给出核对依据。`unknown task revision` 表明任务存在，需要核对版本。绑定不符、权限不足、后端不可用或只有不全的视图时，报告已核对的范围。找回过程使用只读查询，另行登记或发布共享工作须来自明确授权。
+
 ## 1. 选择发行包、验证、启动
 
 0.3.4 已在 Windows 上核验。安装需要 Python **3.12+**、PATH 上的原生 OMP **19.2.0**（`omp.exe`）和 Git。解压已核查散列的 ZIP 到长期保留的工具目录，保留旧包和快照。 [下载与校验](README.md#快速开始) · [GPU 指南](GPU-TELEMETRY.zh-CN.md)
@@ -38,7 +103,7 @@ python -B $ru launch -- --max-time 20m --warn-cost 2 --max-cost 3
 
 | 操作 | 输入与效果 |
 | --- | --- |
-| `join`、`board` | `join` 建立或加入当前项目账本。`board {}` 提供有界概览，`board {task}` 读取原文、任务规范、当前修订、所有者、依赖和证据。`board {task,revision}` 读取旧版，`before` 按序号续读修改记录。 |
+| `join`、`board` | `research_project join` 建立或加入当前项目账本。`research_lookup board` 读取项目概览、可分页的任务索引、所选计划和确切任务版本，见[找回共享任务](#找回共享任务)。 |
 | `define` | 每项须有 `id` 和 `work`。`work` 保存最多 16,384 个 Unicode 字符的完整 Markdown 任务。`spec.goal` 等字段用于补充结构。可选 `title`、`parent`、`phase`、`group`、`deps`、`evidence`、`spec` 和 `replication`。`parent` 组织树，执行或验收约束写在 `deps`，证据使用 `[[id,version]]`。`group:true` 声明不可认领的阶段。 |
 | `assign`、`revise`、`reopen` | 分配给其他 Agent 时提交当前修订 `expected`、认领 `fence` 和 `to`。修订提交 `expected`、`reason` 和 `changes`，改动已认领任务还需现行 `fence`。`reopen` 保留旧交付和审核记录，受冻结的非盲科学任务以明确的 `successor` 和新 `science` 登记继续。 |
 | `claim`、`finish`、`transfer` | 用 `task` 认领并取得 `fence`。认领尝试携带已发布的完整证据，容量按活动窗口和原生维护阈值计算。`reserve` 预留输出与审查额度，省略时用模型输出上限。`carry:false` 仅认领。通过 `carry.status` 核对接纳结果，否则精确回取。子任务需要同一 Agent 槽时，先保存工作态并释放或完成父任务，再委派。交付和转交使用当前 `task` 与 `fence`。 |
@@ -52,7 +117,7 @@ python -B $ru launch -- --max-time 20m --warn-cost 2 --max-cost 3
 | `advance` | 主 Agent 提供 `{"kind":"science","data":{"question":"known-question","remaining":{"seconds":10,"quota":0,"gpu_seconds":0}}}` 或 `{"kind":"harness","data":{"episode":"dev-case","seconds":10}}`。返回原生作业 ID。以完成、产物及审查记录为准，再确认剩余授权。 |
 | `offload` | 从 `launch --context-offload` 启动。主 Agent 用当前认领保存 `action:offload` 检查点，再提交 `task`、`fence` 和 1–8 个早期 `packet` 调用 ID。每次投影核对当前认领、检查点修订、必需证据和在途工作。释放、改存检查点或原生维护边界结束投影，原文可从 journal 恢复。 |
 
-`define` 每次原子提交 1–12 项。已确认拒绝的批次按返回的 `data.tasks[n]` 或字段位置修正，再用同一批任务 ID 提交。调用结果未确认时，先用 `research_lookup board {task}` 核对任务是否已登记及其内容。
+`define` 每次原子提交 1–12 项。已确认拒绝的批次按返回的 `data.tasks[n]` 或字段位置修正，再用同一批任务 ID 提交。调用结果未确认时，先按[找回共享任务](#找回共享任务)定点核对原 ID 是否已登记及其内容。
 
 原生提示边界会用简短指针提醒已加入的 Agent 有未读消息或工作通知。同根紧急直投可尝试原生唤醒。信箱保留其它线程、暂离、关闭或代次变化期间的投递。普通消息和回复可以满足对方显式等待的任务或回复条件。任务转交、依赖释放、证据撤回、已订阅实验或外部作业完成及实际独立拒绝可生成按任务和受众限定的通知。投递、接收工具返回、确认和后续科研行动分别留痕。
 

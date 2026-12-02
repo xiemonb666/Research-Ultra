@@ -26,7 +26,7 @@ const portState = host[portKey] ??= { modes: new WeakMap(), ports: new WeakMap()
 const { modes, ports } = portState;
 const TARGET_COMMANDS = { start: "start", claim: "start", done: "done", finish: "done", drop: "drop", release: "release",
 	rm: "rm", assign: "assign" } as const;
-const HELP = "Research Ultra Todo\n/todo [show|history|expand|collapse]\n/todo show mine|session|whole\n/todo focus <@id|auto>\n/todo init|append [\"phase\"] <work>\n/todo start|release <@id>\n/todo done|drop <@id> <result or reason>\n/todo assign <@id> <Agent ID|clear>\n/todo order <@id> <1–512|auto>\n/todo import [<path>|--legacy [--replace]]\n/todo publish [@plan]\n/todo private [view|append|start|done|drop|rm|export|copy]\n/todo export [<path>]";
+const HELP = "Research Ultra Todo\n/todo [show|history|expand|collapse]\n/todo show mine|session|whole\n/todo focus <@id|auto>\n/todo init|append [\"phase\"] <work>\n/todo start|release <@id>\n/todo done|drop <@id> <result or reason>\n/todo assign <@id> <Agent ID|clear>\n/todo order <@id> <rank|auto>\n/todo import [<path>|--legacy [--replace]]\n/todo publish [@plan]\n/todo private [view|append|start|done|drop|rm|export|copy]\n/todo export [<path>]";
 const textLayout = { measure: visibleWidth, truncate, wrap };
 export function installTodoDockPort() {
 	if (portState.installed || process.env.OMP_RU_EXCLUSIVE_TODO !== "1") return;
@@ -276,9 +276,12 @@ export function connectTodoDock(ctx: ExtensionContext, options: Options) {
 				if (rest && (rest !== target || !id || !SHARED_TASK_ID.test(id))) throw new Error("Usage: /todo publish [@plan]");
 				operation = { op: "publish", plan: target };
 			} else if (verb === "order") {
+				const position = phaseText === "auto" ? null : Number(phaseText);
 				if (!id || !SHARED_TASK_ID.test(id) || itemText !== undefined || !phaseText ||
-					(phaseText !== "auto" && !/^[1-9][0-9]{0,2}$/u.test(phaseText))) throw new Error("Usage: /todo order <@task> <1–512|auto>");
-				operation = { op: "order", task: target, position: phaseText === "auto" ? null : Number(phaseText) };
+					(position !== null && (!/^[1-9][0-9]*$/u.test(phaseText) || !Number.isSafeInteger(position)))) {
+					throw new Error("Usage: /todo order <@task> <positive integer rank|auto>");
+				}
+				operation = { op: "order", task: target, position };
 			} else if (verb && Object.hasOwn(TARGET_COMMANDS, verb)) {
 				const op = TARGET_COMMANDS[verb as keyof typeof TARGET_COMMANDS];
 				const text = target === undefined ? undefined : rest.slice(target.length).trim() || undefined;

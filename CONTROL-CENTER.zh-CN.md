@@ -45,11 +45,11 @@ RU 交互启动启用共享 `todo` 工具和 `/todo` 界面命令，启动配置
 
 从其他目录启动时，可用 `research_ultra.py launch --project <项目目录>` 明确绑定项目。绑定失效时 Todo 给出恢复入口。旧会话清单在历史记录中查看。
 
-已加入项目的 Agent 可用 `research_lookup board {scope:"plan"}` 读取当前计划、根任务修订和建议的下一步。`todo view` 沿用同一任务选择及其当前判据和获准证据定位。无参数的 `board` 查看整个项目。
+已加入项目的 Agent 可用 `research_lookup board {scope:"plan"}` 读取当前共享计划、根任务修订和建议的下一步。`todo view` 沿用同一任务选择及其当前判据和获准证据定位。无参数的 `board` 返回有界的项目概览。需要查完整任务 ID 清单时，使用 `board {scope:"ids"}` 和返回的分页游标。
 
 `/todo focus <共享任务ID>` 选择当前计划。`/todo focus auto` 恢复自动选择。历史本地清单可用 `/todo bind <共享任务ID> [阶段序号] [清单项序号]` 换成共享任务引用。序号从 1 开始。`/todo unbind <共享任务ID>` 可以移除分支引用。`/todo history` 打开历史和并行任务。`/todo expand` 和 `/todo collapse` 调节展开程度。
 
-Work 中按 `s`，或使用 `/todo show mine|session|whole`，切换我的任务、本会话或整个计划。`/todo order @<ID> <1–512|auto>` 修改当前权限范围内的同级排序。`/todo import --legacy` 导入旧清单并保留来源。有现存私有清单时，显式使用 `/todo import --legacy --replace` 才替换。`/todo publish [@plan]` 把当前私有清单登记为共享工作，独立验收沿用共享任务的正常门禁。
+Work 中按 `s`，或使用 `/todo show mine|session|whole`，切换我的任务、本会话或整个计划。`/todo order @<ID> <rank|auto>` 修改当前权限范围内的同级排序，`rank` 是正整数，数值越小越靠前。`/todo import --legacy` 导入旧清单并保留来源。有现存私有清单时，显式使用 `/todo import --legacy --replace` 才替换。`/todo publish [@plan]` 把当前私有清单登记为共享工作，独立验收沿用共享任务的正常门禁。
 
 模型用 `todo start` 按 `@ID` 认领，再用 `todo done` 提交同一 ID、`fence` 和 `result`。界面提供 `/todo start @<共享任务ID>`、`/todo release @<共享任务ID>`、`/todo finish @<共享任务ID> <交付>`。验收者按照项目已有流程签署独立验收。导出在同一条任务上显示交付或验收状态。`/research todo <共享任务ID>` 可查看原文、依赖和历史。
 

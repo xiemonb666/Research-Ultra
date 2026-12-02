@@ -69,7 +69,7 @@ async function tasks(path: string, now: number) {
 	if (turn.stamp === stamp && turn.at !== undefined && now - turn.at < 15_000) return { state: "same" };
 	turn.stamp = undefined;
 	const snapshot = await projectTodos({ ...driver, root: dirname(dirname(path)) }, AbortSignal.timeout(5000));
-	if (!snapshot || observed.get("tasks") !== turn || snapshot.schema !== 1 || !Array.isArray(snapshot.tasks) || snapshot.tasks.length > 512) {
+	if (!snapshot || observed.get("tasks") !== turn || snapshot.schema !== 1 || !Array.isArray(snapshot.tasks)) {
 		return { state: "unavailable" };
 	}
 	turn.stamp = stamp;

@@ -1,5 +1,10 @@
 # Research Ultra releases
 
+## 0.4.0-rc.11.4
+
+- Remove the 512-task ceiling from ledger registration, Todo creation, branch bindings, and the Control Center task view. Accept larger sibling ranks on existing ledgers.
+- Package the Agent capability index. Give authorized project members a paged task index for recovering IDs outside the overview and selected plan.
+
 ## 0.4.0-rc.11.3
 
 - Preserve a run's single continuation across more ordinary progress questions in Chinese and English. Mixed requests still invalidate it.

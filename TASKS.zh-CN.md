@@ -51,7 +51,7 @@ python -B $ru tasks queue withdraw <队列ID> --task <任务ID> --expected-diges
 }
 ```
 
-`schema: 1`，CLI `tasks -- --project <目录> status` 可显式选择项目，不隐式越目录找账本。`submit` 是声明、绑定执行文件散列、验证依赖和原子加入，不是授权。`approve` 只批准列出的不可变定义；同 ID 同规格无重复执行，不同规格须新 ID。每个项目固定资源池，支持继续提交节点和引用已有版本（最多 512 个任务版本）。`parent` 是导航关系，不自动形成执行依赖；`kind`、标题、指标不参与路由，可自由增加。`cwd`、`inputs`、`artifacts`、`receipt`、`checkpoint` 都采用项目相对路径；不能重用别的任务声明的输出路径或以符号链接跳出。用 `tasks hash <relpath>` 为 `inputs` 填写脚本、数据、模型配置、检查点等授权字节的 SHA-256；未声明文件不会自动纳入研究身份。
+`schema: 1`，CLI `tasks -- --project <目录> status` 可显式选择项目，不隐式越目录找账本。`submit` 是声明、绑定执行文件散列、验证依赖和原子加入，不是授权。`approve` 只批准列出的不可变定义；同 ID 同规格无重复执行，不同规格须新 ID。单个计划文件大小上限为 2 MiB，必须包含非空的 `tasks` 列表。每个项目固定资源池，任务版本数没有固定上限，可以分批提交并引用已登记的版本。`parent` 是导航关系，不自动形成执行依赖；`kind`、标题、指标不参与路由，可自由增加。`cwd`、`inputs`、`artifacts`、`receipt`、`checkpoint` 都采用项目相对路径；不能重用别的任务声明的输出路径或以符号链接跳出。用 `tasks hash <relpath>` 为 `inputs` 填写脚本、数据、模型配置、检查点等授权字节的 SHA-256；未声明文件不会自动纳入研究身份。
 
 只执行受信任的 argv。Windows 明确调用 `.exe` 或解释器，如 `python`、`pwsh -File`。CPU 任务看不见 CUDA 设备；GPU 任务获得分配的 CUDA UUID，逻辑编号可能变动。除此之外不改动种子、精度、线程数、超参或数据。子进程不继承 Pixel/API 等敏感环境变量。必须使用文件凭据或网络的任务由操作者用原生工具授权、单独执行，再登记外部交接。不是权限沙箱，也不会阻止受信任命令主动读它有权访问的文件。切勿在计划或事件标签中放入凭据。
 

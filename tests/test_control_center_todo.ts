@@ -226,12 +226,12 @@ test("switching plan roots retains exact explicit bindings without enrolling the
 		task("plan-a", 1, { group: true, creator_root: "session" }), task("plan-b", 2, { group: true, creator_root: "session" }),
 		task("reference", 3, { title, creator_root: "someone-else" }),
 	]))!;
-	const original = parseBranchPlan({ root: "plan-a", placements: [{ task: "reference", phase: "Verification" }] })!;
+	const placements = Array.from({ length: 512 }, (_, i) => ({ task: `reference-${i}` }));
+	const original = parseBranchPlan({ root: "plan-a", placements: [...placements, { task: "reference", phase: "Verification" }] })!;
 	const other = withTodoRoot(original, "plan-b");
 	expect(unifiedPlan([], view, "session", other).stages.map(row => row.id)).toEqual(["task:plan-b"]);
-	const again = unifiedPlan([], view, "session", withTodoRoot(other, "plan-a"));
+	const again = unifiedPlan([], view, "session", withTodoRoot(parseBranchPlan(other)!, "plan-a"));
 	expect(again.stages.map(row => row.id)).toEqual(["task:plan-a", "linked:Verification"]);
-	expect(parseBranchPlan(other)?.placements).toEqual([{ task: "reference", phase: "Verification", plan: "plan-a" }]);
 });
 
 test("a delegated scope is visible to its exact main session separately from its executor", () => {
