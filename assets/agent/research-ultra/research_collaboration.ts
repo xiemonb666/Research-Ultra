@@ -456,7 +456,7 @@ export default function projectTools(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "research_lookup", label: "Research project lookup", approval: "read", loadMode: "essential", strict: false,
 		description: [
-			'For an unknown task or an incomplete overview (limited:true), call {"operation":"board","data":{"scope":"ids"}}. It lists IDs, titles and parents across the joined project. Pass next_after as data.after with scope:"ids" until null. Use the matching tasks[].id in {"operation":"board","data":{"task":"exact-id"}}.',
+			'For an unknown task or an incomplete overview (limited:true), call {"operation":"board","data":{"scope":"ids"}}. It lists visible IDs, titles and parents across the joined project, excluding protected sealed work. Pass next_after as data.after with scope:"ids" until null. Use the matching tasks[].id in {"operation":"board","data":{"task":"exact-id"}}.',
 			"board {} gives a bounded overview. board {scope:'plan'} reads only the selected shared Todo. board {task,revision} opens an exact shared revision. Use before with history_before to read older events for that task.",
 			"goal {id?,after?,revision?,detail?} reads statuses, current focus and linked work. Use detail:true for evidence and candidates. goal {id,revision,share:true} returns only a current goal's shareable title and criterion.",
 			"behavior {question?,focus?} reads the current scoped mode and evidence-backed recommendations.",

@@ -1,5 +1,9 @@
 # Research Ultra releases
 
+## 0.4.0-rc.11.5
+
+- Apply the shared Todo's sealed-research exclusions before paginating the task index. Page entries and cursors contain only visible task IDs.
+
 ## 0.4.0-rc.11.4
 
 - Remove the 512-task ceiling from ledger registration, Todo creation, branch bindings, and the Control Center task view. Accept larger sibling ranks on existing ledgers.

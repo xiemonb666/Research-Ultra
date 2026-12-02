@@ -543,13 +543,18 @@ class Project:
         keys(args, "scope after", "board task index")
         after = ident(args["after"]) if "after" in args else ""
         limit = 64
-        tasks = [dict(row) for row in self.db.execute("""SELECT id,json_extract(spec,'$.title') AS title,
-            json_extract(spec,'$.parent') AS parent FROM tasks WHERE id>? ORDER BY id LIMIT ?""", (after, limit + 1))]
-        next_after = None
-        if len(tasks) > limit:
-            tasks.pop()
-            next_after = tasks[-1]["id"]
-        return {"tasks": tasks, "next_after": next_after}
+        discovery = Discovery(self.store)
+        inventory = discovery.sealed_inventory()
+        excluded = discovery.development_exclusions(self.store.tasks(), inventory=inventory) if inventory[0] else set()
+        tasks = []
+        for row in self.db.execute("""SELECT id,json_extract(spec,'$.title') AS title,
+                json_extract(spec,'$.parent') AS parent FROM tasks WHERE id>? ORDER BY id""", (after,)):
+            if row["id"] in excluded:
+                continue
+            if len(tasks) == limit:
+                return {"tasks": tasks, "next_after": tasks[-1]["id"]}
+            tasks.append(dict(row))
+        return {"tasks": tasks, "next_after": None}
 
     def board(self, actor, task=None, *, revision=None, before=2**53 - 1):
         snapshot = self.snapshot(actor)

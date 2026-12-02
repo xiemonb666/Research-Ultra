@@ -1555,9 +1555,15 @@ class ProjectContract(unittest.TestCase):
                 "predictions": {"shape": ["correct"], "alias": ["wrong"]}, "upper": budget, "evidence": [sealed_ref],
                 "custodian": {"publicKey": public_key, "evaluatorSha256": fingerprint("independent sum"),
                               "casesSha256": case_digest}}
+        public_ids = [f"index-{i:02}" for i in range(63)]
         with Store(self.project) as store:
-            store.submit(self.plan(self.command("measure", "total", "measure.out", source.name, "0", inputs={source.name: sha256(source)}),
-                                   self.command("reused", "env", "reused.out", inputs={alias.name: case_digest})))
+            store.submit(self.plan(
+                self.command("measure", "total", "measure.out", source.name, "0", inputs={source.name: sha256(source)}),
+                self.command("reused", "env", "reused.out", inputs={alias.name: case_digest}),
+                *({"id": name} for name in public_ids),
+                {"id": "sealed-child", "title": "Protected child", "parent": "measure"},
+                {"id": "visible-check", "title": "Available control", "parent": public_ids[0]},
+            ))
             store.approve(["measure", "reused"])
         with self.assertRaisesRegex(TaskError, "operator CLI"):
             self.op(0, "science_experiment", **spec)
@@ -1587,12 +1593,24 @@ class ProjectContract(unittest.TestCase):
                 input=json_text({"origin": self.origins[1], "action": action, "data": data}),
                 capture_output=True, encoding="utf-8", timeout=8)
 
+        self.op(0, "define", tasks=[{"id": "restore-control", "work": "compare the control", "evidence": [derived_ref]}])
+        protected = {"measure", "reused", "restore-control", "sealed-child"}
         plan = collaborate("todo_board")
         self.assertEqual(plan.returncode, 0, plan.stderr)
         ids = {item["id"] for item in json.loads(plan.stdout)["tasks"]}
-        self.assertTrue({"measure", "reused"}.isdisjoint(ids), ids)
+        self.assertTrue(protected.isdisjoint(ids), ids)
         self.assertNotIn(sealed_ref[0], plan.stdout)
-        self.assertTrue({"measure", "reused"} <= {item["id"] for item in self.todo()["tasks"]})
+        self.assertTrue(protected <= {item["id"] for item in self.todo()["tasks"]})
+
+        first = collaborate("board", scope="ids")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        page = json.loads(first.stdout)
+        self.assertEqual(page, {"tasks": [{"id": name, "title": name, "parent": None}
+                                           for name in ["existing", *public_ids]], "next_after": public_ids[-1]})
+        second = collaborate("board", scope="ids", after=page["next_after"])
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(json.loads(second.stdout), {"tasks": [{"id": "visible-check", "title": "Available control",
+                                                               "parent": public_ids[0]}], "next_after": None})
 
         def assert_public():
             reply = collaborate("packet", evidence=[public_ref], bytes=4096)
@@ -1606,7 +1624,6 @@ class ProjectContract(unittest.TestCase):
         assert_public()
         for refs in ([sealed_ref], [public_ref, derived_ref]):
             assert_sealed(refs)
-        self.op(0, "define", tasks=[{"id": "restore-control", "work": "compare the control", "evidence": [derived_ref]}])
         claimed_reply = collaborate("claim_with_evidence", task="restore-control", bytes=4096)
         self.assertEqual(claimed_reply.returncode, 0, claimed_reply.stderr)
         claimed = json.loads(claimed_reply.stdout)
